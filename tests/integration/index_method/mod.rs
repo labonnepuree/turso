@@ -6948,3 +6948,59 @@ fn run_in_concurrent_transaction(
     }
     result
 }
+
+/// `+(prose:w run:w)` inside an AND runs as a seeking two-field union. A third clause that matches
+/// nothing keeps Tantivy's buffered union in place: both return the same documents with the same
+/// score bits, over enough documents that the AND seeks beyond the buffered window.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_two_field_union_scores_like_buffered_union(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE w(id INTEGER PRIMARY KEY, prose TEXT, run TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX w_fts ON w USING fts (prose, run) WITH (weights='prose=1.0,run=2.0')",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO w SELECT value,
+           trim(CASE WHEN value % 2 = 0 THEN 'alpha ' ELSE '' END
+             || CASE WHEN value % 3 = 0 THEN 'beta ' ELSE '' END
+             || CASE WHEN value % 5 = 0 THEN 'gamma gamma ' ELSE '' END
+             || CASE WHEN value % 7 = 0 THEN 'delta ' ELSE '' END
+             || CASE WHEN value % 17 = 0 THEN 'filler words here ' ELSE '' END),
+           trim(CASE WHEN value % 11 = 0 THEN 'alpha alpha ' ELSE '' END
+             || CASE WHEN value % 13 = 0 THEN 'beta ' ELSE '' END
+             || CASE WHEN value % 4 = 1 THEN 'gamma delta ' ELSE '' END
+             || CASE WHEN value % 9 = 0 THEN 'more filler ' ELSE '' END)
+         FROM generate_series(1, 20000)",
+    )
+    .unwrap();
+    let searches: [&[&str]; 5] = [
+        &["alpha", "beta"],
+        &["beta", "gamma", "delta"],
+        &["alpha", "gamma"],
+        &["delta", "filler"],
+        &["alpha", "beta", "gamma", "delta"],
+    ];
+    for words in searches {
+        let two: Vec<String> = words
+            .iter()
+            .map(|w| format!("+(prose:{w} run:{w})"))
+            .collect();
+        let three: Vec<String> = words
+            .iter()
+            .map(|w| format!("+(prose:{w} run:{w} prose:nosuchword)"))
+            .collect();
+        let sql = |m: String| {
+            format!(
+                "SELECT id, fts_score(prose, run, '{m}') AS score FROM w \
+                 WHERE fts_match(prose, run, '{m}') ORDER BY score DESC, id"
+            )
+        };
+        let seeking = limbo_exec_rows(&conn, &sql(two.join(" ")));
+        let buffered = limbo_exec_rows(&conn, &sql(three.join(" ")));
+        assert!(!seeking.is_empty(), "{words:?} matched nothing");
+        assert_eq!(seeking, buffered, "{words:?}");
+    }
+}
