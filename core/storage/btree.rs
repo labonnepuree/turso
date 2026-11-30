@@ -2281,16 +2281,38 @@ impl BTreeCursor {
                 .unwrap()
                 .cell_read_payload_ptr(cur_cell_idx as usize, payload_limits)?;
 
-            let cell_payload: &[u8] = if let Some(next_page) = first_overflow_page {
-                let res = self.process_overflow_read(payload, next_page, payload_size)?;
-                if res.is_io() {
-                    return Ok(ControlFlow::Break(res));
-                }
-                self.get_immutable_record()
-                    .expect("the overflow read filled the reusable record")
-                    .get_payload()
+            // An overflow key is read only when its local part cannot decide the comparison.
+            let local_cols = if first_overflow_page.is_some() {
+                local_key_columns(payload, key_values.len())
             } else {
-                payload
+                key_values.len()
+            };
+            let prefix_decides = local_cols == key_values.len()
+                || (local_cols > 0
+                    && record_comparer.compare_payload(
+                        payload,
+                        &key_values[..local_cols],
+                        self.index_info
+                            .as_ref()
+                            .expect("index seek: index_info required"),
+                        Ordering::Equal,
+                    )? != Ordering::Equal);
+            let key_values: &[ValueRef<'_>] = if prefix_decides {
+                &key_values[..local_cols]
+            } else {
+                key_values
+            };
+            let cell_payload: &[u8] = match first_overflow_page {
+                Some(next_page) if !prefix_decides => {
+                    let res = self.process_overflow_read(payload, next_page, payload_size)?;
+                    if res.is_io() {
+                        return Ok(ControlFlow::Break(res));
+                    }
+                    self.get_immutable_record()
+                        .expect("the overflow read filled the reusable record")
+                        .get_payload()
+                }
+                _ => payload,
             };
 
             let (target_leaf_page_is_in_left_subtree, is_eq) = {
@@ -2904,16 +2926,38 @@ impl BTreeCursor {
                 .unwrap()
                 .cell_read_payload_ptr(cur_cell_idx as usize, payload_limits)?;
 
-            let cell_payload: &[u8] = if let Some(next_page) = first_overflow_page {
-                let res = self.process_overflow_read(payload, next_page, payload_size)?;
-                if let IOResult::IO(io) = res {
-                    return Ok(IOResult::IO(io));
-                }
-                self.get_immutable_record()
-                    .expect("the overflow read filled the reusable record")
-                    .get_payload()
+            // An overflow key is read only when its local part cannot decide the comparison.
+            let local_cols = if first_overflow_page.is_some() {
+                local_key_columns(payload, key_values.len())
             } else {
-                payload
+                key_values.len()
+            };
+            let prefix_decides = local_cols == key_values.len()
+                || (local_cols > 0
+                    && record_comparer.compare_payload(
+                        payload,
+                        &key_values[..local_cols],
+                        self.index_info
+                            .as_ref()
+                            .expect("index seek: index_info required"),
+                        Ordering::Equal,
+                    )? != Ordering::Equal);
+            let key_values: &[ValueRef<'_>] = if prefix_decides {
+                &key_values[..local_cols]
+            } else {
+                key_values
+            };
+            let cell_payload: &[u8] = match first_overflow_page {
+                Some(next_page) if !prefix_decides => {
+                    let res = self.process_overflow_read(payload, next_page, payload_size)?;
+                    if let IOResult::IO(io) = res {
+                        return Ok(IOResult::IO(io));
+                    }
+                    self.get_immutable_record()
+                        .expect("the overflow read filled the reusable record")
+                        .get_payload()
+                }
+                _ => payload,
             };
 
             let (cmp, found) = compare_cell_with_key(
@@ -10576,6 +10620,46 @@ fn shift_pointers_left(page: &mut PageContent, cell_idx: usize) {
     let right_cells = page.cell_count() - cell_idx - 1;
     let amount_to_shift = right_cells * 2;
     buf.copy_within(start..start + amount_to_shift, start - 2);
+}
+
+/// How many of a key's first `key_len` columns lie whole in `local`, the part of a record's
+/// payload stored in its cell. A seek that a prefix of local columns decides reads no overflow
+/// page: an FTS index keeps 512 KiB blobs as the last column of its keys, and each comparison
+/// on the way down read them whole.
+fn local_key_columns(local: &[u8], key_len: usize) -> usize {
+    let Ok((header_size, mut pos)) = crate::storage::sqlite3_ondisk::read_varint(local) else {
+        return 0;
+    };
+    let header_end = header_size as usize;
+    if header_end > local.len() {
+        return 0;
+    }
+    let mut data_end = header_end;
+    for col in 0..key_len {
+        if pos >= header_end {
+            return key_len;
+        }
+        let Ok((serial, n)) = crate::storage::sqlite3_ondisk::read_varint(&local[pos..header_end])
+        else {
+            return col;
+        };
+        pos += n;
+        data_end += match serial {
+            0 | 8 | 9 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => return col,
+            n => ((n - 12) / 2) as usize,
+        };
+        if data_end > local.len() {
+            return col;
+        }
+    }
+    key_len
 }
 
 #[cfg(test)]
