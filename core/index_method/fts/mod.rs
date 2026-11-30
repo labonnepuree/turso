@@ -151,14 +151,15 @@ const FTS_MAX_QUERY_NESTING: usize = 64;
 /// any snapshot seeing the same set shares one entry.
 const FTS_MAX_CACHED_SEARCHERS: usize = 4;
 
-/// Aggregate resident byte budget for the shared per-segment cache.
+/// Default aggregate resident byte budget for the shared per-segment cache;
+/// `PRAGMA fts_cache_bytes` sets it per connection.
 ///
 /// This bounds only what is *retained for reuse* after a statement
 /// finishes. It is not a bound on live memory: a cursor keeps every visible
 /// segment resident while it runs, however large the index is, because
 /// Tantivy reads through synchronous callbacks that cannot fall back to
 /// storage I/O.
-const FTS_MAX_RETAINED_CACHE_BYTES: usize = 192 * 1024 * 1024;
+const FTS_MAX_RETAINED_CACHE_BYTES: usize = crate::index_method::DEFAULT_FTS_CACHE_BYTES as usize;
 
 #[cfg(feature = "test_helper")]
 crate::thread::thread_local! {
@@ -174,12 +175,18 @@ pub fn set_fts_retained_cache_bytes_for_test(bytes: Option<usize>) {
     FTS_RETAINED_CACHE_BYTES_OVERRIDE.with(|cell| cell.set(bytes));
 }
 
-fn fts_max_retained_cache_bytes() -> usize {
+/// The retained-cache budget of a cursor's connection: its
+/// `PRAGMA fts_cache_bytes`, or the default once the connection is gone.
+fn fts_max_retained_cache_bytes(connection: Option<&Weak<Connection>>) -> usize {
     #[cfg(feature = "test_helper")]
     if let Some(bytes) = FTS_RETAINED_CACHE_BYTES_OVERRIDE.with(|cell| cell.get()) {
         return bytes;
     }
-    FTS_MAX_RETAINED_CACHE_BYTES
+    connection
+        .and_then(Weak::upgrade)
+        .map_or(FTS_MAX_RETAINED_CACHE_BYTES, |conn| {
+            usize::try_from(conn.get_fts_cache_bytes()).unwrap_or(usize::MAX)
+        })
 }
 
 /// Mint distinct on-disk index incarnations within one process.
@@ -1732,10 +1739,11 @@ impl FtsCursor {
                             .stats
                             .segment_loads
                             .fetch_add(1, Ordering::Relaxed);
+                        let budget = fts_max_retained_cache_bytes(self.connection.as_ref());
                         self.shared.segment_bytes.lock().put(
                             descriptor.segment_id,
                             Arc::clone(&data),
-                            fts_max_retained_cache_bytes(),
+                            budget,
                         );
                         self.scan_data.insert(descriptor.segment_id, data);
                         *pos += 1;
@@ -1939,10 +1947,11 @@ impl FtsCursor {
             if let Some(segment) = segment {
                 inserts.extend(rows);
                 self.own_published.push(segment.id());
+                let budget = fts_max_retained_cache_bytes(self.connection.as_ref());
                 self.shared.segment_bytes.lock().put(
                     segment.id(),
                     Arc::clone(&segment.data),
-                    fts_max_retained_cache_bytes(),
+                    budget,
                 );
                 new_segment = Some(segment);
             }
@@ -2244,11 +2253,11 @@ impl FtsCursor {
             );
             inserts = rows;
             self.own_published.push(segment.id());
-            self.shared.segment_bytes.lock().put(
-                segment.id(),
-                Arc::clone(&segment.data),
-                fts_max_retained_cache_bytes(),
-            );
+            let budget = fts_max_retained_cache_bytes(self.connection.as_ref());
+            self.shared
+                .segment_bytes
+                .lock()
+                .put(segment.id(), Arc::clone(&segment.data), budget);
             new_segments.push(segment);
         }
         self.publish = Some(PendingPublish {

@@ -413,6 +413,24 @@ connection on the store.
 PRAGMA mvcc_group_commit = on;
 ```
 
+## Full-Text Search Tuning
+
+<Info>
+**Turso Extension**: these pragmas apply to `fts` indexes.
+</Info>
+
+### fts_cache_bytes
+
+Sets how many bytes of full-text index segments stay in memory for reuse after a statement ends.
+A search holds every segment of the index in memory while it runs, and reads a segment that is
+not in this cache again from the database file. Defaults to 201326592 (192 MiB).
+The connections to a database share the cache: a statement that adds to it evicts the least
+recently used segments down to its own connection's setting.
+
+```sql
+PRAGMA fts_cache_bytes = 2147483648;
+```
+
 ## Change Data Capture
 
 <Info>

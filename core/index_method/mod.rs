@@ -38,6 +38,11 @@ pub const TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME: &str = "toy_vector_sparse_ivf
 /// connection setting exists regardless of the feature.
 pub const DEFAULT_FTS_MERGE_THRESHOLD: i64 = 32;
 
+/// Default for `PRAGMA fts_cache_bytes`: the bytes of FTS index segments
+/// kept in memory for reuse after a statement ends. Lives here for the same
+/// reason.
+pub const DEFAULT_FTS_CACHE_BYTES: i64 = 192 * 1024 * 1024;
+
 /// index method "entry point" which can create attachment of the method to the table with given configuration
 /// (this trait acts like a "factory")
 pub trait IndexMethod: std::fmt::Debug + Send + Sync {

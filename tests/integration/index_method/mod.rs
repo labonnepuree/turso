@@ -6948,3 +6948,66 @@ fn run_in_concurrent_transaction(
     }
     result
 }
+
+/// `PRAGMA fts_cache_bytes` sets how many bytes of segments stay in memory
+/// after a statement. With no budget, only the newest segment stays and a
+/// search reads the others again; within the budget, it reads none.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_cache_bytes_pragma(tmp_db: TempDatabase) {
+    use rusqlite::types::Value;
+
+    let conn = tmp_db.connect_limbo();
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA fts_cache_bytes"),
+        vec![vec![Value::Integer(192 * 1024 * 1024)]]
+    );
+    assert!(conn.execute("PRAGMA fts_cache_bytes = -1").is_err());
+    conn.execute("PRAGMA fts_cache_bytes = 0").unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    for id in 1..=3 {
+        conn.execute(format!("INSERT INTO docs VALUES ({id}, 'common word{id}')"))
+            .unwrap();
+    }
+    let loads = || {
+        fts_attachment_test_stats(&tmp_db, &conn, "docs", "docs_fts")
+            .full_snapshot_loads
+            .unwrap()
+    };
+    let search = || {
+        limbo_exec_rows(
+            &conn,
+            "SELECT id FROM docs WHERE fts_match(body, 'common') ORDER BY id",
+        )
+    };
+    let all = vec![
+        vec![Value::Integer(1)],
+        vec![Value::Integer(2)],
+        vec![Value::Integer(3)],
+    ];
+
+    let before = loads();
+    assert_eq!(search(), all);
+    assert!(
+        loads() > before,
+        "with no budget, older segments are read again"
+    );
+
+    conn.execute("PRAGMA fts_cache_bytes = 1000000000").unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA fts_cache_bytes"),
+        vec![vec![Value::Integer(1_000_000_000)]]
+    );
+    assert_eq!(search(), all);
+    let before = loads();
+    assert_eq!(search(), all);
+    assert_eq!(
+        loads(),
+        before,
+        "within the budget, no segment is read again"
+    );
+}

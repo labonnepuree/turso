@@ -721,6 +721,14 @@ fn update_pragma(
             connection.set_fts_merge_threshold(threshold);
             Ok(TransactionMode::None)
         }
+        PragmaName::FtsCacheBytes => {
+            let bytes = match parse_signed_number(&value)? {
+                Value::Numeric(Numeric::Integer(bytes)) if bytes >= 0 => bytes,
+                _ => bail_parse_error!("fts_cache_bytes must be 0 or a positive integer"),
+            };
+            connection.set_fts_cache_bytes(bytes);
+            Ok(TransactionMode::None)
+        }
         PragmaName::ForeignKeys => {
             let enabled = parse_pragma_enabled(&value);
             connection.set_foreign_keys_enabled(enabled);
@@ -1656,6 +1664,14 @@ fn query_pragma(
             let threshold = connection.get_fts_merge_threshold();
             let register = program.alloc_register();
             program.emit_int(threshold, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::FtsCacheBytes => {
+            let bytes = connection.get_fts_cache_bytes();
+            let register = program.alloc_register();
+            program.emit_int(bytes, register);
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)

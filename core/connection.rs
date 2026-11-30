@@ -449,6 +449,11 @@ pub struct Connection {
     /// statement flush may leave behind before the write path merges them.
     /// 0 disables write-path merging.
     pub(super) fts_merge_threshold: AtomicI64,
+    /// PRAGMA fts_cache_bytes: bytes of FTS index segments kept in memory
+    /// for reuse after a statement ends. The database's connections share
+    /// that cache; a statement that adds to it evicts down to its own
+    /// connection's budget.
+    pub(super) fts_cache_bytes: AtomicI64,
     /// SQLite DQS misfeature: when ON (default), unresolved double-quoted identifiers
     /// in DML statements fall back to string literals instead of raising an error.
     pub(super) dqs_dml: AtomicBool,
@@ -3964,6 +3969,14 @@ impl Connection {
 
     pub fn set_fts_merge_threshold(&self, value: i64) {
         self.fts_merge_threshold.store(value, Ordering::SeqCst);
+    }
+
+    pub fn get_fts_cache_bytes(&self) -> i64 {
+        self.fts_cache_bytes.load(Ordering::SeqCst)
+    }
+
+    pub fn set_fts_cache_bytes(&self, value: i64) {
+        self.fts_cache_bytes.store(value, Ordering::SeqCst);
     }
 
     pub fn set_dml_require_where(&self, value: bool) {
