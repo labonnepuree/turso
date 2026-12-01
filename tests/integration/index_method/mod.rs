@@ -7138,6 +7138,128 @@ fn test_fts_optimize_limit_steps_a_merge_built_off_the_writer(tmp_db: TempDataba
     }
 }
 
+/// A merge stopped by a crash leaves no row behind. Stopped after it staged its chunk rows and
+/// before its swap, the merged segment's rows have no registry row; stopped after the swap and
+/// before its deletes, the inputs' chunk rows stay, and the tombstone of the row it dropped names
+/// no document. The list of rows to delete lived in the stopped process: the next one's steps
+/// find them, by the `fts2/gc/` rows a merge writes and by the tombstones that name no document,
+/// and delete them before they answer 0.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test(mvcc)]
+fn test_fts_merge_stopped_by_a_crash_leaves_no_row_behind(tmp_db: TempDatabase) {
+    let path = tmp_db.path.clone();
+    let (opts, flags, mvcc) = (tmp_db.db_opts, tmp_db.db_flags, tmp_db.enable_mvcc);
+    let mut db = tmp_db;
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    for segment in 0..4 {
+        conn.execute(format!(
+            "INSERT INTO docs SELECT value, 'common row ' || value FROM generate_series({}, {})",
+            segment * 20,
+            segment * 20 + 19
+        ))
+        .unwrap();
+    }
+    drop(conn);
+    let step = |conn: &Arc<turso_core::Connection>| -> i64 {
+        match limbo_exec_rows(conn, "OPTIMIZE INDEX docs_fts LIMIT 1").as_slice() {
+            [row] => match row.as_slice() {
+                [rusqlite::types::Value::Integer(bytes)] => *bytes,
+                other => panic!("unexpected answer {other:?}"),
+            },
+            other => panic!("unexpected answer {other:?}"),
+        }
+    };
+    // The backing rows' paths: registered segments, and every other row.
+    let dump = |db: &TempDatabase, conn: &Arc<turso_core::Connection>| -> Vec<String> {
+        conn.execute("BEGIN").unwrap();
+        let _ = limbo_exec_rows(conn, "SELECT count(*) FROM docs");
+        let mut dumper =
+            turso_core::index_method::fts::FtsBackingRowDumper::new(conn, MAIN_DB_ID, "docs_fts")
+                .unwrap();
+        run(db, || dumper.step()).unwrap();
+        let rows = std::mem::take(&mut dumper.rows);
+        drop(dumper);
+        conn.execute("ROLLBACK").unwrap();
+        rows.into_iter().map(|(path, ..)| path).collect()
+    };
+    let registered = |paths: &[String]| -> std::collections::HashSet<String> {
+        paths
+            .iter()
+            .filter_map(|path| path.strip_prefix("fts2/seg/"))
+            .map(str::to_string)
+            .collect()
+    };
+    let stranded = |paths: &[String]| -> Vec<String> {
+        let registered = registered(paths);
+        paths
+            .iter()
+            .filter(|path| {
+                path.strip_prefix("fts2/chunk/")
+                    .is_some_and(|rest| !registered.contains(rest.split('/').next().unwrap()))
+            })
+            .cloned()
+            .collect()
+    };
+    let mut live = 80;
+    for (forgotten, stop_after_swap) in [(5, false), (25, true)] {
+        let conn = db.connect_limbo();
+        conn.execute(format!("DELETE FROM docs WHERE id = {forgotten}"))
+            .unwrap();
+        live -= 1;
+        let before = registered(&dump(&db, &conn));
+        // Step until the merge staged its rows (a segment no registry row names), or until it
+        // swapped them in (an input's registry row is gone, its chunk rows not yet).
+        let mut steps = 0;
+        loop {
+            assert!(step(&conn) > 0, "the merge ended before the stop");
+            let paths = dump(&db, &conn);
+            let swapped = !before.is_subset(&registered(&paths));
+            if !stranded(&paths).is_empty() && swapped == stop_after_swap {
+                break;
+            }
+            steps += 1;
+            assert!(steps < 100_000, "the merge never reached the stop");
+        }
+        // The crash: the process's memory goes, the rows stay.
+        drop(conn);
+        drop(db);
+        db = TempDatabase::builder()
+            .with_db_path(&path)
+            .with_opts(opts)
+            .with_flags(flags)
+            .with_mvcc(mvcc)
+            .build();
+        let conn = db.connect_limbo();
+        let mut steps = 0;
+        while step(&conn) > 0 {
+            steps += 1;
+            assert!(steps < 100_000, "the steps never ended");
+        }
+        let paths = dump(&db, &conn);
+        assert_eq!(
+            stranded(&paths),
+            Vec::<String>::new(),
+            "stop after swap: {stop_after_swap}"
+        );
+        for path in &paths {
+            assert!(!path.starts_with("fts2/gc/"), "{path}");
+            assert!(!path.starts_with("fts2/tomb/"), "{path}");
+        }
+        assert_eq!(
+            limbo_exec_rows(
+                &conn,
+                "SELECT count(*) FROM docs WHERE fts_match(body, 'common')"
+            ),
+            vec![vec![rusqlite::types::Value::Integer(live)]]
+        );
+    }
+}
+
 /// A view over the segment set reuses every segment another view opened unchanged: a new
 /// segment costs one open, not one per segment of the index. Tantivy's reader reopens all of
 /// them on each reload, which took 321 ms at 515 segments.

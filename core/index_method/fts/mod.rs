@@ -78,11 +78,11 @@ pub use unicode61::unicode61_tokens_for_test;
 use directory::{BuildDirectory, SnapshotDirectory};
 use format::{
     alive_bitset_bytes, document_tombstone_path, parse_document_identity, parse_segment_id,
-    segment_chunk_path, segment_chunk_prefix, segment_registry_path, synthesize_meta_json,
-    tombstone_del_file_name, with_tantivy_footer, ControlRecord, DocumentIdentity, FtsControl,
-    LoadedSegment, SegmentData, SegmentDescriptor, SegmentFileEntry, SegmentIdentities,
-    SegmentMetaSpec, FTS2_CONTROL_PATH, FTS2_PATH_PREFIX, FTS2_SEGMENT_PREFIX, FTS2_TOMB_PREFIX,
-    FTS_STORAGE_FORMAT_VERSION,
+    segment_chunk_path, segment_chunk_prefix, segment_gc_path, segment_registry_path,
+    synthesize_meta_json, tombstone_del_file_name, with_tantivy_footer, ControlRecord,
+    DocumentIdentity, FtsControl, LoadedSegment, SegmentData, SegmentDescriptor, SegmentFileEntry,
+    SegmentIdentities, SegmentMetaSpec, FTS2_CONTROL_PATH, FTS2_GC_PREFIX, FTS2_PATH_PREFIX,
+    FTS2_SEGMENT_PREFIX, FTS2_TOMB_PREFIX, FTS_STORAGE_FORMAT_VERSION,
 };
 use rows::{
     chunk_rows, row_fields, seek_key_for_path, PathTarget, PendingRow, RowDeleter, RowInserter,
@@ -784,6 +784,12 @@ struct BackgroundMerge {
     pending: HashMap<usize, MergeProgress>,
     /// Numbers the jobs, so a commit applies its progress to its own job.
     last_job: u64,
+    /// Whether this process queued the rows a merge stopped by a crash left:
+    /// the chunk rows of the segments `fts2/gc/` rows name that no registry
+    /// row names, those `fts2/gc/` rows, and the tombstones that name no
+    /// document. A load finds them (`FtsCursor::orphans`) while no job has
+    /// started in this process; the first step queues them as garbage.
+    swept: bool,
 }
 
 struct MergeJob {
@@ -1590,6 +1596,11 @@ pub struct FtsCursor {
     /// Identities of every visible tombstone row.
     scan_tombs: HashSet<DocumentIdentity>,
     scan_data: HashMap<SegmentId, Arc<SegmentData>>,
+    /// The `fts2/gc/` rows the scan read: segments whose chunk rows may
+    /// outlive them.
+    scan_gc: Vec<SegmentDescriptor>,
+    /// What the last load found a crash left (`BackgroundMerge::swept`).
+    orphans: Vec<ChunkRow>,
     /// When true, `open` stops after format detection instead of loading
     /// the snapshot (the insert fast path).
     probe_only: bool,
@@ -1674,6 +1685,8 @@ impl FtsCursor {
             scan_descriptors: Vec::new(),
             scan_tombs: HashSet::default(),
             scan_data: HashMap::default(),
+            scan_gc: Vec::new(),
+            orphans: Vec::new(),
             probe_only: false,
             view: None,
             cached_parser: None,
@@ -2015,6 +2028,7 @@ impl FtsCursor {
                     self.scan_descriptors.clear();
                     self.scan_tombs.clear();
                     self.scan_data.clear();
+                    self.scan_gc.clear();
                     self.state = FtsState::SeekControl;
                 }
                 FtsState::SeekControl => {
@@ -2141,7 +2155,8 @@ impl FtsCursor {
                         LimboError::InternalError("cursor not initialized".into())
                     })?;
                     if !*seeked {
-                        let seek_key = seek_key_for_path(FTS2_SEGMENT_PREFIX)?;
+                        // The `fts2/gc/` rows sort right before the registry.
+                        let seek_key = seek_key_for_path(FTS2_GC_PREFIX)?;
                         let seek_result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(seek_key.as_record_ref()),
                             SeekOp::GE { eq_only: false },
@@ -2176,6 +2191,13 @@ impl FtsCursor {
                         LimboError::Corrupt("FTS cursor has no record payload".into())
                     })?;
                     let (path, _, bytes) = row_fields(record)?;
+                    if let Some(uuid) = path.strip_prefix(FTS2_GC_PREFIX) {
+                        let segment_id = parse_segment_id(uuid)?;
+                        self.scan_gc
+                            .push(SegmentDescriptor::decode(segment_id, &bytes)?);
+                        *advance_pending = true;
+                        continue;
+                    }
                     let Some(uuid) = path.strip_prefix(FTS2_SEGMENT_PREFIX) else {
                         // Rows sit in key order and nothing sorts between
                         // the segment and tombstone ranges, so the only
@@ -2384,6 +2406,10 @@ impl FtsCursor {
                     if !self.snapshot_loaded {
                         // Adopt the scan results as the visible set.
                         let descriptors = std::mem::take(&mut self.scan_descriptors);
+                        let registered: HashSet<SegmentId> = descriptors
+                            .iter()
+                            .map(|descriptor| descriptor.segment_id)
+                            .collect();
                         let tombs = std::mem::take(&mut self.scan_tombs);
                         let mut data_by_id = std::mem::take(&mut self.scan_data);
                         let mut applied_tombstones = 0usize;
@@ -2419,6 +2445,30 @@ impl FtsCursor {
                                 applied = applied_tombstones,
                                 "FTS store has tombstone rows naming no visible document"
                             );
+                        }
+                        // While no merge has run in this process, what
+                        // one stopped by a crash left (BackgroundMerge::swept).
+                        let gc = std::mem::take(&mut self.scan_gc);
+                        if !self.shared.merge.lock().swept {
+                            let mut orphans: Vec<ChunkRow> = Vec::new();
+                            for descriptor in &gc {
+                                if !registered.contains(&descriptor.segment_id) {
+                                    orphans.extend(chunk_row_sizes(descriptor));
+                                }
+                                orphans.push((segment_gc_path(&descriptor.segment_id), 0, 0));
+                            }
+                            let applied: HashSet<DocumentIdentity> = self
+                                .segments
+                                .iter()
+                                .flat_map(LoadedSegment::tombstoned_identities)
+                                .collect();
+                            orphans.extend(
+                                tombs
+                                    .iter()
+                                    .filter(|identity| !applied.contains(identity))
+                                    .map(|identity| (document_tombstone_path(*identity), 0, 0)),
+                            );
+                            self.orphans = orphans;
                         }
                         self.snapshot_loaded = true;
                         // A full scan is ground truth for the auto-merge
@@ -3070,6 +3120,10 @@ impl FtsCursor {
         if merge.pending.contains_key(&key) {
             return Ok(BackgroundStep::Done);
         }
+        if !merge.swept {
+            merge.swept = true;
+            merge.garbage.extend(std::mem::take(&mut self.orphans));
+        }
         if !merge.garbage.is_empty() {
             let mut bytes = 0;
             let targets: Vec<PathTarget> = merge
@@ -3134,10 +3188,13 @@ impl FtsCursor {
         let visible: HashSet<SegmentId> = self.segments.iter().map(LoadedSegment::id).collect();
         if !job.inputs.iter().all(|id| visible.contains(id)) {
             // Another merge replaced an input: drop the build and its rows.
-            let dropped: Vec<ChunkRow> = rows
+            let mut dropped: Vec<ChunkRow> = rows
                 .iter()
                 .map(|row| (row.path.clone(), row.chunk_no, row.bytes.len() as u64))
                 .collect();
+            if let Some((segment, _)) = &outcome {
+                dropped.push((segment_gc_path(&segment.id()), 0, 0));
+            }
             if let (Some((segment, _)), Some(mapped)) = (&outcome, self.mapped()) {
                 mapped.remove_segment(&segment.id());
             }
@@ -3148,7 +3205,7 @@ impl FtsCursor {
         let (number, staged) = (job.number, job.staged);
         let step = if staged < rows.len() {
             let mut bytes = 0;
-            let batch: Vec<PendingRow> = rows[staged..]
+            let chunks: Vec<PendingRow> = rows[staged..]
                 .iter()
                 .take(FTS_STEP_ROWS)
                 .take_while(|row| {
@@ -3158,11 +3215,25 @@ impl FtsCursor {
                 })
                 .cloned()
                 .collect();
+            let written = chunks.len();
+            // With its first chunk rows, the segment's `fts2/gc/` row: a crash
+            // before the swap leaves rows a later process finds by it.
+            let mut batch = Vec::with_capacity(written + 1);
+            if staged == 0 {
+                if let Some((segment, all_rows)) = &outcome {
+                    batch.extend(all_rows.last().map(|registry| PendingRow {
+                        path: segment_gc_path(&segment.id()),
+                        chunk_no: 0,
+                        bytes: registry.bytes.clone(),
+                    }));
+                }
+            }
+            batch.extend(chunks);
             merge.pending.insert(
                 key,
                 MergeProgress {
                     job: number,
-                    staged: Some(staged + batch.len()),
+                    staged: Some(staged + written),
                     ..MergeProgress::default()
                 },
             );
@@ -3223,7 +3294,7 @@ impl FtsCursor {
             inputs: inputs.iter().map(|segment| segment.id()).collect(),
             input_rows: inputs
                 .iter()
-                .flat_map(|segment| chunk_row_sizes(segment))
+                .flat_map(|segment| chunk_row_sizes(&segment.descriptor))
                 .collect(),
             input_bytes: inputs.iter().map(|segment| segment.bytes()).sum(),
             dropped: inputs
@@ -3303,9 +3374,17 @@ impl FtsCursor {
         let mut new_segments = Vec::new();
         let mut tombstoned = Vec::new();
         let mut replaced = Vec::new();
+        // Each input's `fts2/gc/` row: a crash before its chunk rows are
+        // deleted leaves rows a later process finds by it.
+        let mut inserts = Vec::new();
         for segment in &self.segments {
             let id = segment.id();
             if inputs.contains(&id) {
+                inserts.push(PendingRow {
+                    path: segment_gc_path(&id),
+                    chunk_no: 0,
+                    bytes: segment.descriptor.encode()?,
+                });
                 tombstoned.extend(segment.tombstoned_identities());
                 if mapped.is_some() {
                     replaced.push(id);
@@ -3323,8 +3402,9 @@ impl FtsCursor {
                 .or_default()
                 .extend(replaced);
         }
-        let mut inserts = Vec::new();
+        let mut deletes = Vec::new();
         if let Some((segment, rows)) = outcome {
+            deletes.push(PathTarget::Exact(segment_gc_path(&segment.id())));
             let mut segment = segment.clone();
             segment.deleted = tombstoned
                 .into_iter()
@@ -3351,7 +3431,7 @@ impl FtsCursor {
         shared.stats.segment_builds.fetch_add(1, Ordering::Relaxed);
         self.publish = Some(PendingPublish {
             inserter: Some(RowInserter::new(inserts)),
-            deleter: None,
+            deleter: Some(RowDeleter::new(deletes)),
             apply: PublishApply::ReplaceSegments(new_segments),
         });
         Ok(())
@@ -3361,7 +3441,11 @@ impl FtsCursor {
     /// the garbage rows. Positive while anything is left.
     fn background_bytes_left(&self, limit: u64) -> u64 {
         let merge = self.shared.merge.lock();
-        let garbage: u64 = merge.garbage.iter().map(|(_, _, size)| size).sum();
+        let garbage: u64 = merge
+            .garbage
+            .iter()
+            .map(|(_, _, size)| (*size).max(1))
+            .sum();
         let job = merge.job.as_ref().map_or(0, |job| job.input_bytes.max(1));
         self.step_bytes_left(limit).max(job) + garbage
     }
@@ -3385,6 +3469,9 @@ impl FtsCursor {
         if progress.swapped {
             if let Some(job) = merge.job.take() {
                 merge.garbage.extend(job.input_rows);
+                merge
+                    .garbage
+                    .extend(job.inputs.iter().map(|id| (segment_gc_path(id), 0, 0)));
                 merge.garbage.extend(
                     job.dropped
                         .iter()
@@ -3648,6 +3735,8 @@ impl FtsCursor {
         self.scan_descriptors.clear();
         self.scan_tombs.clear();
         self.scan_data.clear();
+        self.scan_gc.clear();
+        self.orphans.clear();
         self.control = None;
         self.invalidate_snapshot_view();
         self.fts_dir_cursor = None;
@@ -3977,11 +4066,11 @@ fn map_files(mapped: &mapped::MappedSegments, segment: &mut LoadedSegment) {
 }
 
 /// A segment's chunk rows, with their sizes.
-fn chunk_row_sizes(segment: &LoadedSegment) -> Vec<ChunkRow> {
+fn chunk_row_sizes(descriptor: &SegmentDescriptor) -> Vec<ChunkRow> {
     let chunk = DEFAULT_CHUNK_SIZE as u64;
-    let id = segment.id();
+    let id = descriptor.segment_id;
     let mut rows = Vec::new();
-    for (file_ord, file) in segment.descriptor.files.iter().enumerate() {
+    for (file_ord, file) in descriptor.files.iter().enumerate() {
         let path = segment_chunk_path(&id, file_ord as u32);
         for chunk_no in 0..file.num_chunks {
             let start = u64::from(chunk_no) * chunk;
