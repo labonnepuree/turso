@@ -1129,8 +1129,6 @@ impl FtsHitStream {
     }
 }
 
-/// Cursor for executing FTS operations (queries, inserts, deletes).
-///
 /// Register the custom tokenizers in a tokenizer manager.
 fn register_tokenizers_into(
     tokenizers: &tantivy::tokenizer::TokenizerManager,
@@ -1169,6 +1167,8 @@ fn index_analyzer(schema: &Schema, field: Field, ngram_window: (usize, usize)) -
         .expect("the index's tokenizer is registered")
 }
 
+/// Cursor for executing FTS operations (queries, inserts, deletes).
+///
 /// A write cursor never opens a Tantivy `IndexWriter`: it buffers documents
 /// and builds one immutable segment per flush boundary through
 /// `SegmentWriter`, then publishes the segment by inserting registry and
