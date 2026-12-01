@@ -78,8 +78,9 @@ fn expected_hello() -> Vec<i64> {
 
 /// A segment's files are written once, from its chunks, and mapped after
 /// that: a search on a reopened database reads no chunk. A merge writes the
-/// merged segment's files and deletes the files of the segments it replaced;
-/// `DROP INDEX` deletes the folder.
+/// merged segment's files and, once it commits, deletes the files of the
+/// segments it replaced, leaving a tombstone for each; `DROP INDEX` deletes
+/// the folder.
 #[test]
 fn test_fts_mapped_segment_files_are_written_mapped_and_removed() {
     let path = three_segments();
@@ -101,13 +102,17 @@ fn test_fts_mapped_segment_files_are_written_mapped_and_removed() {
     assert_eq!(stats.full_snapshot_loads, Some(0));
     assert_eq!(stats.segment_count, Some(3));
 
-    // A merge leaves the merged segment's files only.
+    // A merge leaves the merged segment's files and the replaced ones' tombstones.
     conn.execute("OPTIMIZE INDEX docs_fts").unwrap();
     let left = markers(&folder);
     assert_eq!(left.len(), 1, "{:?}", names(&folder));
     let merged = left[0].trim_end_matches(".ready").to_string();
+    let (tombstones, files): (Vec<String>, Vec<String>) = names(&folder)
+        .into_iter()
+        .partition(|name| name.ends_with(".gone"));
+    assert_eq!(tombstones.len(), 3, "{:?}", names(&folder));
     assert!(
-        names(&folder).iter().all(|name| name.starts_with(&merged)),
+        files.iter().all(|name| name.starts_with(&merged)),
         "{:?}",
         names(&folder)
     );
@@ -195,4 +200,89 @@ fn test_fts_mapped_segment_files_recover_from_a_crash() {
     assert_eq!(ids(&conn, "hello"), expected_hello());
     let stats = fts_attachment_test_stats(&db, &conn, "docs", "docs_fts");
     assert_eq!(stats.full_snapshot_loads, Some(0));
+}
+
+/// The ids of the segments whose files the folder holds, tombstones aside.
+fn segment_ids(folder: &Path) -> std::collections::BTreeSet<String> {
+    names(folder)
+        .into_iter()
+        .filter(|name| !name.ends_with(".gone"))
+        .filter_map(|name| name.split('.').next().map(str::to_string))
+        .collect()
+}
+
+/// A forget, then its purge: a merge that drops the forgotten row. A search on another connection
+/// runs while the merge is open, so its snapshot still holds the replaced segments. Once the
+/// merge commits and the connections close, no file of a replaced segment is left: the merged
+/// segment, which no longer holds the forgotten row, is the only one on disk.
+#[turso_macros::test(mvcc)]
+fn test_fts_mapped_forget_leaves_no_file_of_the_forgotten_row(tmp_db: TempDatabase) {
+    let (path, db_opts, mvcc) = (tmp_db.path.clone(), tmp_db.db_opts, tmp_db.enable_mvcc);
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE words(id INTEGER PRIMARY KEY, prose TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX words_fts ON words USING fts (prose) WITH (segment_files = 'mapped')",
+    )
+    .unwrap();
+    for i in 1..=3 {
+        conn.execute(format!(
+            "INSERT INTO words VALUES ({i}, 'common filler {i}')"
+        ))
+        .unwrap();
+    }
+    conn.execute("INSERT INTO words VALUES (9, 'leakedsecret99 common')")
+        .unwrap();
+    drop(conn);
+    drop(tmp_db);
+
+    // Reopened, a warm search writes and maps every segment's files.
+    let db = TempDatabase::builder()
+        .with_db_path(&path)
+        .with_opts(db_opts)
+        .with_mvcc(mvcc)
+        .build();
+    let writer = db.connect_limbo();
+    let searcher = db.connect_limbo();
+    let search = |conn: &std::sync::Arc<turso_core::Connection>| -> Vec<i64> {
+        limbo_exec_rows(
+            conn,
+            "SELECT id FROM words WHERE fts_match(prose, 'common') ORDER BY id",
+        )
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [Value::Integer(id)] => *id,
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect()
+    };
+    assert_eq!(search(&searcher), [1, 2, 3, 9]);
+    let canonical = std::fs::canonicalize(&path).unwrap();
+    let folder = PathBuf::from(format!("{}-fts", canonical.display())).join("words_fts");
+    let replaced = segment_ids(&folder);
+    assert!(!replaced.is_empty(), "{:?}", names(&folder));
+
+    writer.execute("DELETE FROM words WHERE id = 9").unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer.execute("OPTIMIZE INDEX words_fts").unwrap();
+    assert_eq!(
+        search(&searcher),
+        [1, 2, 3],
+        "a search while the merge is open"
+    );
+    writer.execute("COMMIT").unwrap();
+    assert_eq!(search(&searcher), [1, 2, 3]);
+    drop(searcher);
+    drop(writer);
+    drop(db);
+
+    let left: Vec<String> = segment_ids(&folder)
+        .intersection(&replaced)
+        .cloned()
+        .collect();
+    assert!(
+        left.is_empty(),
+        "files of replaced segments left: {:?}",
+        names(&folder)
+    );
 }

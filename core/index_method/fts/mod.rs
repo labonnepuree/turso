@@ -587,6 +587,11 @@ struct FtsShared {
     fts5_lengths: Mutex<HashMap<SegmentId, u64>>,
     /// The index's folder of mapped segment files, once a cursor opened it.
     mapped: Mutex<Option<Arc<mapped::MappedSegments>>>,
+    /// Segments a merge replaced, by the connection whose transaction has not
+    /// ended. Its commit retires their files and its rollback forgets them.
+    /// They wait here, not in the merging cursor: a later statement's cursor
+    /// for the index replaces that one before the transaction ends.
+    retiring: Mutex<HashMap<usize, Vec<SegmentId>>>,
 }
 
 impl std::fmt::Debug for FtsShared {
@@ -2556,11 +2561,14 @@ impl FtsCursor {
         );
         let mut deletes = Vec::new();
         let mut new_segments = Vec::new();
+        // The replaced segments' files stay until the merge commits: until
+        // then they are the index's truth for every other snapshot.
+        let mut replaced = Vec::new();
         for segment in &self.segments {
             let id = segment.id();
             if candidate_ids.contains(&id) {
-                if let Some(mapped) = &mapped {
-                    mapped.remove_segment(&id);
+                if mapped.is_some() {
+                    replaced.push(id);
                 }
                 deletes.push(PathTarget::Prefix(segment_chunk_prefix(&id)));
                 deletes.extend(
@@ -2572,6 +2580,14 @@ impl FtsCursor {
             } else {
                 new_segments.push(segment.clone());
             }
+        }
+        if !replaced.is_empty() {
+            self.shared
+                .retiring
+                .lock()
+                .entry(self.connection_key())
+                .or_default()
+                .extend(replaced);
         }
         let mut inserts = Vec::new();
         if let Some((mut segment, rows)) = merged {
@@ -2734,6 +2750,32 @@ impl FtsCursor {
                 }
                 Value::Null | Value::Text(_) | Value::Blob(_) => None,
             },
+        }
+    }
+
+    /// This cursor's connection, the key of `FtsShared::retiring`.
+    fn connection_key(&self) -> usize {
+        self.connection
+            .as_ref()
+            .map_or(0, |connection| connection.as_ptr() as usize)
+    }
+
+    /// Once the transaction committed: the segments its merges replaced lose
+    /// their files, and no search writes them again. A statement or savepoint
+    /// rollback keeps them listed: retiring a segment that stayed only keeps
+    /// it in memory, while keeping a replaced one would keep its words on disk.
+    fn retire_replaced(&mut self) {
+        let Some(replaced) = self.shared.retiring.lock().remove(&self.connection_key()) else {
+            return;
+        };
+        if let Some(mapped) = mapped_segments(
+            &self.shared,
+            self.mapped_files,
+            self.connection.as_ref(),
+            self.database_id,
+            &self.index_name,
+        ) {
+            mapped.retire(&replaced);
         }
     }
 
@@ -3927,9 +3969,11 @@ impl IndexMethodCursor for FtsCursor {
     fn on_transaction_committed(&mut self, _context: &IndexMethodContext) {
         // Own segments are durable now; the shared byte cache entries stay.
         self.own_published.clear();
+        self.retire_replaced();
     }
 
     fn on_transaction_rolled_back(&mut self, _context: &IndexMethodContext) {
+        self.shared.retiring.lock().remove(&self.connection_key());
         self.purge_own_published();
         self.reset_to_init();
     }

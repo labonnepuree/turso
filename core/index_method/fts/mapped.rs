@@ -15,15 +15,23 @@
 //!   worst it leaves temporary files, files of a segment no registry row
 //!   names, or a segment without its marker. The first open of the index in a
 //!   process deletes them.
-//! - A merge writes its segment's files and deletes the files of the segments
-//!   it replaces. A rollback deletes the files of the segments it discards,
-//!   and `DROP INDEX` deletes the folder.
+//! - A merge writes its segment's files. Once its transaction commits, the
+//!   segments it replaced are retired: a tombstone `<segment id>.gone` goes
+//!   first, then their files. No search writes a retired segment again, in
+//!   this process or, through the tombstone, in another, so a purge leaves no
+//!   file of a forgotten row once it commits. A search that mapped a retired
+//!   file keeps reading it: the file's name is gone at once, and the OS frees
+//!   its blocks when the last mapping closes.
+//! - A rollback deletes the files of the segments it discards, and
+//!   `DROP INDEX` deletes the folder.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
+use parking_lot::Mutex;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use tantivy::directory::{Directory, MmapDirectory, OwnedBytes};
 use tantivy::index::SegmentId;
@@ -32,7 +40,13 @@ use super::format::SegmentDescriptor;
 use crate::{LimboError, Result};
 
 const MARKER_EXT: &str = "ready";
+const GONE_EXT: &str = "gone";
 const TEMP_TAG: &str = ".tmp-";
+
+/// How long a retired segment's tombstone stays, for a search in another
+/// process that began before the merge committed: far longer than any
+/// statement. This process remembers its retired segments until it ends.
+const GONE_KEEP: Duration = Duration::from_secs(3600);
 
 /// Makes each temporary name of this process unique.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +56,9 @@ pub(super) struct MappedSegments {
     folder: PathBuf,
     directory: MmapDirectory,
     swept: AtomicBool,
+    /// Segments a committed merge replaced, in this process: never written
+    /// again. Writes publish their marker under this lock.
+    retired: Mutex<HashSet<SegmentId>>,
 }
 
 impl std::fmt::Debug for MappedSegments {
@@ -99,11 +116,22 @@ impl MappedSegments {
             folder,
             directory,
             swept: AtomicBool::new(false),
+            retired: Mutex::new(HashSet::default()),
         })
     }
 
     fn marker_name(id: &SegmentId) -> String {
         format!("{}.{MARKER_EXT}", id.uuid_string())
+    }
+
+    fn gone_name(id: &SegmentId) -> String {
+        format!("{}.{GONE_EXT}", id.uuid_string())
+    }
+
+    /// Whether a committed merge replaced the segment, here or in another
+    /// process.
+    fn is_retired(&self, retired: &HashSet<SegmentId>, id: &SegmentId) -> bool {
+        retired.contains(id) || self.folder.join(Self::gone_name(id)).exists()
     }
 
     /// Whether the folder holds a complete copy of the segment: its marker
@@ -124,6 +152,9 @@ impl MappedSegments {
     /// The segment's files, mapped, when the folder holds a complete copy of
     /// it. An incomplete copy is deleted.
     pub fn load(&self, descriptor: &SegmentDescriptor) -> Option<HashMap<String, OwnedBytes>> {
+        if self.is_retired(&self.retired.lock(), &descriptor.segment_id) {
+            return None;
+        }
         if !self.is_complete(descriptor) {
             self.remove_segment(&descriptor.segment_id);
             return None;
@@ -143,7 +174,9 @@ impl MappedSegments {
         Some(files)
     }
 
-    /// Writes a segment's files, then its marker, and returns them mapped.
+    /// Writes a segment's files, then its marker, and returns them mapped. A
+    /// retired segment is never written: a search whose snapshot predates the
+    /// merge that replaced it keeps it in memory.
     pub fn write(
         &self,
         descriptor: &SegmentDescriptor,
@@ -151,6 +184,10 @@ impl MappedSegments {
     ) -> Result<HashMap<String, OwnedBytes>> {
         if !names_are_plain(descriptor) {
             return Err(io_error("a file is not named <segment id>.<ext>"));
+        }
+        let id = descriptor.segment_id;
+        if self.is_retired(&self.retired.lock(), &id) {
+            return Err(io_error("a committed merge replaced this segment"));
         }
         let marker = Self::marker_name(&descriptor.segment_id);
         // A marker from a write that did not finish goes before any file.
@@ -170,8 +207,19 @@ impl MappedSegments {
             self.write_file(&file.name, bytes.as_slice())?;
         }
         self.sync_folder()?;
-        self.write_file(&marker, &descriptor.encode()?)?;
-        self.sync_folder()?;
+        {
+            // A merge that committed while the files were written retired the
+            // segment: its files go, written or not. Otherwise the marker
+            // goes in before any later retirement, which then deletes it all.
+            let retired = self.retired.lock();
+            if self.is_retired(&retired, &id) {
+                drop(retired);
+                self.remove_segment(&id);
+                return Err(io_error("a committed merge replaced this segment"));
+            }
+            self.write_file(&marker, &descriptor.encode()?)?;
+            self.sync_folder()?;
+        }
         self.load(descriptor)
             .ok_or_else(|| io_error("the files just written are not complete"))
     }
@@ -198,16 +246,44 @@ impl MappedSegments {
         self.directory.sync_directory().map_err(io_error)
     }
 
-    /// Deletes a segment's marker, then every file named after it. A file the
-    /// OS keeps (a mapped file on Windows) is left for the next sweep.
+    /// Deletes a segment's marker, then every file named after it but its
+    /// tombstone. A file the OS keeps (a mapped file on Windows) is left for
+    /// the next sweep.
     pub fn remove_segment(&self, id: &SegmentId) {
         let _ = fs::remove_file(self.folder.join(Self::marker_name(id)));
         let prefix = format!("{}.", id.uuid_string());
+        let gone = Self::gone_name(id);
         let Ok(entries) = fs::read_dir(&self.folder) else {
             return;
         };
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && name != gone {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Segments a committed merge replaced. Each gets its tombstone, then
+    /// loses its files, under the lock writes publish their marker under.
+    pub fn retire(&self, ids: &[SegmentId]) {
+        let mut retired = self.retired.lock();
+        for id in ids {
+            retired.insert(*id);
+            let _ = fs::File::create(self.folder.join(Self::gone_name(id)));
+            self.remove_segment(id);
+        }
+        drop(retired);
+        let _ = self.sync_folder();
+        self.remove_old_tombstones();
+    }
+
+    fn remove_old_tombstones(&self) {
+        let Ok(entries) = fs::read_dir(&self.folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if is_old_tombstone(&entry) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -232,11 +308,28 @@ impl MappedSegments {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(&format!(".{GONE_EXT}")) && !is_old_tombstone(&entry) {
+                continue;
+            }
             if !keep.contains(&name) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
+}
+
+/// A tombstone older than [GONE_KEEP].
+fn is_old_tombstone(entry: &fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_string_lossy()
+        .ends_with(&format!(".{GONE_EXT}"))
+        && entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > GONE_KEEP)
 }
 
 /// Deletes an index's folder and everything in it.
