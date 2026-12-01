@@ -5867,17 +5867,35 @@ impl Index {
                     if unique {
                         bail_parse_error!("custom index module do not support UNIQUE indices");
                     }
-                    let parameters = resolve_index_method_parameters(with_clause)?;
-                    let Some(module) = syms.index_methods.get(using.as_str()) else {
-                        bail_parse_error!("unknown module name: '{}'", using);
-                    };
-                    let configuration = IndexMethodConfiguration {
-                        table_name: table.name.clone(),
-                        index_name: index_name.clone(),
-                        columns: index_columns.try_clone()?,
-                        parameters,
-                    };
-                    let descriptor = module.attach(&configuration)?;
+                    // One index's definition never keeps the database from
+                    // opening: an index its method cannot attach stands in as
+                    // unavailable, and fails only what needs it.
+                    let attached =
+                        resolve_index_method_parameters(with_clause).and_then(|parameters| {
+                            let Some(module) = syms.index_methods.get(using.as_str()) else {
+                                bail_parse_error!("unknown module name: '{}'", using);
+                            };
+                            let configuration = IndexMethodConfiguration {
+                                table_name: table.name.clone(),
+                                index_name: index_name.clone(),
+                                columns: index_columns.try_clone()?,
+                                parameters,
+                            };
+                            module.attach(&configuration)
+                        });
+                    let descriptor: Arc<dyn crate::index_method::IndexMethodAttachment> =
+                        match attached {
+                            Ok(descriptor) => descriptor,
+                            Err(error) => {
+                                tracing::warn!(index = %index_name, %error, "index unavailable");
+                                Arc::new(crate::index_method::UnavailableIndexMethod::new(
+                                    using.as_str(),
+                                    &table.name,
+                                    &index_name,
+                                    error,
+                                ))
+                            }
+                        };
                     Ok(Index {
                         name: index_name,
                         table_name: normalize_ident(tbl_name.as_str()),

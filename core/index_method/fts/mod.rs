@@ -329,7 +329,11 @@ pub fn fts_match(text: &str, query: &str) -> bool {
 
 /// Parse field weights from a string like "body=2.0,title=1.0"
 /// Returns a HashMap mapping column names to tantivy 'boost factors'
-fn parse_field_weights(weights_str: &str, columns: &[IndexColumn]) -> Result<HashMap<String, f32>> {
+fn parse_field_weights(
+    weights_str: &str,
+    columns: &[IndexColumn],
+    allow_zero: bool,
+) -> Result<HashMap<String, f32>> {
     let mut weights = HashMap::default();
 
     if weights_str.is_empty() {
@@ -373,9 +377,9 @@ fn parse_field_weights(weights_str: &str, columns: &[IndexColumn]) -> Result<Has
                 "invalid weight value '{weight_str}' for column '{col_name}'. Expected a number (e.g., 2.0)",
             ))
         })?;
-        if !weight.is_finite() || weight <= 0.0 {
+        if !weight.is_finite() || weight < 0.0 || (weight == 0.0 && !allow_zero) {
             return Err(LimboError::ParseError(format!(
-                "weight for column '{col_name}' must be finite and positive, got {weight}",
+                "weight for column '{col_name}' must be finite and positive, or 0 with scoring = 'fts5', got {weight}",
             )));
         }
 
@@ -383,6 +387,31 @@ fn parse_field_weights(weights_str: &str, columns: &[IndexColumn]) -> Result<Has
     }
 
     Ok(weights)
+}
+
+/// Each text column becomes a Tantivy field of its own name, and Tantivy
+/// refuses two fields of one name by panicking. A column named like another
+/// or like a field the index keeps for itself is refused here, before any
+/// schema changes: at CREATE INDEX, and at a column's rename.
+fn check_field_names<'a>(names: impl Iterator<Item = &'a str>, fts5: bool) -> Result<()> {
+    let mut reserved = vec![ROWID_FIELD, IDENTITY_HI_FIELD, IDENTITY_LO_FIELD];
+    if fts5 {
+        reserved.push(fts5_bm25::LENGTH_FIELD);
+    }
+    let mut seen = HashSet::default();
+    for name in names {
+        if reserved.contains(&name) {
+            return Err(LimboError::ParseError(format!(
+                "FTS cannot index a column named '{name}': the index keeps a field of that name"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(LimboError::ParseError(format!(
+                "FTS cannot index column '{name}' twice"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Factory for creating FTS index attachments.
@@ -719,23 +748,7 @@ impl FtsIndexAttachment {
             )));
         }
 
-        // Parse field weights from WITH clause: weights='body=2.0,title=1.0'
-        let field_weights = if let Some(weights_value) = parameters.get(UncasedStr::new("weights"))
-        {
-            let weights_str = match weights_value {
-                Value::Text(t) => {
-                    let s = t.to_string();
-                    s.trim_matches(|c| c == '\'' || c == '"').to_string()
-                }
-                _ => String::new(),
-            };
-            parse_field_weights(&weights_str, &cfg.columns)?
-        } else {
-            HashMap::default()
-        };
-
-        // FTS5's ranking: WITH (scoring = 'fts5', extra_tokens = N). Its weights are read again
-        // as f64, as FTS5's bm25() reads them; `parse_field_weights` validated them above.
+        // FTS5's ranking: WITH (scoring = 'fts5', extra_tokens = '<column>').
         let scoring = match parameters.get(UncasedStr::new("scoring")) {
             None => "bm25".to_string(),
             Some(Value::Text(t)) => t
@@ -753,18 +766,55 @@ impl FtsIndexAttachment {
                 )))
             }
         };
-        let extra_tokens = match parameters.get(UncasedStr::new("extra_tokens")) {
-            None => 0,
-            Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) if *v >= 0 && fts5_scoring => {
-                u64::try_from(*v).expect("checked to be non-negative")
+        // `extra_tokens` names the index's last column, which holds each
+        // row's tokens of the FTS5 columns this index does not hold. It is
+        // counted in the row's length, and neither indexed nor searched.
+        let extra_tokens_column = match parameters.get(UncasedStr::new("extra_tokens")) {
+            None => false,
+            Some(Value::Text(t)) if fts5_scoring => {
+                let name = t.to_string();
+                let name = name.trim_matches(|c| c == '\'' || c == '"');
+                match cfg.columns.last() {
+                    Some(last) if cfg.columns.len() > 1 && last.name.eq_ignore_ascii_case(name) => {
+                        true
+                    }
+                    _ => {
+                        return Err(LimboError::ParseError(format!(
+                            "FTS WITH parameter 'extra_tokens' must name the index's last column, after its text columns, got '{name}'"
+                        )))
+                    }
+                }
             }
             Some(_) => {
                 return Err(LimboError::ParseError(
-                    "FTS WITH parameter 'extra_tokens' must be a non-negative integer, with scoring = 'fts5'"
+                    "FTS WITH parameter 'extra_tokens' names the index's last column, with scoring = 'fts5'"
                         .to_string(),
                 ))
             }
         };
+        let text_count = cfg.columns.len() - usize::from(extra_tokens_column);
+        check_field_names(
+            cfg.columns[..text_count].iter().map(|c| c.name.as_str()),
+            fts5_scoring,
+        )?;
+
+        // Parse field weights from WITH clause: weights='body=2.0,title=1.0'
+        let field_weights = if let Some(weights_value) = parameters.get(UncasedStr::new("weights"))
+        {
+            let weights_str = match weights_value {
+                Value::Text(t) => {
+                    let s = t.to_string();
+                    s.trim_matches(|c| c == '\'' || c == '"').to_string()
+                }
+                _ => String::new(),
+            };
+            parse_field_weights(&weights_str, &cfg.columns[..text_count], fts5_scoring)?
+        } else {
+            HashMap::default()
+        };
+
+        // FTS5's weights, read again as f64, as FTS5's bm25() reads them;
+        // `parse_field_weights` validated them above.
         let mut fts5_weights: HashMap<String, f64> = HashMap::default();
         if fts5_scoring {
             if let Some(Value::Text(t)) = parameters.get(UncasedStr::new("weights")) {
@@ -793,8 +843,8 @@ impl FtsIndexAttachment {
         let identity_lo_field =
             schema_builder.add_u64_field(IDENTITY_LO_FIELD, tantivy::schema::FAST);
 
-        let mut text_fields = Vec::with_capacity(cfg.columns.len());
-        for col in &cfg.columns {
+        let mut text_fields = Vec::with_capacity(text_count);
+        for col in &cfg.columns[..text_count] {
             let opts = tantivy::schema::TextOptions::default().set_indexing_options(
                 tantivy::schema::TextFieldIndexing::default()
                     .set_tokenizer(&tokenizer_name)
@@ -810,15 +860,16 @@ impl FtsIndexAttachment {
                 .collect(),
             length_field: schema_builder
                 .add_u64_field(fts5_bm25::LENGTH_FIELD, tantivy::schema::FAST),
-            extra_tokens,
+            extra_tokens_column,
         });
 
         let schema = schema_builder.build();
 
         // Build query patterns for FTS
         // Order matters: more specific patterns should come first
-        let cols = cfg
-            .columns
+        // The query names the text columns only: an `extra_tokens` column is
+        // counted, never searched.
+        let cols = cfg.columns[..text_count]
             .iter()
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>()
@@ -901,6 +952,19 @@ impl IndexMethodAttachment for FtsIndexAttachment {
 
     fn init(&self) -> Result<Box<dyn IndexMethodCursor>> {
         Ok(Box::new(FtsCursor::new(self)))
+    }
+
+    fn check_column_rename(&self, old: &str, new: &str) -> Result<()> {
+        check_field_names(
+            self.text_fields.iter().map(|(col, _)| {
+                if col.name.eq_ignore_ascii_case(old) {
+                    new
+                } else {
+                    col.name.as_str()
+                }
+            }),
+            self.fts5.is_some(),
+        )
     }
 }
 
@@ -3048,9 +3112,30 @@ impl IndexMethodCursor for FtsCursor {
         }
 
         if let (Some(fts5), Some(analyzer)) = (&self.fts5, &self.fts5_analyzer) {
-            // The row's length as FTS5 counts it: every token of every column.
+            // The row's length as FTS5 counts it: every token of every
+            // column, and the row's `extra_tokens`.
+            let columns = &values[..values.len() - 1];
+            let (columns, extra) = match columns.split_last() {
+                Some((extra, texts)) if fts5.extra_tokens_column => (texts, Some(extra)),
+                _ => (columns, None),
+            };
+            let extra = match extra {
+                None | Some(Register::Value(Value::Null)) => 0,
+                Some(Register::Value(Value::Numeric(crate::numeric::Numeric::Integer(n))))
+                    if *n >= 0 =>
+                {
+                    *n as u64
+                }
+                Some(_) => {
+                    return Err(LimboError::InternalError(
+                        "FTS: the extra_tokens column must hold a non-negative integer or NULL"
+                            .into(),
+                    )
+                    .into())
+                }
+            };
             let mut texts: Vec<String> = Vec::new();
-            for reg in &values[..values.len() - 1] {
+            for reg in columns {
                 match reg {
                     Register::Value(Value::Text(t)) => texts.push(t.as_str().to_string()),
                     Register::Value(Value::Null) => {}
@@ -3060,7 +3145,7 @@ impl IndexMethodCursor for FtsCursor {
             }
             let mut analyzer = analyzer.clone();
             let length = fts5_bm25::token_count(&mut analyzer, texts.iter().map(String::as_str));
-            doc.add_u64(fts5.length_field, length);
+            doc.add_u64(fts5.length_field, length + extra);
         }
 
         self.doc_buffer.push(BufferedDoc { rowid, doc });
@@ -3219,11 +3304,14 @@ impl IndexMethodCursor for FtsCursor {
                 &deleted,
                 &self.shared.fts5_lengths,
             )?;
-            // FTS5's order: the score, then the higher rowid first among ties.
+            // SQLite's order for FTS5's matches by score: the score, then the
+            // lower rowid first among ties, the order FTS5 reads its rows in.
+            // A query that asks another order among ties says so in its own
+            // ORDER BY, which the planner sorts.
             hits.sort_by(|a, b| {
                 b.0.partial_cmp(&a.0)
                     .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(b.2.cmp(&a.2))
+                    .then(a.2.cmp(&b.2))
             });
             hits.truncate(bounded_query_limit(limit_raw, searcher.num_docs()));
             self.current_hits = hits;

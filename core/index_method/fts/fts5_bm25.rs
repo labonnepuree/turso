@@ -2,21 +2,34 @@
 //!
 //! An index made with it ranks as SQLite's FTS5 `bm25()` ranks the same
 //! rows, to the last bit, so an application can move from FTS5 without a
-//! change of order. The query is FTS5's own subset: words and `word*`
-//! prefixes, all required, and `(a OR b*)` groups, over every column. A
-//! word is one token of the index's tokenizer.
+//! change of order. Its query is the FTS5 query restricted to the index's
+//! columns, `{columns} : (query)`, in the subset of FTS5's syntax below;
+//! every other form is an error, never a different answer.
+//!
+//! - A phrase is a quoted string, `"..."` with `""` for a quote, or a
+//!   bareword of FTS5's bareword characters. The index's tokenizer splits
+//!   it into tokens, which must follow each other in a column. A `*` after
+//!   it makes its last token a prefix. A phrase with no token is left out
+//!   where FTS5 leaves it out: among phrases that follow each other, and
+//!   in a group. Anywhere else it matches nothing.
+//! - Phrases that follow each other are all required, as FTS5's implicit
+//!   `AND`. A group is `(phrase OR phrase ...)`: any of its phrases. Groups
+//!   and runs of phrases join with `AND`.
+//! - Not supported, and an error: `OR` outside a group, `NOT`, `NEAR(...)`,
+//!   `^`, `+`, column filters, nested or other groups.
 //!
 //! The score is `fts5Bm25Function` of SQLite's `fts5_aux.c`, computed in
 //! the same `f64` operations and order:
 //!
 //! - `idf = ln((N - n + 0.5) / (n + 0.5))`, or `1e-6` when that is not
 //!   positive. `N` counts the live rows and `n` the live rows that hold the
-//!   phrase in any column.
+//!   phrase in any of the index's columns.
 //! - A phrase's frequency adds its column's weight once per instance, the
-//!   columns in their order.
-//! - A row's length is its tokens over every column, plus `extra_tokens`:
-//!   the tokens of FTS5 columns this index does not hold, such as a column
-//!   of weight 0. The average is over the live rows.
+//!   columns in their order. A weight may be 0.
+//! - A row's length is its tokens over every column, plus the row's value
+//!   of the `extra_tokens` column, if the index has one: the tokens of the
+//!   FTS5 columns this index does not hold. The average is over the live
+//!   rows.
 //! - `score = Σ idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * len / avg))`
 //!   over the query's phrases in their order, with `k1 = 1.2`, `b = 0.75`.
 //!   FTS5 returns it negated; this index returns it positive.
@@ -37,165 +50,186 @@ use tantivy::{
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
-/// The fast field holding each row's token count over the index's columns.
+/// The fast field holding each row's length as FTS5 counts it.
 pub(super) const LENGTH_FIELD: &str = "fts5_length";
 
 /// How an index made with `scoring = 'fts5'` ranks.
 #[derive(Debug, Clone)]
 pub(super) struct Fts5Scoring {
-    /// Each indexed column's field and weight, in column order.
+    /// Each indexed text column's field and weight, in column order.
     pub fields: Vec<(Field, f64)>,
     pub length_field: Field,
-    pub extra_tokens: u64,
+    /// Whether the index's last column holds each row's `extra_tokens`.
+    pub extra_tokens_column: bool,
 }
 
-/// One phrase of the query: a token, or every token that starts with it.
+/// One phrase of the query: tokens that follow each other, the last one a
+/// prefix when `prefix` is set. Never empty.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Phrase {
-    pub token: String,
+    pub tokens: Vec<String>,
     pub prefix: bool,
 }
 
 /// One required part of the query: a row matches it when it holds any of
-/// its phrases.
+/// its phrases. An empty clause matches nothing.
 pub(super) type Clause = Vec<Phrase>;
 
+#[derive(Debug)]
 enum Item {
-    Word {
-        text: String,
-        prefix: bool,
-        quoted: bool,
-    },
+    Phrase { text: String },
+    Star,
+    And,
+    Or,
     Open,
     Close,
 }
 
-fn lex(query: &str) -> Result<Vec<Item>> {
-    let mut items = Vec::new();
-    let mut chars = query.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-        } else if c == '(' {
-            chars.next();
-            items.push(Item::Open);
-        } else if c == ')' {
-            chars.next();
-            items.push(Item::Close);
-        } else if c == '"' {
-            chars.next();
-            let mut text = String::new();
-            loop {
-                match chars.next() {
-                    Some('"') if chars.peek() == Some(&'"') => {
-                        chars.next();
-                        text.push('"');
-                    }
-                    Some('"') => break,
-                    Some(ch) => text.push(ch),
-                    None => return Err(parse_error("an unterminated quote")),
-                }
-            }
-            let prefix = chars.peek() == Some(&'*');
-            if prefix {
-                chars.next();
-            }
-            items.push(Item::Word {
-                text,
-                prefix,
-                quoted: true,
-            });
-        } else {
-            let mut text = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch.is_whitespace() || ch == '(' || ch == ')' || ch == '"' {
-                    break;
-                }
-                text.push(ch);
-                chars.next();
-            }
-            let prefix = text.ends_with('*');
-            if prefix {
-                text.pop();
-            }
-            items.push(Item::Word {
-                text,
-                prefix,
-                quoted: false,
-            });
-        }
-    }
-    Ok(items)
+/// FTS5's bareword characters (`sqlite3Fts5IsBareword`).
+fn bareword(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '\u{1a}' || !c.is_ascii()
 }
 
 fn parse_error(what: &str) -> LimboError {
     LimboError::InternalError(format!("FTS parse error: {what} (scoring = 'fts5')"))
 }
 
-fn phrase(text: &str, prefix: bool, analyzer: &mut TextAnalyzer) -> Result<Phrase> {
-    let mut tokens = Vec::new();
-    let mut stream = analyzer.token_stream(text);
-    while stream.advance() {
-        tokens.push(stream.token().text.clone());
-    }
-    match tokens.len() {
-        1 => Ok(Phrase {
-            token: tokens.pop().expect("one token"),
-            prefix,
-        }),
-        0 => Err(parse_error(&format!("'{text}' holds no token"))),
-        n => Err(parse_error(&format!(
-            "'{text}' is {n} tokens; ask one token a word"
-        ))),
-    }
-}
-
-/// Parses FTS5's subset: words and `word*` prefixes, all required, an
-/// optional `AND` between them, and `(a OR b*)` groups.
-pub(super) fn parse_query(query: &str, analyzer: &mut TextAnalyzer) -> Result<Vec<Clause>> {
-    let mut clauses = Vec::new();
-    let mut group: Option<(Clause, bool)> = None;
-    for item in lex(query)? {
-        match item {
-            Item::Open => {
-                if group.is_some() {
-                    return Err(parse_error("a group inside a group"));
-                }
-                group = Some((Vec::new(), true));
+fn lex(query: &str) -> Result<Vec<Item>> {
+    let mut items = Vec::new();
+    let mut chars = query.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' => {
+                chars.next();
             }
-            Item::Close => match group.take() {
-                Some((phrases, false)) if !phrases.is_empty() => clauses.push(phrases),
-                _ => return Err(parse_error("an empty group or a group that ends in OR")),
-            },
-            Item::Word {
-                text,
-                prefix,
-                quoted,
-            } => {
-                let keyword = (!quoted && !prefix).then_some(text.as_str());
-                match (&mut group, keyword) {
-                    (None, Some("AND")) => {}
-                    (Some((_, expects)), Some("OR")) if !*expects => *expects = true,
-                    (_, Some("OR" | "AND" | "NOT" | "NEAR")) => {
-                        return Err(parse_error(&format!("'{text}' here")));
-                    }
-                    (Some((phrases, expects)), _) => {
-                        if !*expects {
-                            return Err(parse_error("two phrases in a group without OR"));
+            '(' => {
+                chars.next();
+                items.push(Item::Open);
+            }
+            ')' => {
+                chars.next();
+                items.push(Item::Close);
+            }
+            '*' => {
+                chars.next();
+                items.push(Item::Star);
+            }
+            '"' => {
+                chars.next();
+                let mut text = String::new();
+                loop {
+                    match chars.next() {
+                        Some('"') if chars.peek() == Some(&'"') => {
+                            chars.next();
+                            text.push('"');
                         }
-                        phrases.push(phrase(&text, prefix, analyzer)?);
-                        *expects = false;
+                        Some('"') => break,
+                        Some(ch) => text.push(ch),
+                        None => return Err(parse_error("an unterminated string")),
                     }
-                    (None, _) => clauses.push(vec![phrase(&text, prefix, analyzer)?]),
                 }
+                items.push(Item::Phrase { text });
+            }
+            c if bareword(c) => {
+                let mut text = String::new();
+                while let Some(&ch) = chars.peek() {
+                    if !bareword(ch) {
+                        break;
+                    }
+                    text.push(ch);
+                    chars.next();
+                }
+                items.push(match text.as_str() {
+                    "AND" => Item::And,
+                    "OR" => Item::Or,
+                    "NOT" => return Err(parse_error("NOT is not supported")),
+                    _ => Item::Phrase { text },
+                });
+            }
+            other => {
+                return Err(parse_error(&format!(
+                    "'{other}' is not supported outside a string"
+                )))
             }
         }
     }
-    if group.is_some() {
-        return Err(parse_error("an unclosed group"));
+    Ok(items)
+}
+
+/// The tokens the index's tokenizer makes of a phrase's text.
+fn tokens(text: &str, analyzer: &mut TextAnalyzer) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stream = analyzer.token_stream(text);
+    while stream.advance() {
+        out.push(stream.token().text.clone());
     }
-    if clauses.is_empty() {
-        return Err(parse_error("no phrase"));
+    out
+}
+
+/// Parses the subset of FTS5's syntax in this module's comment. Each
+/// returned clause is required; a phrase with no token is already left out.
+pub(super) fn parse_query(query: &str, analyzer: &mut TextAnalyzer) -> Result<Vec<Clause>> {
+    let mut items = lex(query)?.into_iter().peekable();
+    // A phrase, then an optional `*`, as FTS5's `STRING star_opt`; `None`
+    // for a phrase with no token.
+    let mut read = |text: String, items: &mut std::iter::Peekable<std::vec::IntoIter<Item>>| {
+        let prefix = matches!(items.peek(), Some(Item::Star));
+        if prefix {
+            items.next();
+        }
+        let tokens = tokens(&text, analyzer);
+        (!tokens.is_empty()).then_some(Phrase { tokens, prefix })
+    };
+    let mut clauses = Vec::new();
+    loop {
+        // One term: a run of phrases, or a group.
+        match items.next() {
+            Some(Item::Open) => {
+                let mut group = Vec::new();
+                loop {
+                    match items.next() {
+                        Some(Item::Phrase { text }) => group.extend(read(text, &mut items)),
+                        _ => return Err(parse_error("a group holds phrases joined by OR")),
+                    }
+                    match items.next() {
+                        Some(Item::Or) => {}
+                        Some(Item::Close) => break,
+                        _ => return Err(parse_error("a group holds phrases joined by OR")),
+                    }
+                }
+                clauses.push(group);
+            }
+            Some(Item::Phrase { text }) => {
+                // Phrases that follow each other: FTS5 leaves out one with no
+                // token, and a run of nothing but those matches nothing.
+                let mut run = Vec::new();
+                let mut next = Some(text);
+                while let Some(text) = next.take() {
+                    run.extend(read(text, &mut items).map(|phrase| vec![phrase]));
+                    if let Some(Item::Phrase { .. }) = items.peek() {
+                        let Some(Item::Phrase { text }) = items.next() else {
+                            unreachable!("peeked a phrase");
+                        };
+                        next = Some(text);
+                    }
+                }
+                if run.is_empty() {
+                    clauses.push(Vec::new());
+                } else {
+                    clauses.extend(run);
+                }
+            }
+            Some(item) => return Err(parse_error(&format!("{item:?} where a phrase belongs"))),
+            None => return Err(parse_error("no phrase")),
+        }
+        match items.next() {
+            None => break,
+            Some(Item::And) => {}
+            Some(Item::Open) => return Err(parse_error("a group needs AND before it")),
+            Some(Item::Or) => return Err(parse_error("OR outside a group is not supported")),
+            Some(Item::Star) => return Err(parse_error("'*' here")),
+            Some(item) => return Err(parse_error(&format!("{item:?} after a term"))),
+        }
     }
     Ok(clauses)
 }
@@ -212,43 +246,214 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// A phrase's postings in one segment, each with its column's position.
-fn phrase_postings(
+fn io_error(e: std::io::Error) -> LimboError {
+    LimboError::InternalError(format!("FTS postings: {e}"))
+}
+
+/// The postings of one token in a field, or of every token that starts
+/// with it.
+fn token_postings(
+    segment: &SegmentReader,
+    field: Field,
+    token: &str,
+    prefix: bool,
+    option: IndexRecordOption,
+) -> Result<Vec<SegmentPostings>> {
+    let inverted = segment
+        .inverted_index(field)
+        .map_err(|e| LimboError::InternalError(format!("FTS inverted index: {e}")))?;
+    let mut out = Vec::new();
+    if prefix {
+        let start = token.as_bytes();
+        let range = inverted.terms().range().ge(start);
+        let range = match prefix_end(start) {
+            Some(end) => range.lt(end),
+            None => range,
+        };
+        let mut stream = range.into_stream().map_err(io_error)?;
+        while stream.advance() {
+            let info = stream.value().clone();
+            out.push(
+                inverted
+                    .read_postings_from_terminfo(&info, option)
+                    .map_err(io_error)?,
+            );
+        }
+    } else {
+        let term = Term::from_field_text(field, token);
+        if let Some(postings) = inverted.read_postings(&term, option).map_err(io_error)? {
+            out.push(postings);
+        }
+    }
+    Ok(out)
+}
+
+/// A phrase's documents in one column, with the instances of each.
+enum Docs {
+    /// One token's postings, its frequency the instances.
+    Postings(Box<SegmentPostings>),
+    /// A phrase of several tokens, found by position.
+    Listed { docs: Vec<(DocId, u32)>, at: usize },
+}
+
+impl Docs {
+    fn doc(&self) -> DocId {
+        match self {
+            Docs::Postings(postings) => postings.doc(),
+            Docs::Listed { docs, at } => docs.get(*at).map_or(TERMINATED, |&(doc, _)| doc),
+        }
+    }
+
+    fn advance(&mut self) -> DocId {
+        match self {
+            Docs::Postings(postings) => postings.advance(),
+            Docs::Listed { at, .. } => {
+                *at += 1;
+                self.doc()
+            }
+        }
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        match self {
+            Docs::Postings(postings) => postings.seek(target),
+            Docs::Listed { docs, at } => {
+                *at += docs[*at..].partition_point(|&(doc, _)| doc < target);
+                self.doc()
+            }
+        }
+    }
+
+    fn instances(&self) -> u32 {
+        match self {
+            Docs::Postings(postings) => postings.term_freq(),
+            Docs::Listed { docs, at } => docs.get(*at).map_or(0, |&(_, n)| n),
+        }
+    }
+
+    fn cost(&self) -> u64 {
+        match self {
+            Docs::Postings(postings) => u64::from(postings.size_hint()),
+            Docs::Listed { docs, .. } => docs.len() as u64,
+        }
+    }
+}
+
+/// The documents of a phrase of several tokens in one field, with the
+/// number of positions where all its tokens follow each other.
+fn listed_phrase(segment: &SegmentReader, field: Field, phrase: &Phrase) -> Result<Docs> {
+    let none = Docs::Listed {
+        docs: Vec::new(),
+        at: 0,
+    };
+    let with_positions = IndexRecordOption::WithFreqsAndPositions;
+    let exact = if phrase.prefix {
+        phrase.tokens.len() - 1
+    } else {
+        phrase.tokens.len()
+    };
+    let mut fixed = Vec::with_capacity(exact);
+    for token in &phrase.tokens[..exact] {
+        match token_postings(segment, field, token, false, with_positions)?.pop() {
+            Some(postings) => fixed.push(postings),
+            None => return Ok(none),
+        }
+    }
+    let mut last = Vec::new();
+    if phrase.prefix {
+        last = token_postings(
+            segment,
+            field,
+            phrase.tokens.last().expect("a phrase has a token"),
+            true,
+            with_positions,
+        )?;
+        if last.is_empty() {
+            return Ok(none);
+        }
+    }
+    // Several tokens: at least one is fixed. A posting list only moves
+    // forward, so each is sought only when it is behind.
+    let mut docs = Vec::new();
+    let mut positions: Vec<Vec<u32>> = vec![Vec::new(); exact];
+    let mut tail: Vec<u32> = Vec::new();
+    let mut scratch: Vec<u32> = Vec::new();
+    let mut doc = fixed[0].doc();
+    'docs: while doc != TERMINATED {
+        for postings in fixed.iter_mut() {
+            if postings.doc() < doc {
+                postings.seek(doc);
+            }
+            if postings.doc() != doc {
+                let found = postings.doc();
+                doc = if fixed[0].doc() < found {
+                    fixed[0].seek(found)
+                } else {
+                    fixed[0].doc()
+                };
+                continue 'docs;
+            }
+        }
+        if phrase.prefix {
+            tail.clear();
+            for postings in last.iter_mut() {
+                if postings.doc() < doc {
+                    postings.seek(doc);
+                }
+                if postings.doc() == doc {
+                    postings.positions(&mut scratch);
+                    tail.extend_from_slice(&scratch);
+                }
+            }
+            if tail.is_empty() {
+                doc = fixed[0].advance();
+                continue;
+            }
+            tail.sort_unstable();
+        }
+        for (postings, out) in fixed.iter_mut().zip(positions.iter_mut()) {
+            postings.positions(out);
+        }
+        let mut instances = 0u32;
+        'starts: for &start in &positions[0] {
+            for (offset, at) in positions.iter().enumerate().skip(1) {
+                if at.binary_search(&(start + offset as u32)).is_err() {
+                    continue 'starts;
+                }
+            }
+            if phrase.prefix && tail.binary_search(&(start + exact as u32)).is_err() {
+                continue;
+            }
+            instances += 1;
+        }
+        if instances > 0 {
+            docs.push((doc, instances));
+        }
+        doc = fixed[0].advance();
+    }
+    Ok(Docs::Listed { docs, at: 0 })
+}
+
+/// A phrase's documents in one segment, each list with its column.
+fn phrase_docs(
     segment: &SegmentReader,
     scoring: &Fts5Scoring,
     phrase: &Phrase,
-) -> Result<Vec<(usize, SegmentPostings)>> {
-    let io = |e: std::io::Error| LimboError::InternalError(format!("FTS postings: {e}"));
+) -> Result<Vec<(usize, Docs)>> {
     let mut out = Vec::new();
     for (column, &(field, _)) in scoring.fields.iter().enumerate() {
-        let inverted = segment
-            .inverted_index(field)
-            .map_err(|e| LimboError::InternalError(format!("FTS inverted index: {e}")))?;
-        if phrase.prefix {
-            let start = phrase.token.as_bytes();
-            let range = inverted.terms().range().ge(start);
-            let range = match prefix_end(start) {
-                Some(end) => range.lt(end),
-                None => range,
-            };
-            let mut stream = range.into_stream().map_err(io)?;
-            while stream.advance() {
-                let info = stream.value().clone();
-                out.push((
-                    column,
-                    inverted
-                        .read_postings_from_terminfo(&info, IndexRecordOption::WithFreqs)
-                        .map_err(io)?,
-                ));
+        if phrase.tokens.len() == 1 {
+            for postings in token_postings(
+                segment,
+                field,
+                &phrase.tokens[0],
+                phrase.prefix,
+                IndexRecordOption::WithFreqs,
+            )? {
+                out.push((column, Docs::Postings(Box::new(postings))));
             }
         } else {
-            let term = Term::from_field_text(field, &phrase.token);
-            if let Some(postings) = inverted
-                .read_postings(&term, IndexRecordOption::WithFreqs)
-                .map_err(io)?
-            {
-                out.push((column, postings));
-            }
+            out.push((column, listed_phrase(segment, field, phrase)?));
         }
     }
     Ok(out)
@@ -257,11 +462,11 @@ fn phrase_postings(
 struct List {
     phrase: usize,
     column: usize,
-    postings: SegmentPostings,
+    docs: Docs,
 }
 
-/// A clause's postings in one segment, positioned on the lowest document
-/// any of them holds.
+/// A clause's lists in one segment, positioned on the lowest document any
+/// of them holds.
 struct ClauseCursor {
     lists: Vec<List>,
     doc: DocId,
@@ -270,10 +475,7 @@ struct ClauseCursor {
 
 impl ClauseCursor {
     fn new(lists: Vec<List>) -> Self {
-        let cost = lists
-            .iter()
-            .map(|l| u64::from(l.postings.size_hint()))
-            .sum();
+        let cost = lists.iter().map(|l| l.docs.cost()).sum();
         let mut cursor = Self {
             lists,
             doc: TERMINATED,
@@ -287,7 +489,7 @@ impl ClauseCursor {
         self.doc = self
             .lists
             .iter()
-            .map(|l| l.postings.doc())
+            .map(|l| l.docs.doc())
             .min()
             .unwrap_or(TERMINATED);
     }
@@ -297,8 +499,8 @@ impl ClauseCursor {
             return self.doc;
         }
         for list in &mut self.lists {
-            if list.postings.doc() < target {
-                list.postings.seek(target);
+            if list.docs.doc() < target {
+                list.docs.seek(target);
             }
         }
         self.settle();
@@ -308,8 +510,8 @@ impl ClauseCursor {
     fn advance(&mut self) -> DocId {
         let current = self.doc;
         for list in &mut self.lists {
-            if list.postings.doc() == current {
-                list.postings.advance();
+            if list.docs.doc() == current {
+                list.docs.advance();
             }
         }
         self.settle();
@@ -317,9 +519,9 @@ impl ClauseCursor {
     }
 }
 
-/// The live rows of a segment and their tokens, `extra_tokens` excluded.
-/// A segment's sum over every document never changes, so it is kept by
-/// segment id; the deleted documents are taken off each time.
+/// The live rows of a segment and their tokens. A segment's sum over every
+/// document never changes, so it is kept by segment id; the deleted
+/// documents are taken off each time.
 fn segment_totals(
     segment: &SegmentReader,
     deleted: Option<&BTreeSet<u32>>,
@@ -375,11 +577,14 @@ pub(super) fn search(
     deleted: &HashMap<SegmentId, &BTreeSet<u32>>,
     sums: &Mutex<HashMap<SegmentId, u64>>,
 ) -> Result<Vec<(f64, DocAddress, i64)>> {
+    if clauses.is_empty() || clauses.iter().any(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
     let (mut rows, mut tokens) = (0u64, 0u64);
     for segment in searcher.segment_readers() {
         let (r, t) = segment_totals(segment, deleted.get(&segment.segment_id()).copied(), sums)?;
         rows += r;
-        tokens += t + r * scoring.extra_tokens;
+        tokens += t;
     }
     if rows == 0 {
         return Ok(Vec::new());
@@ -393,11 +598,11 @@ pub(super) fn search(
         let mut hits = 0u64;
         for segment in searcher.segment_readers() {
             let mut bits = vec![0u64; (segment.max_doc() as usize).div_ceil(64)];
-            for (_, mut postings) in phrase_postings(segment, scoring, phrase)? {
-                while postings.doc() != TERMINATED {
-                    let doc = postings.doc() as usize;
+            for (_, mut docs) in phrase_docs(segment, scoring, phrase)? {
+                while docs.doc() != TERMINATED {
+                    let doc = docs.doc() as usize;
                     bits[doc / 64] |= 1 << (doc % 64);
-                    postings.advance();
+                    docs.advance();
                 }
             }
             let alive = segment.alive_bitset();
@@ -431,11 +636,11 @@ pub(super) fn search(
         for clause in clauses {
             let mut lists = Vec::new();
             for (i, phrase) in clause.iter().enumerate() {
-                for (column, postings) in phrase_postings(segment, scoring, phrase)? {
+                for (column, docs) in phrase_docs(segment, scoring, phrase)? {
                     lists.push(List {
                         phrase: first + i,
                         column,
-                        postings,
+                        docs,
                     });
                 }
             }
@@ -459,13 +664,12 @@ pub(super) fn search(
                 counts.fill(0);
                 for cursor in &cursors {
                     for list in &cursor.lists {
-                        if list.postings.doc() == doc {
-                            counts[list.phrase * columns + list.column] +=
-                                list.postings.term_freq();
+                        if list.docs.doc() == doc {
+                            counts[list.phrase * columns + list.column] += list.docs.instances();
                         }
                     }
                 }
-                let length = (lengths.first(doc).unwrap_or(0) + scoring.extra_tokens) as f64;
+                let length = lengths.first(doc).unwrap_or(0) as f64;
                 let mut score = 0.0f64;
                 for (p, idf) in idf.iter().enumerate() {
                     // FTS5 adds a column's weight once for each instance.

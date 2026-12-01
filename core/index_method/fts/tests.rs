@@ -64,7 +64,8 @@ fn field_weights_accept_finite_positive_boundaries() {
         ("+1", 1.0),
         ("3.4028235e38", f32::MAX),
     ] {
-        let weights = parse_field_weights(&format!("title={input},body=2"), &columns).unwrap();
+        let weights =
+            parse_field_weights(&format!("title={input},body=2"), &columns, false).unwrap();
         assert_eq!(weights["title"], expected, "{input}");
         assert_eq!(weights["body"], 2.0);
     }
