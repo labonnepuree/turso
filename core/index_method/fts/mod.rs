@@ -954,17 +954,32 @@ impl IndexMethodAttachment for FtsIndexAttachment {
         Ok(Box::new(FtsCursor::new(self)))
     }
 
-    fn check_column_rename(&self, old: &str, new: &str) -> Result<()> {
-        check_field_names(
-            self.text_fields.iter().map(|(col, _)| {
-                if col.name.eq_ignore_ascii_case(old) {
-                    new
-                } else {
-                    col.name.as_str()
-                }
-            }),
-            self.fts5.is_some(),
-        )
+    fn check_column_rename(&self, old: &str, _new: &str) -> Result<()> {
+        // The index names its columns in its definition and in its WITH
+        // clause (`weights`, `extra_tokens`), and names its Tantivy fields
+        // after them. A rename would leave an index the next open cannot
+        // attach, or one whose fields clash with those it keeps.
+        if self
+            .cfg
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(old))
+        {
+            return Err(LimboError::ParseError(format!(
+                "cannot rename column {old}: FTS index {} names it. Drop the index, rename the column, then create the index again",
+                self.cfg.index_name
+            )));
+        }
+        Ok(())
+    }
+
+    fn scalar_match_error(&self) -> Option<String> {
+        self.fts5.as_ref().map(|_| {
+            format!(
+                "fts_match on the columns of FTS index {} is answered only by that index, which reads FTS5's query syntax: this statement's shape does not use the index",
+                self.cfg.index_name
+            )
+        })
     }
 }
 

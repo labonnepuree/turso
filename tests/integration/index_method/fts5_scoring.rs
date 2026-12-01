@@ -53,6 +53,9 @@ fn sqlite_rows(sqlite: &rusqlite::Connection, sql: &str, query: &str) -> Vec<(i6
         .collect()
 }
 
+/// A table of rows for one ordering case: its name, the word it searches, its rows.
+type OrderCase = (&'static str, &'static str, &'static [(i64, &'static str)]);
+
 fn by_id(mut rows: Vec<(i64, u64)>) -> Vec<(i64, u64)> {
     rows.sort();
     rows
@@ -177,7 +180,7 @@ fn test_fts5_scoring_ranks_as_sqlite_fts5(tmp_db: TempDatabase) {
 fn test_fts5_scoring_orders_and_filters_as_the_query_asks(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
     let sqlite = rusqlite::Connection::open_in_memory().unwrap();
-    let cases: [(&str, &str, &[(i64, &str)]); 2] = [
+    let cases: [OrderCase; 2] = [
         (
             "ties",
             "same",
@@ -272,21 +275,16 @@ fn test_fts5_scoring_orders_and_filters_as_the_query_asks(tmp_db: TempDatabase) 
         assert_eq!(got, expected, "{table}: score > {middle}");
 
         // Two anonymous placeholders are two query values: no index computes that score.
-        let mut statement = conn
+        let outcome = conn
             .prepare(format!(
                 "SELECT id, fts_score(body, ?) AS score FROM {table} WHERE fts_match(body, ?)"
             ))
-            .unwrap();
-        statement
-            .bind_at(1.try_into().unwrap(), turso_core::Value::build_text(word))
-            .unwrap();
-        statement
-            .bind_at(2.try_into().unwrap(), turso_core::Value::build_text(word))
-            .unwrap();
-        assert!(
-            statement.run_with_row_callback(|_| Ok(())).is_err(),
-            "{table}: a score of its own query value"
-        );
+            .and_then(|mut statement| {
+                statement.bind_at(1.try_into().unwrap(), turso_core::Value::build_text(word))?;
+                statement.bind_at(2.try_into().unwrap(), turso_core::Value::build_text(word))?;
+                statement.run_with_row_callback(|_| Ok(()))
+            });
+        assert!(outcome.is_err(), "{table}: a score of its own query value");
     }
 
     // Tantivy's own scoring sorts by score then id too, not by a score of 0.
@@ -409,15 +407,20 @@ fn bound_rows(
     sql: &str,
     parameters: &[turso_core::Value],
 ) -> Vec<(i64, u64)> {
-    let mut statement = conn.prepare(sql).unwrap();
+    try_bound_rows(conn, sql, parameters).unwrap()
+}
+
+fn try_bound_rows(
+    conn: &std::sync::Arc<turso_core::Connection>,
+    sql: &str,
+    parameters: &[turso_core::Value],
+) -> Result<Vec<(i64, u64)>, turso_core::LimboError> {
+    let mut statement = conn.prepare(sql)?;
     for (at, value) in parameters.iter().enumerate() {
-        statement
-            .bind_at((at + 1).try_into().unwrap(), value.clone())
-            .unwrap();
+        statement.bind_at((at + 1).try_into().unwrap(), value.clone())?;
     }
     let mut rows = Vec::new();
-    statement
-        .run_with_row_callback(|row| {
+    statement.run_with_row_callback(|row| {
             let values: Vec<&turso_core::Value> = row.get_values().collect();
             rows.push(match values.as_slice() {
                 [turso_core::Value::Numeric(turso_core::Numeric::Integer(id))] => (*id, 0),
@@ -427,15 +430,16 @@ fn bound_rows(
                 other => panic!("unexpected row {other:?}"),
             });
             Ok(())
-        })
-        .unwrap();
-    rows
+        })?;
+    Ok(rows)
 }
 
 /// The statements Brain asks (ADR 0337), bound as Brain binds them, its query once as `?1`,
 /// against SQLite's FTS5 on the same rows: a search, which asks every match by score; a search
-/// with filters, which joins the indexed table to the filtered one; and whether a query matches
-/// anything.
+/// with filters, which asks the filtered ids in a subquery; and whether a query matches anything.
+/// The filter columns are indexed and analyzed, as in Brain's store. A join would then read the
+/// filtered table first, where no FTS index computes the score: that form is an error, never
+/// another answer.
 #[turso_macros::test]
 fn test_fts5_scoring_answers_the_statements_brain_asks(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
@@ -446,24 +450,31 @@ fn test_fts5_scoring_answers_the_statements_brain_asks(tmp_db: TempDatabase) {
          WITH (weights = 'prose=1.0,run=2.0', scoring = 'fts5', extra_tokens = 'n')",
     )
     .unwrap();
-    conn.execute("CREATE TABLE entries(id INTEGER PRIMARY KEY, kind TEXT)")
-        .unwrap();
+    const ENTRIES: &str =
+        "CREATE TABLE entries(id INTEGER PRIMARY KEY, project TEXT, kind TEXT, at INTEGER); \
+         CREATE INDEX entries_project_at ON entries(project, at); \
+         CREATE INDEX entries_kind_at ON entries(kind, at);";
+    for sql in ENTRIES.split("; ") {
+        conn.execute(sql.trim_end_matches(';')).unwrap();
+    }
     let sqlite = rusqlite::Connection::open_in_memory().unwrap();
     sqlite
-        .execute_batch(
+        .execute_batch(&format!(
             "CREATE VIRTUAL TABLE words USING fts5(prose, run, filters, \
-             tokenize = 'unicode61 remove_diacritics 2'); \
-             CREATE TABLE entries(id INTEGER PRIMARY KEY, kind TEXT);",
-        )
+             tokenize = 'unicode61 remove_diacritics 2'); {ENTRIES}"
+        ))
         .unwrap();
     for (id, prose, run) in corpus().into_iter().take(300) {
-        let kind = if id % 3 == 0 { "note" } else { "turn" };
+        let project = ["atlas", "kestrel", "wren"][(id % 3) as usize];
+        let kind = if id % 2 == 0 { "note" } else { "turn" };
         conn.execute(format!(
             "INSERT INTO words VALUES ({id}, '{prose}', '{run}', 7)"
         ))
         .unwrap();
-        conn.execute(format!("INSERT INTO entries VALUES ({id}, '{kind}')"))
-            .unwrap();
+        conn.execute(format!(
+            "INSERT INTO entries VALUES ({id}, '{project}', '{kind}', {id})"
+        ))
+        .unwrap();
         sqlite
             .execute(
                 "INSERT INTO words(rowid, prose, run, filters) VALUES (?1, ?2, ?3, 'k t p a u s c')",
@@ -472,11 +483,13 @@ fn test_fts5_scoring_answers_the_statements_brain_asks(tmp_db: TempDatabase) {
             .unwrap();
         sqlite
             .execute(
-                "INSERT INTO entries VALUES (?1, ?2)",
-                rusqlite::params![id, kind],
+                "INSERT INTO entries VALUES (?1, ?2, ?3, ?1)",
+                rusqlite::params![id, project, kind],
             )
             .unwrap();
     }
+    conn.execute("ANALYZE").unwrap();
+    sqlite.execute_batch("ANALYZE").unwrap();
     let text = |value: &str| turso_core::Value::build_text(value.to_string());
     let integer = |value: i64| turso_core::Value::Numeric(turso_core::Numeric::Integer(value));
     for query in [
@@ -504,20 +517,74 @@ fn test_fts5_scoring_answers_the_statements_brain_asks(tmp_db: TempDatabase) {
             assert_eq!(got, expected, "{query}, a search, limit {limit}");
         }
 
-        let expected = by_id(sqlite_rows(
-            &sqlite,
-            "SELECT w.rowid, bm25(words, 1.0, 2.0, 0.0) FROM words AS w \
-             JOIN entries AS e ON e.id = w.rowid WHERE words MATCH ?1 AND e.kind = 'note'",
-            &restricted,
-        ));
-        let got = by_id(bound_rows(
-            &conn,
-            "select w.id, fts_score(w.prose, w.run, ?1) as score from words as w \
-             join entries as e on e.id = w.id \
-             where fts_match(w.prose, w.run, ?1) and e.kind = ?2",
-            &[text(query), text("note")],
-        ));
-        assert_eq!(got, expected, "{query}, a search with a filter");
+        for (filters, values) in [
+            ("e.project = ?2", vec![text("atlas")]),
+            (
+                "e.project = ?2 and e.kind = ?3",
+                vec![text("kestrel"), text("note")],
+            ),
+            (
+                "e.kind in (?2, ?3) and e.at between ?4 and ?5",
+                vec![text("note"), text("turn"), integer(20), integer(240)],
+            ),
+        ] {
+            let mut parameters = vec![text(query)];
+            parameters.extend(values);
+            let mut reference = sqlite
+                .prepare(&format!(
+                    "SELECT w.rowid, bm25(words, 1.0, 2.0, 0.0) FROM words AS w \
+                     JOIN entries AS e ON e.id = w.rowid WHERE words MATCH ?1 AND {filters}"
+                ))
+                .unwrap();
+            let sqlite_parameters: Vec<rusqlite::types::Value> =
+                std::iter::once(rusqlite::types::Value::Text(restricted.clone()))
+                    .chain(parameters[1..].iter().map(|value| match value {
+                        turso_core::Value::Text(text) => {
+                            rusqlite::types::Value::Text(text.as_str().to_string())
+                        }
+                        turso_core::Value::Numeric(turso_core::Numeric::Integer(n)) => {
+                            rusqlite::types::Value::Integer(*n)
+                        }
+                        other => panic!("unexpected parameter {other:?}"),
+                    }))
+                    .collect();
+            let expected = by_id(
+                reference
+                    .query_map(rusqlite::params_from_iter(sqlite_parameters), |row| {
+                        Ok((row.get::<_, i64>(0)?, (-row.get::<_, f64>(1)?).to_bits()))
+                    })
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect(),
+            );
+            let got = by_id(bound_rows(
+                &conn,
+                &format!(
+                    "select w.id, fts_score(w.prose, w.run, ?1) as score from words as w \
+                     where fts_match(w.prose, w.run, ?1) \
+                     and w.id in (select e.id from entries as e where {filters})"
+                ),
+                &parameters,
+            ));
+            assert_eq!(got, expected, "{query}, a search with filters {filters}");
+
+            // The join form Brain does not send: an error or SQLite's answer, never another.
+            let joined = try_bound_rows(
+                &conn,
+                &format!(
+                    "select w.id, fts_score(w.prose, w.run, ?1) as score from words as w \
+                     join entries as e on e.id = w.id \
+                     where fts_match(w.prose, w.run, ?1) and {filters}"
+                ),
+                &parameters,
+            );
+            assert!(
+                joined
+                    .as_ref()
+                    .map_or(true, |rows| by_id(rows.clone()) == expected),
+                "{query}, the join form with filters {filters}: {joined:?}"
+            );
+        }
 
         let any = !bound_rows(
             &conn,
@@ -566,15 +633,18 @@ fn ids(conn: &std::sync::Arc<turso_core::Connection>, sql: &str) -> Vec<i64> {
         .collect()
 }
 
-/// A column named like a field the FTS index keeps for itself is refused when the index is made
-/// and when the column is renamed, before the schema changes: a rename that went through left a
-/// store no later process could open.
+/// A column the FTS index names is never renamed: a rename to a field the index keeps for itself
+/// left a store no later process could open, and a rename of a column `weights` names left an
+/// index that cannot attach. Both are refused before the schema changes, and so is an index on a
+/// column named like a field the index keeps.
 #[test]
 fn test_fts_refuses_a_column_name_its_index_keeps() {
-    for (with, name) in [
-        ("", "doc_identity_hi"),
-        (" WITH (scoring = 'fts5')", "fts5_length"),
-        (" WITH (scoring = 'fts5')", "doc_identity_lo"),
+    for (with, name, reserved) in [
+        ("", "doc_identity_hi", true),
+        (" WITH (scoring = 'fts5')", "fts5_length", true),
+        (" WITH (scoring = 'fts5')", "doc_identity_lo", true),
+        (" WITH (scoring = 'fts5', weights = 'a=2.0')", "body", false),
+        ("", "body", false),
     ] {
         let (db, conn) = memories(with);
         assert!(
@@ -586,11 +656,13 @@ fn test_fts_refuses_a_column_name_its_index_keeps() {
             "CREATE TABLE other(id INTEGER PRIMARY KEY, {name} TEXT)"
         ))
         .unwrap();
-        assert!(
-            conn.execute(format!("CREATE INDEX ox ON other USING fts ({name}){with}"))
-                .is_err(),
-            "index on {name}{with}"
-        );
+        if reserved {
+            assert!(
+                conn.execute(format!("CREATE INDEX ox ON other USING fts ({name}){with}"))
+                    .is_err(),
+                "index on {name}{with}"
+            );
+        }
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         let path = db.path.clone();
         drop(conn);
@@ -656,6 +728,15 @@ fn test_fts_index_it_cannot_attach_leaves_the_database_open() {
          WHERE fts_match(fts5_length, 'memory') ORDER BY score DESC LIMIT 10"
     )
     .is_err());
+    // Whether a query matches anything needs the index too: Turso's row-by-row match would
+    // answer another query language, and found no row for a prefix two rows hold.
+    for sql in [
+        "SELECT id FROM memories WHERE fts_match(fts5_length, '\"mem\"*') LIMIT 1",
+        "SELECT id FROM memories WHERE fts_match(fts5_length, 'memory')",
+        "SELECT id FROM memories WHERE fts5_length MATCH 'memory'",
+    ] {
+        assert!(limbo_exec_rows_fallible(&db, &conn, sql).is_err(), "{sql}");
+    }
     assert!(conn
         .execute("INSERT INTO memories VALUES (3, 'new memory')")
         .is_err());

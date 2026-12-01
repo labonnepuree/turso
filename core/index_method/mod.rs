@@ -72,6 +72,13 @@ pub trait IndexMethodAttachment: std::fmt::Debug + Send + Sync {
     fn check_column_rename(&self, _old: &str, _new: &str) -> Result<()> {
         Ok(())
     }
+    /// Why `fts_match` on columns this index holds, evaluated row by row
+    /// where no index answers it, would not give the index's answer: the
+    /// index cannot be used, or it reads a query syntax the row-by-row match
+    /// does not. `None` lets the row-by-row match answer.
+    fn scalar_match_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// An index whose definition its method cannot attach, such as one a
@@ -121,6 +128,13 @@ impl IndexMethodAttachment for UnavailableIndexMethod {
             "index {} cannot be used: {}",
             self.index_name, self.reason
         )))
+    }
+
+    fn scalar_match_error(&self) -> Option<String> {
+        Some(format!(
+            "index {} cannot be used: {}",
+            self.index_name, self.reason
+        ))
     }
 }
 

@@ -64,6 +64,7 @@ pub(super) fn translate_like_base(
                 ast::Expr::Parenthesized(cols) => cols.iter().map(|c| c.as_ref()).collect(),
                 other => vec![other],
             };
+            check_scalar_fts_match(columns.iter().copied(), referenced_tables, resolver)?;
             let arg_count = columns.len() + 1; // columns + query
             let start_reg = program.alloc_registers(arg_count);
 
@@ -115,6 +116,45 @@ pub(super) fn translate_like_base(
     }
 
     Ok(target_register)
+}
+
+/// `fts_match` translated here is evaluated row by row: no index answers it.
+/// On columns an index holds whose answer that evaluation cannot give, such
+/// as an index that cannot attach or one that reads FTS5's query syntax, it
+/// is an error, never another answer.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+pub(super) fn check_scalar_fts_match<'a>(
+    columns: impl Iterator<Item = &'a ast::Expr>,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<()> {
+    let Some(referenced_tables) = referenced_tables else {
+        return Ok(());
+    };
+    for expr in columns {
+        let ast::Expr::Column { table, column, .. } = expr else {
+            continue;
+        };
+        let Some(joined) = referenced_tables.find_joined_table_by_internal_id(*table) else {
+            continue;
+        };
+        for index in resolver.schema().get_indices(joined.table.get_name()) {
+            let Some(method) = &index.index_method else {
+                continue;
+            };
+            if !index
+                .columns
+                .iter()
+                .any(|indexed| indexed.pos_in_table == *column)
+            {
+                continue;
+            }
+            if let Some(reason) = method.scalar_match_error() {
+                crate::bail_parse_error!("{reason}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Emits a whole insn for a function call.

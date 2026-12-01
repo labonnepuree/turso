@@ -2061,9 +2061,18 @@ pub fn translate_expr(
                     }
                 },
                 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
-                Func::Fts(_) => {
+                Func::Fts(fts_func) => {
                     // FTS functions are handled via index method pattern matching.
                     // If we reach here, no index matched, so translate as a regular function call.
+                    if matches!(fts_func, FtsFunc::Match) {
+                        check_scalar_fts_match(
+                            args.iter()
+                                .take(args.len().saturating_sub(1))
+                                .map(|a| a.as_ref()),
+                            referenced_tables,
+                            resolver,
+                        )?;
+                    }
                     translate_function(
                         program,
                         args,
