@@ -24,6 +24,11 @@
 //!   its blocks when the last mapping closes.
 //! - A rollback deletes the files of the segments it discards, and
 //!   `DROP INDEX` deletes the folder.
+//! - Beside its files, before its marker, a segment keeps its document
+//!   identities, `<segment id>.ids` (`SegmentIdentities::encode`): building
+//!   them decodes and sorts every document's, about 10 ms for 200,000
+//!   documents, and a search that reloads the segment maps them instead. A
+//!   segment written before they were gets them at its first load.
 
 use std::fs;
 use std::io::Write;
@@ -36,10 +41,11 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use tantivy::directory::{Directory, MmapDirectory, OwnedBytes};
 use tantivy::index::SegmentId;
 
-use super::format::SegmentDescriptor;
+use super::format::{SegmentDescriptor, SegmentIdentities};
 use crate::{LimboError, Result};
 
 const MARKER_EXT: &str = "ready";
+const IDS_EXT: &str = "ids";
 const GONE_EXT: &str = "gone";
 const TEMP_TAG: &str = ".tmp-";
 
@@ -101,6 +107,7 @@ fn names_are_plain(descriptor: &SegmentDescriptor) -> bool {
             rest.len() > 1
                 && rest.starts_with('.')
                 && rest != format!(".{MARKER_EXT}")
+                && rest != format!(".{IDS_EXT}")
                 && !rest.contains(['/', '\\'])
                 && !rest.contains("..")
                 && !rest.contains(TEMP_TAG)
@@ -122,6 +129,10 @@ impl MappedSegments {
 
     fn marker_name(id: &SegmentId) -> String {
         format!("{}.{MARKER_EXT}", id.uuid_string())
+    }
+
+    fn ids_name(id: &SegmentId) -> String {
+        format!("{}.{IDS_EXT}", id.uuid_string())
     }
 
     fn gone_name(id: &SegmentId) -> String {
@@ -150,8 +161,12 @@ impl MappedSegments {
     }
 
     /// The segment's files, mapped, when the folder holds a complete copy of
-    /// it. An incomplete copy is deleted.
-    pub fn load(&self, descriptor: &SegmentDescriptor) -> Option<HashMap<String, OwnedBytes>> {
+    /// it, with its identities when they are there too. An incomplete copy is
+    /// deleted.
+    pub fn load(
+        &self,
+        descriptor: &SegmentDescriptor,
+    ) -> Option<(HashMap<String, OwnedBytes>, Option<SegmentIdentities>)> {
         if self.is_retired(&self.retired.lock(), &descriptor.segment_id) {
             return None;
         }
@@ -171,17 +186,50 @@ impl MappedSegments {
             }
             files.insert(file.name.clone(), bytes);
         }
-        Some(files)
+        Some((files, self.load_identities(descriptor)))
     }
 
-    /// Writes a segment's files, then its marker, and returns them mapped. A
-    /// retired segment is never written: a search whose snapshot predates the
-    /// merge that replaced it keeps it in memory.
+    fn load_identities(&self, descriptor: &SegmentDescriptor) -> Option<SegmentIdentities> {
+        let name = Self::ids_name(&descriptor.segment_id);
+        let bytes = self
+            .directory
+            .open_read(Path::new(&name))
+            .ok()?
+            .read_bytes()
+            .ok()?;
+        SegmentIdentities::from_encoded(bytes, descriptor.max_doc)
+    }
+
+    /// Keeps the identities of a segment written without them, and returns
+    /// them mapped. None when the segment is retired or the write fails.
+    pub fn write_identities(
+        &self,
+        descriptor: &SegmentDescriptor,
+        identities: &SegmentIdentities,
+    ) -> Option<SegmentIdentities> {
+        let id = descriptor.segment_id;
+        // Under the lock retirements take, so that none deletes the segment's
+        // files before this one lands.
+        let retired = self.retired.lock();
+        if self.is_retired(&retired, &id) {
+            return None;
+        }
+        self.write_file(&Self::ids_name(&id), &identities.encode())
+            .map_err(|error| tracing::warn!(%error, "FTS segment identities not kept"))
+            .ok()?;
+        drop(retired);
+        self.load_identities(descriptor)
+    }
+
+    /// Writes a segment's files and identities, then its marker, and returns
+    /// them mapped. A retired segment is never written: a search whose
+    /// snapshot predates the merge that replaced it keeps it in memory.
     pub fn write(
         &self,
         descriptor: &SegmentDescriptor,
         files: &HashMap<String, OwnedBytes>,
-    ) -> Result<HashMap<String, OwnedBytes>> {
+        identities: &SegmentIdentities,
+    ) -> Result<(HashMap<String, OwnedBytes>, SegmentIdentities)> {
         if !names_are_plain(descriptor) {
             return Err(io_error("a file is not named <segment id>.<ext>"));
         }
@@ -206,6 +254,7 @@ impl MappedSegments {
             }
             self.write_file(&file.name, bytes.as_slice())?;
         }
+        self.write_file(&Self::ids_name(&id), &identities.encode())?;
         self.sync_folder()?;
         {
             // A merge that committed while the files were written retired the
@@ -220,8 +269,10 @@ impl MappedSegments {
             self.write_file(&marker, &descriptor.encode()?)?;
             self.sync_folder()?;
         }
-        self.load(descriptor)
-            .ok_or_else(|| io_error("the files just written are not complete"))
+        match self.load(descriptor) {
+            Some((files, Some(identities))) => Ok((files, identities)),
+            _ => Err(io_error("the files just written are not complete")),
+        }
     }
 
     fn write_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
@@ -315,6 +366,7 @@ impl MappedSegments {
         for descriptor in visible {
             if self.is_complete(descriptor) {
                 keep.insert(Self::marker_name(&descriptor.segment_id));
+                keep.insert(Self::ids_name(&descriptor.segment_id));
                 keep.extend(descriptor.files.iter().map(|file| file.name.clone()));
             }
         }

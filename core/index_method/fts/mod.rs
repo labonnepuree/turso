@@ -2376,10 +2376,17 @@ impl FtsCursor {
                     }
                     if segment_done {
                         let descriptor = &self.scan_descriptors[descriptor_idx];
-                        let mut files = assemble_segment_files(descriptor, std::mem::take(chunks))?;
+                        let files = assemble_segment_files(descriptor, std::mem::take(chunks))?;
+                        let identities = decode_identities(
+                            &self.shared,
+                            &self.schema,
+                            descriptor.segment_id,
+                            descriptor.max_doc,
+                            &files,
+                        )?;
                         // A committed segment's files are written once and
                         // mapped; this transaction's own segments are not.
-                        let mut on_disk = false;
+                        let mut written = None;
                         if !self.own_published.contains(&descriptor.segment_id) {
                             if let Some(mapped) = mapped_segments(
                                 &self.shared,
@@ -2388,10 +2395,9 @@ impl FtsCursor {
                                 self.database_id,
                                 &self.index_name,
                             ) {
-                                match mapped.write(descriptor, &files) {
-                                    Ok(written) => {
-                                        files = written;
-                                        on_disk = true;
+                                match mapped.write(descriptor, &files, &identities) {
+                                    Ok((files, identities)) => {
+                                        written = Some(SegmentData::mapped(files, identities));
                                     }
                                     Err(error) => tracing::warn!(
                                         %error,
@@ -2400,14 +2406,9 @@ impl FtsCursor {
                                 }
                             }
                         }
-                        let data = Arc::new(segment_data_from_files(
-                            &self.shared,
-                            &self.schema,
-                            descriptor.segment_id,
-                            descriptor.max_doc,
-                            files,
-                            on_disk,
-                        )?);
+                        let data = Arc::new(
+                            written.unwrap_or_else(|| SegmentData::new(files, identities)),
+                        );
                         self.shared
                             .stats
                             .segment_loads
@@ -2538,17 +2539,27 @@ impl FtsCursor {
         for idx in misses {
             let descriptor = &self.scan_descriptors[idx];
             let loaded = mapped.as_ref().and_then(|mapped| {
-                let files = mapped.load(descriptor)?;
-                segment_data_from_files(
-                    &self.shared,
-                    &self.schema,
-                    descriptor.segment_id,
-                    descriptor.max_doc,
-                    files,
-                    true,
-                )
-                .map_err(|error| tracing::warn!(%error, "FTS mapped segment unreadable"))
-                .ok()
+                let (files, identities) = mapped.load(descriptor)?;
+                let identities = match identities {
+                    Some(identities) => identities,
+                    // Mapped before segments kept their identities: decoded
+                    // once, then kept beside the files.
+                    None => {
+                        let decoded = decode_identities(
+                            &self.shared,
+                            &self.schema,
+                            descriptor.segment_id,
+                            descriptor.max_doc,
+                            &files,
+                        )
+                        .map_err(|error| tracing::warn!(%error, "FTS mapped segment unreadable"))
+                        .ok()?;
+                        mapped
+                            .write_identities(descriptor, &decoded)
+                            .unwrap_or(decoded)
+                    }
+                };
+                Some(SegmentData::mapped(files, identities))
             });
             match loaded {
                 Some(data) => {
@@ -3819,33 +3830,26 @@ fn mapped_segments(
     }
 }
 
-/// Load one segment's resident state from its assembled files: the bytes
-/// and the document identities read from the identity fast field. `mapped`
-/// says the files are mapped rather than held on the heap.
-fn segment_data_from_files(
+/// The document identities a segment's fast fields hold
+/// (`read_segment_identities`), from its assembled files.
+fn decode_identities(
     shared: &FtsShared,
     schema: &Schema,
     segment_id: SegmentId,
     max_doc: u32,
-    files: HashMap<String, OwnedBytes>,
-    mapped: bool,
-) -> Result<SegmentData> {
+    files: &HashMap<String, OwnedBytes>,
+) -> Result<SegmentIdentities> {
     let by_path = files
         .iter()
         .map(|(name, bytes)| (PathBuf::from(name), bytes.clone()))
         .collect();
-    let identities = read_segment_identities(
+    read_segment_identities(
         &shared.scratch_index(schema)?,
         schema,
         segment_id,
         max_doc,
         by_path,
-    )?;
-    Ok(if mapped {
-        SegmentData::mapped(files, identities)
-    } else {
-        SegmentData::new(files, identities)
-    })
+    )
 }
 
 /// Read every document's identity out of one segment's fast field, in
@@ -4075,9 +4079,13 @@ fn merge_into_segment(
 
 /// Serve a merged segment from its mapped files, once written.
 fn map_files(mapped: &mapped::MappedSegments, segment: &mut LoadedSegment) {
-    match mapped.write(&segment.descriptor, &segment.data.files) {
-        Ok(files) => {
-            segment.data = Arc::new(SegmentData::mapped(files, segment.data.identities.clone()));
+    match mapped.write(
+        &segment.descriptor,
+        &segment.data.files,
+        &segment.data.identities,
+    ) {
+        Ok((files, identities)) => {
+            segment.data = Arc::new(SegmentData::mapped(files, identities));
         }
         Err(error) => tracing::warn!(
             %error,
@@ -5154,10 +5162,13 @@ impl IndexMethodCursor for FtsCursor {
         // - Posting traversal: stops at LIMIT for unordered streaming patterns
         // - Scoring: omitted for MATCH-only patterns
         // - Top-k materialization: required only for global score ordering
-        let retained_bytes = self.shared.segment_bytes.lock().total_bytes();
+        let (retained_segments, retained_bytes) = {
+            let cache = self.shared.segment_bytes.lock();
+            (cache.entries.len(), cache.total_bytes())
+        };
         const ESTIMATED_INDEX_BYTES_PER_ROW: f64 = 64.0;
         const PAGE_BYTES: f64 = 4096.0;
-        let load_cost = if retained_bytes > 0 {
+        let load_cost = if retained_segments > 0 {
             // Resident segments make reuse likely; charge a token amount.
             retained_bytes as f64 / PAGE_BYTES * 0.01
         } else {
