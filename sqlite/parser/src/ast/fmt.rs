@@ -607,11 +607,15 @@ impl ToTokens for Stmt {
                 }
                 Ok(())
             }
-            Self::Optimize { idx_name } => {
+            Self::Optimize { idx_name, limit } => {
                 s.append(TK_OPTIMIZE, None)?;
                 s.append(TK_INDEX, None)?;
                 if let Some(name) = idx_name {
                     name.to_tokens(s, context)?;
+                }
+                if let Some(limit) = limit {
+                    s.append(TK_LIMIT, None)?;
+                    limit.to_tokens(s, context)?;
                 }
                 Ok(())
             }

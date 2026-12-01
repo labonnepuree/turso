@@ -708,6 +708,18 @@ pub trait IndexMethodCursor: Send {
         Ok(IOResult::Done(()))
     }
 
+    /// One bounded step of maintenance, for `OPTIMIZE INDEX name LIMIT bytes`:
+    /// rewrite at most about `limit_bytes` of the index, and answer how many
+    /// bytes are still to do. A method without steps optimizes in full and
+    /// answers 0.
+    fn optimize_step(&mut self, context: &IndexMethodContext, limit_bytes: u64) -> IOResultOr<u64> {
+        let _ = limit_bytes;
+        match self.optimize(context)? {
+            IOResult::Done(()) => Ok(IOResult::Done(0)),
+            IOResult::IO(io) => Ok(IOResult::IO(io)),
+        }
+    }
+
     /// Estimate the cost of executing a query with the given pattern.
     ///
     /// This method enables the optimizer to make cost-based decisions when choosing

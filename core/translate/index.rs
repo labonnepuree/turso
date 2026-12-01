@@ -1400,11 +1400,14 @@ pub fn translate_drop_index(
     Ok(())
 }
 
-/// Translate `OPTIMIZE INDEX [idx_name]` statement.
+/// Translate `OPTIMIZE INDEX [idx_name] [LIMIT bytes]` statement.
 /// If idx_name is provided, optimize that specific index.
 /// If idx_name is None, optimize all index method indexes.
+/// With `LIMIT bytes`, the named index takes one bounded step of its
+/// maintenance and the statement answers one row: the bytes still to do.
 pub fn translate_optimize(
     idx_name: Option<ast::QualifiedName>,
+    limit: Option<Box<Expr>>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
@@ -1417,6 +1420,9 @@ pub fn translate_optimize(
 
     let opts = ProgramBuilderOpts::new(5, 20, 2);
     program.extend(&opts);
+    if limit.is_some() && idx_name.is_none() {
+        crate::bail_parse_error!("OPTIMIZE INDEX ... LIMIT needs an index name")
+    }
 
     let mut indexes_to_optimize = Vec::new();
 
@@ -1474,12 +1480,39 @@ pub fn translate_optimize(
         }
     }
 
+    if let Some(limit) = limit {
+        let limit_reg = program.alloc_register();
+        translate_expr(program, None, &limit, limit_reg, resolver)?;
+        let remaining_reg = program.alloc_register();
+        program.add_pragma_result_column("remaining".to_string());
+        match indexes_to_optimize.first() {
+            Some((database_id, idx)) => {
+                let cursor_id = program.alloc_cursor_index(None, idx)?;
+                program.emit_insn(Insn::IndexMethodOptimize {
+                    db: *database_id,
+                    cursor_id,
+                    limit_reg: Some(limit_reg),
+                    remaining_reg: Some(remaining_reg),
+                });
+            }
+            // Not an index method index: nothing to do, nothing left.
+            None => program.emit_insn(Insn::Integer {
+                value: 0,
+                dest: remaining_reg,
+            }),
+        }
+        program.emit_result_row(remaining_reg, 1);
+        return Ok(());
+    }
+
     // Emit optimize instructions for each index method index
     for (database_id, idx) in &indexes_to_optimize {
         let cursor_id = program.alloc_cursor_index(None, idx)?;
         program.emit_insn(Insn::IndexMethodOptimize {
             db: *database_id,
             cursor_id,
+            limit_reg: None,
+            remaining_reg: None,
         });
     }
 

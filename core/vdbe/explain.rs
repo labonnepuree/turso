@@ -1783,14 +1783,14 @@ pub fn insn_to_row(
                 0,
                 "".to_string()
             ),
-            Insn::IndexMethodOptimize { db, cursor_id } => (
+            Insn::IndexMethodOptimize { db, cursor_id, limit_reg, remaining_reg } => (
                 "IndexMethodOptimize",
                 *db as i64,
                 *cursor_id as i64,
-                0,
+                remaining_reg.map_or(0, |reg| reg as i64),
                 Value::build_text(""),
                 0,
-                "".to_string()
+                limit_reg.map_or(String::new(), |reg| format!("r[{}]=bytes left, limit r[{reg}]", remaining_reg.unwrap_or(0)))
             ),
             Insn::IndexMethodQuery { db, cursor_id, start_reg, .. } => (
                 "IndexMethodQuery",

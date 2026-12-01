@@ -412,8 +412,8 @@ pub fn translate_inner(
             bail_parse_error!("PRAGMA statement cannot be evaluated in a nested context")
         }
         ast::Stmt::Reindex { name } => translate_reindex(name, resolver, program, connection)?,
-        ast::Stmt::Optimize { idx_name } => {
-            translate_optimize(idx_name, resolver, program, connection)?
+        ast::Stmt::Optimize { idx_name, limit } => {
+            translate_optimize(idx_name, limit, resolver, program, connection)?
         }
         ast::Stmt::Release { name } => translate_release(program, name)?,
         ast::Stmt::Rollback {

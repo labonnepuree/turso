@@ -14122,7 +14122,15 @@ pub fn op_index_method_optimize(
     insn: &Insn,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(IndexMethodOptimize { db, cursor_id }, insn);
+    load_insn!(
+        IndexMethodOptimize {
+            db,
+            cursor_id,
+            limit_reg,
+            remaining_reg,
+        },
+        insn
+    );
     if program.connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
@@ -14142,7 +14150,22 @@ pub fn op_index_method_optimize(
         .as_mut()
         .expect("cursor should exist")
         .as_index_method_mut();
-    return_if_io!(state, cursor.optimize(&context));
+    match (limit_reg, remaining_reg) {
+        (Some(limit_reg), Some(remaining_reg)) => {
+            let limit = match state.registers[*limit_reg].get_value() {
+                Value::Numeric(Numeric::Integer(bytes)) if *bytes >= 0 => *bytes as u64,
+                _ => {
+                    return Err(LimboError::InvalidArgument(
+                        "OPTIMIZE INDEX ... LIMIT takes a number of bytes, 0 or more".to_string(),
+                    )
+                    .into())
+                }
+            };
+            let remaining = return_if_io!(state, cursor.optimize_step(&context, limit));
+            state.registers[*remaining_reg].set_int(i64::try_from(remaining).unwrap_or(i64::MAX));
+        }
+        _ => return_if_io!(state, cursor.optimize(&context)),
+    }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
