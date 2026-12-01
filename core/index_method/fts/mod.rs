@@ -66,6 +66,7 @@ mod directory;
 mod format;
 mod fts5_bm25;
 mod mapped;
+mod prefix;
 mod rows;
 mod sum_union;
 mod unicode61;
@@ -826,6 +827,9 @@ pub struct FtsIndexAttachment {
     /// Segment files kept beside the database and mapped, from the WITH
     /// clause `segment_files = 'mapped'` (mapped.rs).
     mapped_files: bool,
+    /// The terms a one-token prefix expands to, from the WITH clause
+    /// `max_expansions` (prefix.rs).
+    max_expansions: usize,
     shared: Arc<FtsShared>,
 }
 
@@ -849,6 +853,7 @@ pub const SUPPORTED_WITH_KEYS: &[&str] = &[
     "extra_tokens",
     "remove_diacritics",
     "segment_files",
+    "max_expansions",
 ];
 
 /// Ngram window used when `min_gram`/`max_gram` are not given.
@@ -964,6 +969,23 @@ impl FtsIndexAttachment {
                 return Err(LimboError::ParseError(format!(
                     "unsupported FTS scoring '{other}'. Supported scorings: bm25, fts5"
                 )))
+            }
+        };
+        // The terms a one-token prefix expands to under the default scoring:
+        // WITH (max_expansions = 10) (prefix.rs). The fts5 path expands every
+        // term, as FTS5 does.
+        let max_expansions = match parameters.get(UncasedStr::new("max_expansions")) {
+            None => prefix::DEFAULT_MAX_EXPANSIONS,
+            Some(Value::Numeric(crate::numeric::Numeric::Integer(v)))
+                if *v >= 1 && !fts5_scoring =>
+            {
+                usize::try_from(*v).expect("checked to be positive")
+            }
+            Some(_) => {
+                return Err(LimboError::ParseError(
+                    "FTS WITH parameter 'max_expansions' must be a positive integer, with the default scoring"
+                        .to_string(),
+                ))
             }
         };
         // `extra_tokens` names the index's last column, which holds each
@@ -1165,6 +1187,7 @@ impl FtsIndexAttachment {
             fts5,
             remove_diacritics,
             mapped_files,
+            max_expansions,
             shared: Arc::new(FtsShared::default()),
         })
     }
@@ -1445,6 +1468,8 @@ pub struct FtsCursor {
     /// `remove_diacritics` for the unicode61 tokenizer
     remove_diacritics: u8,
     mapped_files: bool,
+    /// The terms a one-token prefix expands to (prefix.rs).
+    max_expansions: usize,
     text_fields: Vec<(IndexColumn, Field)>,
     /// The user-visible index name, for error messages.
     index_name: String,
@@ -1543,6 +1568,7 @@ impl FtsCursor {
             ngram_window: attachment.ngram_window,
             remove_diacritics: attachment.remove_diacritics,
             mapped_files: attachment.mapped_files,
+            max_expansions: attachment.max_expansions,
             text_fields,
             index_name: attachment.cfg.index_name.clone(),
             store,
@@ -1700,6 +1726,41 @@ impl FtsCursor {
         let built = (Arc::new(boosted), Arc::new(plain));
         *parsers = Some(built.clone());
         built
+    }
+
+    /// The query's grammar tree with each one-token prefix replaced by the
+    /// union of its terms in `readers` (prefix.rs), or None when it holds
+    /// none, or does not parse: the parser then reads the string as before.
+    fn expand_prefixes(
+        &self,
+        query_str: &str,
+        readers: &[SegmentReader],
+    ) -> Result<Option<tantivy::query_grammar::UserInputAst>> {
+        let (ast, errors) = tantivy::query_grammar::parse_query_lenient(query_str);
+        if !errors.is_empty() || !prefix::has_candidate(&ast) {
+            return Ok(None);
+        }
+        let analyzers = self
+            .text_fields
+            .iter()
+            .map(|(_, field)| {
+                let analyzer = index_analyzer(
+                    &self.schema,
+                    *field,
+                    self.ngram_window,
+                    self.remove_diacritics,
+                );
+                (*field, analyzer)
+            })
+            .collect();
+        prefix::Expander {
+            schema: &self.schema,
+            default_fields: &self.default_fields,
+            analyzers,
+            readers,
+            max_expansions: self.max_expansions,
+        }
+        .expand(&ast)
     }
 
     /// An empty searcher of the attachment's schema (`FtsView::anchor`).
@@ -4014,7 +4075,13 @@ impl IndexMethodCursor for FtsCursor {
                 _ => {}
             }
         }
-        let (query, parse_errors) = parser.parse_query_lenient(&query_str);
+        // A one-token prefix, `"w"*` or `w*`, as the union of its terms (prefix.rs).
+        let expanded = self.expand_prefixes(&query_str, searcher.segment_readers())?;
+        let parse = |parser: &QueryParser| match &expanded {
+            Some(ast) => parser.build_query_from_user_input_ast_lenient(ast.clone()),
+            None => parser.parse_query_lenient(&query_str),
+        };
+        let (query, parse_errors) = parse(parser);
         if let Some(error) = parse_errors.first() {
             return Err(LimboError::InternalError(format!("FTS parse error: {error:?}")).into());
         }
@@ -4022,7 +4089,7 @@ impl IndexMethodCursor for FtsCursor {
         // `+(a:w b:w)` inside an AND seeks each field instead of buffering a window (sum_union.rs).
         // The query parsed again without field boosts shows which parts are bare terms.
         let query = if sum_union::has_candidate(query.as_ref()) {
-            let (plain, _) = self.query_parsers().1.parse_query_lenient(&query_str);
+            let (plain, _) = parse(&self.query_parsers().1);
             sum_union::rewrite(query, unwrap_single_clause(plain).as_ref())
         } else {
             query
