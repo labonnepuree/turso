@@ -1525,6 +1525,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 "TRUNCATE checkpoint must clear the logical log"
             );
         }
+        if matches!(outcome, LogicalLogTruncateOutcome::Retained) {
+            // Commits landed after the snapshot: drop the frames this
+            // checkpoint made durable, so the log stays bounded while commits
+            // keep coming.
+            let sync_type = (self.sync_mode != SyncMode::Off).then(|| self.pager.get_sync_type());
+            if let Err(err) = self.mvstore.storage.compact(boundary, sync_type) {
+                // Each step leaves a log recovery reads whole: a failed
+                // compaction only leaves the log longer.
+                tracing::warn!("MVCC logical log compaction failed: {err}");
+            }
+        }
         Ok(c)
     }
 
