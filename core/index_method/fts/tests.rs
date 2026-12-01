@@ -262,7 +262,7 @@ fn merged_segment_files_can_be_rekeyed_to_a_minted_id() {
         .data
         .files
         .iter()
-        .map(|(name, bytes)| (PathBuf::from(name), Arc::clone(bytes)))
+        .map(|(name, bytes)| (PathBuf::from(name), Arc::from(bytes.as_slice())))
         .collect();
     let renamed = rename_segment_files(files.clone(), &segment.id(), &minted).unwrap();
     assert_eq!(renamed.len(), files.len());
@@ -389,11 +389,11 @@ fn segment_load_reads_the_identities_the_build_wrote() {
 
     // A segment loaded from storage reads its identities from the fast
     // field. A merged segment and every cache miss do the same.
-    let files: HashMap<PathBuf, Arc<[u8]>> = segment
+    let files: HashMap<PathBuf, OwnedBytes> = segment
         .data
         .files
         .iter()
-        .map(|(name, bytes)| (PathBuf::from(name), Arc::clone(bytes)))
+        .map(|(name, bytes)| (PathBuf::from(name), bytes.clone()))
         .collect();
     let scratch = attachment.shared.scratch_index(&attachment.schema).unwrap();
     let read_back = read_segment_identities(
@@ -461,7 +461,11 @@ fn segment_load_rejects_the_old_identity_field() {
         &attachment.schema,
         id,
         1,
-        directory.captured_files(),
+        directory
+            .captured_files()
+            .into_iter()
+            .map(|(path, bytes)| (path, OwnedBytes::new(bytes)))
+            .collect(),
     )
     .unwrap_err();
     assert!(matches!(&error, LimboError::Corrupt(_)));
@@ -575,7 +579,7 @@ fn segment_byte_cache_keeps_newest_and_respects_budget() {
     let mut cache = SegmentByteCache::default();
     let make_data = |bytes: usize| {
         let mut files = HashMap::default();
-        files.insert("f".to_string(), Arc::<[u8]>::from(vec![0u8; bytes]));
+        files.insert("f".to_string(), OwnedBytes::new(vec![0u8; bytes]));
         Arc::new(SegmentData::new(files, SegmentIdentities::new(Vec::new())))
     };
     let a = SegmentId::generate_random();

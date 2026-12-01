@@ -44,7 +44,7 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tantivy::{
-    directory::RamDirectory,
+    directory::{OwnedBytes, RamDirectory},
     fastfield::Column,
     index::SegmentId,
     indexer::{AddOperation, SegmentWriter},
@@ -63,6 +63,7 @@ use uncased::UncasedStr;
 mod directory;
 mod format;
 mod fts5_bm25;
+mod mapped;
 mod rows;
 mod sum_union;
 mod unicode61;
@@ -458,6 +459,8 @@ struct FtsRuntimeStats {
     /// Segments whose chunks were loaded from backing storage (byte-cache
     /// misses).
     segment_loads: AtomicUsize,
+    /// Segments mapped from their files instead (`segment_files = 'mapped'`).
+    mapped_loads: AtomicUsize,
     /// Segments a merge got, and segments a merge skipped because another
     /// merge held them.
     merge_segments_claimed: AtomicUsize,
@@ -582,6 +585,13 @@ struct FtsShared {
     stats: FtsRuntimeStats,
     /// Each segment's sum of row lengths over every document, for `scoring = 'fts5'`.
     fts5_lengths: Mutex<HashMap<SegmentId, u64>>,
+    /// The index's folder of mapped segment files, once a cursor opened it.
+    mapped: Mutex<Option<Arc<mapped::MappedSegments>>>,
+    /// Segments a merge replaced, by the connection whose transaction has not
+    /// ended. Its commit retires their files and its rollback forgets them.
+    /// They wait here, not in the merging cursor: a later statement's cursor
+    /// for the index replaces that one before the transaction ends.
+    retiring: Mutex<HashMap<usize, Vec<SegmentId>>>,
 }
 
 impl std::fmt::Debug for FtsShared {
@@ -639,6 +649,9 @@ pub struct FtsIndexAttachment {
     fts5: Option<fts5_bm25::Fts5Scoring>,
     /// FTS5's `remove_diacritics` for the `unicode61` tokenizer, from the WITH clause.
     remove_diacritics: u8,
+    /// Segment files kept beside the database and mapped, from the WITH
+    /// clause `segment_files = 'mapped'` (mapped.rs).
+    mapped_files: bool,
     shared: Arc<FtsShared>,
 }
 
@@ -661,6 +674,7 @@ pub const SUPPORTED_WITH_KEYS: &[&str] = &[
     "scoring",
     "extra_tokens",
     "remove_diacritics",
+    "segment_files",
 ];
 
 /// Ngram window used when `min_gram`/`max_gram` are not given.
@@ -855,6 +869,24 @@ impl FtsIndexAttachment {
                 }
             }
         }
+        // Where segment files live: WITH (segment_files = 'memory' | 'mapped').
+        let mapped_files = match parameters.get(UncasedStr::new("segment_files")) {
+            None => false,
+            Some(Value::Text(t)) => match t.to_string().trim_matches(|c| c == '\'' || c == '"') {
+                "memory" => false,
+                "mapped" => true,
+                other => {
+                    return Err(LimboError::ParseError(format!(
+                        "unsupported FTS segment_files '{other}'. Supported: memory, mapped"
+                    )))
+                }
+            },
+            Some(_) => {
+                return Err(LimboError::ParseError(
+                    "FTS WITH parameter 'segment_files' must be 'memory' or 'mapped'".to_string(),
+                ))
+            }
+        };
 
         // Build Tantivy schema (no Directory or Index creation yet)
         let mut schema_builder = Schema::builder();
@@ -958,6 +990,7 @@ impl FtsIndexAttachment {
             ngram_window,
             fts5,
             remove_diacritics,
+            mapped_files,
             shared: Arc::new(FtsShared::default()),
         })
     }
@@ -1237,6 +1270,7 @@ pub struct FtsCursor {
     ngram_window: (usize, usize),
     /// `remove_diacritics` for the unicode61 tokenizer
     remove_diacritics: u8,
+    mapped_files: bool,
     text_fields: Vec<(IndexColumn, Field)>,
     /// The user-visible index name, for error messages.
     index_name: String,
@@ -1336,6 +1370,7 @@ impl FtsCursor {
             identity_lo_field: attachment.identity_lo_field,
             ngram_window: attachment.ngram_window,
             remove_diacritics: attachment.remove_diacritics,
+            mapped_files: attachment.mapped_files,
             text_fields,
             index_name: attachment.cfg.index_name.clone(),
             store,
@@ -1512,10 +1547,10 @@ impl FtsCursor {
             .read_cache_misses
             .fetch_add(1, Ordering::Relaxed);
 
-        let mut files: HashMap<PathBuf, Arc<[u8]>> = HashMap::default();
+        let mut files: HashMap<PathBuf, OwnedBytes> = HashMap::default();
         for segment in &self.segments {
             for (name, data) in &segment.data.files {
-                files.insert(PathBuf::from(name), Arc::clone(data));
+                files.insert(PathBuf::from(name), data.clone());
             }
             if !segment.deleted.is_empty() {
                 // Serve the tombstone set as the segment's `.del` file so
@@ -1523,7 +1558,7 @@ impl FtsCursor {
                 // and every query path honors it.
                 files.insert(
                     PathBuf::from(tombstone_del_file_name(&segment.id())),
-                    Arc::from(with_tantivy_footer(alive_bitset_bytes(
+                    OwnedBytes::new(with_tantivy_footer(alive_bitset_bytes(
                         segment.descriptor.max_doc,
                         &segment.deleted,
                     ))?),
@@ -1947,13 +1982,37 @@ impl FtsCursor {
                     }
                     if segment_done {
                         let descriptor = &self.scan_descriptors[descriptor_idx];
-                        let files = assemble_segment_files(descriptor, std::mem::take(chunks))?;
+                        let mut files = assemble_segment_files(descriptor, std::mem::take(chunks))?;
+                        // A committed segment's files are written once and
+                        // mapped; this transaction's own segments are not.
+                        let mut on_disk = false;
+                        if !self.own_published.contains(&descriptor.segment_id) {
+                            if let Some(mapped) = mapped_segments(
+                                &self.shared,
+                                self.mapped_files,
+                                self.connection.as_ref(),
+                                self.database_id,
+                                &self.index_name,
+                            ) {
+                                match mapped.write(descriptor, &files) {
+                                    Ok(written) => {
+                                        files = written;
+                                        on_disk = true;
+                                    }
+                                    Err(error) => tracing::warn!(
+                                        %error,
+                                        "FTS segment stays in memory: its files were not written"
+                                    ),
+                                }
+                            }
+                        }
                         let data = Arc::new(segment_data_from_files(
                             &self.shared,
                             &self.schema,
                             descriptor.segment_id,
                             descriptor.max_doc,
                             files,
+                            on_disk,
                         )?);
                         self.shared
                             .stats
@@ -2031,11 +2090,56 @@ impl FtsCursor {
     /// The state that loads chunk rows for scanned descriptors the byte
     /// cache does not already hold. Cache hits are collected here.
     fn chunk_load_state(&mut self) -> FtsState {
+        let mut misses = Vec::new();
+        {
+            let mut cache = self.shared.segment_bytes.lock();
+            for (idx, descriptor) in self.scan_descriptors.iter().enumerate() {
+                match cache.get(&descriptor.segment_id) {
+                    Some(data) => {
+                        self.scan_data.insert(descriptor.segment_id, data);
+                    }
+                    None => misses.push(idx),
+                }
+            }
+        }
         let mut queue = Vec::new();
-        let mut cache = self.shared.segment_bytes.lock();
-        for (idx, descriptor) in self.scan_descriptors.iter().enumerate() {
-            match cache.get(&descriptor.segment_id) {
+        let mapped = mapped_segments(
+            &self.shared,
+            self.mapped_files,
+            self.connection.as_ref(),
+            self.database_id,
+            &self.index_name,
+        );
+        if let Some(mapped) = &mapped {
+            mapped.sweep(&self.scan_descriptors);
+        }
+        for idx in misses {
+            let descriptor = &self.scan_descriptors[idx];
+            let loaded = mapped.as_ref().and_then(|mapped| {
+                let files = mapped.load(descriptor)?;
+                segment_data_from_files(
+                    &self.shared,
+                    &self.schema,
+                    descriptor.segment_id,
+                    descriptor.max_doc,
+                    files,
+                    true,
+                )
+                .map_err(|error| tracing::warn!(%error, "FTS mapped segment unreadable"))
+                .ok()
+            });
+            match loaded {
                 Some(data) => {
+                    let data = Arc::new(data);
+                    self.shared
+                        .stats
+                        .mapped_loads
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.shared.segment_bytes.lock().put(
+                        descriptor.segment_id,
+                        Arc::clone(&data),
+                        fts_max_retained_cache_bytes(),
+                    );
                     self.scan_data.insert(descriptor.segment_id, data);
                 }
                 None => queue.push(idx),
@@ -2415,7 +2519,10 @@ impl FtsCursor {
                 &self.schema,
                 segment_id,
                 merged_meta.max_doc(),
-                captured.clone(),
+                captured
+                    .iter()
+                    .map(|(path, bytes)| (path.clone(), OwnedBytes::new(Arc::clone(bytes))))
+                    .collect(),
             )?;
             let (segment, rows) =
                 segment_rows_from_files(segment_id, merged_meta.max_doc(), captured, identities)?;
@@ -2445,11 +2552,24 @@ impl FtsCursor {
         // concurrent delete either. The document's base row is already
         // deleted at this snapshot, so a transaction that deletes it again
         // conflicts on the base row and never commits.
+        let mapped = mapped_segments(
+            &self.shared,
+            self.mapped_files,
+            self.connection.as_ref(),
+            self.database_id,
+            &self.index_name,
+        );
         let mut deletes = Vec::new();
         let mut new_segments = Vec::new();
+        // The replaced segments' files stay until the merge commits: until
+        // then they are the index's truth for every other snapshot.
+        let mut replaced = Vec::new();
         for segment in &self.segments {
             let id = segment.id();
             if candidate_ids.contains(&id) {
+                if mapped.is_some() {
+                    replaced.push(id);
+                }
                 deletes.push(PathTarget::Prefix(segment_chunk_prefix(&id)));
                 deletes.extend(
                     segment
@@ -2461,8 +2581,28 @@ impl FtsCursor {
                 new_segments.push(segment.clone());
             }
         }
+        if !replaced.is_empty() {
+            self.shared
+                .retiring
+                .lock()
+                .entry(self.connection_key())
+                .or_default()
+                .extend(replaced);
+        }
         let mut inserts = Vec::new();
-        if let Some((segment, rows)) = merged {
+        if let Some((mut segment, rows)) = merged {
+            if let Some(mapped) = &mapped {
+                match mapped.write(&segment.descriptor, &segment.data.files) {
+                    Ok(files) => {
+                        segment.data =
+                            Arc::new(SegmentData::mapped(files, segment.data.identities.clone()));
+                    }
+                    Err(error) => tracing::warn!(
+                        %error,
+                        "FTS merged segment stays in memory: its files were not written"
+                    ),
+                }
+            }
             tracing::debug!(
                 inputs = candidate_ids.len(),
                 survivors = new_segments.len(),
@@ -2613,6 +2753,32 @@ impl FtsCursor {
         }
     }
 
+    /// This cursor's connection, the key of `FtsShared::retiring`.
+    fn connection_key(&self) -> usize {
+        self.connection
+            .as_ref()
+            .map_or(0, |connection| connection.as_ptr() as usize)
+    }
+
+    /// Once the transaction committed: the segments its merges replaced lose
+    /// their files, and no search writes them again. A statement or savepoint
+    /// rollback keeps them listed: retiring a segment that stayed only keeps
+    /// it in memory, while keeping a replaced one would keep its words on disk.
+    fn retire_replaced(&mut self) {
+        let Some(replaced) = self.shared.retiring.lock().remove(&self.connection_key()) else {
+            return;
+        };
+        if let Some(mapped) = mapped_segments(
+            &self.shared,
+            self.mapped_files,
+            self.connection.as_ref(),
+            self.database_id,
+            &self.index_name,
+        ) {
+            mapped.retire(&replaced);
+        }
+    }
+
     /// Purge this transaction's published-but-uncommitted segments from the
     /// shared caches (rollback paths).
     fn purge_own_published(&mut self) {
@@ -2624,6 +2790,12 @@ impl FtsCursor {
             bytes.remove(id);
         }
         drop(bytes);
+        let mapped = self.shared.mapped.lock().clone();
+        if let Some(mapped) = mapped {
+            for id in &self.own_published {
+                mapped.remove_segment(id);
+            }
+        }
         self.shared
             .searchers
             .lock()
@@ -2660,18 +2832,68 @@ impl FtsCursor {
     }
 }
 
+/// The index's folder of segment files, for `segment_files = 'mapped'` on a
+/// database file: `<database>-fts/<index>`.
+fn mapped_folder(
+    connection: Option<&Weak<Connection>>,
+    database_id: Option<usize>,
+    index_name: &str,
+) -> Option<PathBuf> {
+    let connection = connection?.upgrade()?;
+    let database_id = database_id?;
+    let (_, _, path) = connection
+        .list_all_databases()
+        .into_iter()
+        .find(|(id, _, _)| *id == database_id)?;
+    (!path.is_empty()).then(|| mapped::folder(&path, index_name))
+}
+
+/// The index's mapped segment files, opened once and shared by its cursors.
+/// `None` keeps every segment in memory: the index was not made with
+/// `segment_files = 'mapped'`, the database has no file, or the folder
+/// cannot be opened.
+fn mapped_segments(
+    shared: &FtsShared,
+    mapped_files: bool,
+    connection: Option<&Weak<Connection>>,
+    database_id: Option<usize>,
+    index_name: &str,
+) -> Option<Arc<mapped::MappedSegments>> {
+    if !mapped_files {
+        return None;
+    }
+    let mut slot = shared.mapped.lock();
+    if let Some(mapped) = slot.as_ref() {
+        return Some(Arc::clone(mapped));
+    }
+    let folder = mapped_folder(connection, database_id, index_name)?;
+    match mapped::MappedSegments::open(folder) {
+        Ok(mapped) => {
+            let mapped = Arc::new(mapped);
+            *slot = Some(Arc::clone(&mapped));
+            Some(mapped)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "FTS segment files stay in memory");
+            None
+        }
+    }
+}
+
 /// Load one segment's resident state from its assembled files: the bytes
-/// and the document identities read from the identity fast field.
+/// and the document identities read from the identity fast field. `mapped`
+/// says the files are mapped rather than held on the heap.
 fn segment_data_from_files(
     shared: &FtsShared,
     schema: &Schema,
     segment_id: SegmentId,
     max_doc: u32,
-    files: HashMap<String, Arc<[u8]>>,
+    files: HashMap<String, OwnedBytes>,
+    mapped: bool,
 ) -> Result<SegmentData> {
     let by_path = files
         .iter()
-        .map(|(name, bytes)| (PathBuf::from(name), Arc::clone(bytes)))
+        .map(|(name, bytes)| (PathBuf::from(name), bytes.clone()))
         .collect();
     let identities = read_segment_identities(
         &shared.scratch_index(schema)?,
@@ -2680,7 +2902,11 @@ fn segment_data_from_files(
         max_doc,
         by_path,
     )?;
-    Ok(SegmentData::new(files, identities))
+    Ok(if mapped {
+        SegmentData::mapped(files, identities)
+    } else {
+        SegmentData::new(files, identities)
+    })
 }
 
 /// Read every document's identity out of one segment's fast field, in
@@ -2692,7 +2918,7 @@ fn read_segment_identities(
     schema: &Schema,
     segment_id: SegmentId,
     max_doc: u32,
-    files: HashMap<PathBuf, Arc<[u8]>>,
+    files: HashMap<PathBuf, OwnedBytes>,
 ) -> Result<SegmentIdentities> {
     let spec = SegmentMetaSpec::new(segment_id, max_doc, 0);
     let meta_json = synthesize_meta_json(scratch, schema, &[spec])?;
@@ -2739,8 +2965,8 @@ fn read_segment_identities(
 fn assemble_segment_files(
     descriptor: &SegmentDescriptor,
     mut chunks: HashMap<u32, HashMap<i64, Vec<u8>>>,
-) -> Result<HashMap<String, Arc<[u8]>>> {
-    let mut files: HashMap<String, Arc<[u8]>> = HashMap::default();
+) -> Result<HashMap<String, OwnedBytes>> {
+    let mut files: HashMap<String, OwnedBytes> = HashMap::default();
     for (file_ord, entry) in descriptor.files.iter().enumerate() {
         let file_ord = file_ord as u32;
         let chunk_map = chunks.remove(&file_ord).ok_or_else(|| {
@@ -2767,7 +2993,7 @@ fn assemble_segment_files(
                 entry.size
             )));
         }
-        files.insert(entry.name.clone(), assembled);
+        files.insert(entry.name.clone(), OwnedBytes::new(assembled));
     }
     if !chunks.is_empty() {
         return Err(LimboError::Corrupt(format!(
@@ -2875,7 +3101,7 @@ fn segment_rows_from_files(
     file_names.sort();
     let mut inserts = Vec::new();
     let mut entries = Vec::new();
-    let mut data_files: HashMap<String, Arc<[u8]>> = HashMap::default();
+    let mut data_files: HashMap<String, OwnedBytes> = HashMap::default();
     for (file_ord, name) in file_names.into_iter().enumerate() {
         let bytes = captured
             .get(std::path::Path::new(&name))
@@ -2890,7 +3116,7 @@ fn segment_rows_from_files(
             num_chunks: rows.len() as u32,
         });
         inserts.extend(rows);
-        data_files.insert(name, Arc::clone(bytes));
+        data_files.insert(name, OwnedBytes::new(Arc::clone(bytes)));
     }
     let descriptor = SegmentDescriptor {
         segment_id,
@@ -3083,6 +3309,14 @@ impl IndexMethodCursor for FtsCursor {
         self.control = None;
         *self.shared.segment_bytes.lock() = SegmentByteCache::default();
         *self.shared.searchers.lock() = SearcherCache::default();
+        if self.mapped_files {
+            *self.shared.mapped.lock() = None;
+            if let Some(folder) =
+                mapped_folder(self.connection.as_ref(), self.database_id, &self.index_name)
+            {
+                mapped::remove_folder(&folder);
+            }
+        }
 
         let mut op = context.drop_backing_schema(&self.store.schema)?;
         if let IOResult::IO(io) = op.step()? {
@@ -3735,9 +3969,11 @@ impl IndexMethodCursor for FtsCursor {
     fn on_transaction_committed(&mut self, _context: &IndexMethodContext) {
         // Own segments are durable now; the shared byte cache entries stay.
         self.own_published.clear();
+        self.retire_replaced();
     }
 
     fn on_transaction_rolled_back(&mut self, _context: &IndexMethodContext) {
+        self.shared.retiring.lock().remove(&self.connection_key());
         self.purge_own_published();
         self.reset_to_init();
     }

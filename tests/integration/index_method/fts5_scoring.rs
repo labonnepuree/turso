@@ -603,6 +603,116 @@ fn test_fts5_scoring_answers_the_statements_brain_asks(tmp_db: TempDatabase) {
     }
 }
 
+/// Brain's whole index (ADR 0337 rule 7): FTS5's `unicode61` tokens with `remove_diacritics` 2,
+/// FTS5's scoring, a per-row `extra_tokens` column and mapped segment files. Every match and score
+/// bit equals SQLite's FTS5 on the same rows, across accents, case, scripts, words that split into
+/// phrases, and a 60-character word that Turso's `default` tokenizer would drop from the row's
+/// length.
+#[turso_macros::test]
+fn test_fts5_scoring_with_unicode61_ranks_as_sqlite_fts5(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE words(id INTEGER PRIMARY KEY, prose TEXT, run TEXT, filter_words INTEGER)",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE INDEX words_fts ON words USING fts (prose, run, filter_words) \
+         WITH (tokenizer = 'unicode61', remove_diacritics = 2, weights = 'prose=1.0,run=2.0', \
+         scoring = 'fts5', extra_tokens = 'filter_words', segment_files = 'mapped')",
+    )
+    .unwrap();
+    let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE VIRTUAL TABLE words USING fts5(prose, run, filters, \
+             tokenize = 'unicode61 remove_diacritics 2')",
+        )
+        .unwrap();
+    let long = "q".repeat(60);
+    let mut rows: Vec<(String, String)> = vec![
+        ("Café crème".into(), "cafe".into()),
+        ("CAFÉ noir et café".into(), String::new()),
+        (format!("{long} needle"), "needle".into()),
+        ("needle".into(), String::new()),
+        ("naïve Ärger Straße".into(), "STRASSE".into()),
+        ("İstanbul ıi".into(), String::new()),
+        ("Ωμέγα αβγ".into(), "ωμεγα".into()),
+        ("code::path/to/file.rs foo_bar".into(), "foo-bar".into()),
+        ("élan vital élève".into(), "eleve".into()),
+    ];
+    for i in 0..40 {
+        rows.push((format!("{} filler", WORDS[i % WORDS.len()]), String::new()));
+    }
+    let values = |range: std::ops::Range<usize>| {
+        range
+            .map(|i| {
+                let (prose, run) = &rows[i];
+                format!("({}, '{prose}', '{run}', {})", i + 1, (i + 1) % 5)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    conn.execute(format!("INSERT INTO words VALUES {}", values(0..20)))
+        .unwrap();
+    conn.execute(format!(
+        "INSERT INTO words VALUES {}",
+        values(20..rows.len())
+    ))
+    .unwrap();
+    for (i, (prose, run)) in rows.iter().enumerate() {
+        sqlite
+            .execute(
+                "INSERT INTO words(rowid, prose, run, filters) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![i as i64 + 1, prose, run, "f ".repeat((i + 1) % 5)],
+            )
+            .unwrap();
+    }
+    conn.execute("DELETE FROM words WHERE id = 2").unwrap();
+    sqlite
+        .execute("DELETE FROM words WHERE rowid = 2", [])
+        .unwrap();
+
+    let text = |value: &str| turso_core::Value::build_text(value.to_string());
+    let integer = |value: i64| turso_core::Value::Numeric(turso_core::Numeric::Integer(value));
+    let mut matched = 0;
+    for query in [
+        "cafe",
+        "café",
+        "CAFE",
+        "\"cafe\"*",
+        long.as_str(),
+        "needle",
+        "strasse",
+        "straße",
+        "arger",
+        "ωμεγα",
+        "istanbul",
+        "\"code path\"",
+        "foo_bar",
+        "\"foo bar\"",
+        "eleve*",
+        "(istanbul OR naive) AND \"arger\"",
+        "\"élan\"* \"vital\"",
+        "filler alpha",
+    ] {
+        let expected = sqlite_rows(
+            &sqlite,
+            "SELECT rowid, bm25(words, 1.0, 2.0, 0.0) FROM words WHERE words MATCH ?1 \
+             ORDER BY bm25(words, 1.0, 2.0, 0.0), rowid",
+            &format!("{{prose run}} : ({query})"),
+        );
+        let got = bound_rows(
+            &conn,
+            "select id, fts_score(prose, run, ?1) as score from words \
+             where fts_match(prose, run, ?1) order by score desc limit ?2",
+            &[text(query), integer(1_000_000)],
+        );
+        assert_eq!(got, expected, "{query}");
+        matched += usize::from(!got.is_empty());
+    }
+    assert!(matched >= 15, "only {matched} queries matched a row");
+}
+
 fn index_opts() -> turso_core::DatabaseOpts {
     turso_core::DatabaseOpts::new().with_index_method(true)
 }
