@@ -143,6 +143,11 @@ pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Chunk size (512 KiB) for splitting segment files into backing rows.
 pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
 
+/// ParadeDB-style size layers of the write path's merge, and of a step of
+/// `OPTIMIZE INDEX name LIMIT bytes`. Segments at or past the last boundary
+/// never merge on size grounds.
+const FTS_MERGE_LAYER_BYTES: [u64; 4] = [100 << 10, 1 << 20, 100 << 20, 1 << 30];
+
 /// Documents and tombstones buffered before an intra-statement flush builds
 /// an immutable segment. Statement end always flushes whatever is buffered.
 pub const BATCH_COMMIT_SIZE: usize = 1000;
@@ -2636,11 +2641,8 @@ impl FtsCursor {
     /// Returns an empty set when nothing is worth rewriting (no pair of
     /// mergeable clean segments and no tombstone-heavy segment).
     fn auto_merge_candidates(&self) -> HashSet<SegmentId> {
-        /// ParadeDB-style size layers. Segments at or past the last
-        /// boundary never merge on size grounds.
-        const FTS_MERGE_LAYER_BYTES: [u64; 4] = [100 << 10, 1 << 20, 100 << 20, 1 << 30];
         fn segment_bytes(segment: &LoadedSegment) -> u64 {
-            segment.descriptor.files.iter().map(|file| file.size).sum()
+            segment.bytes()
         }
 
         let mut candidates: HashSet<SegmentId> = self
@@ -2669,6 +2671,177 @@ impl FtsCursor {
         // No clean tier is mergeable; rewriting only pays off if a
         // tombstone-heavy segment reclaims space.
         candidates
+    }
+
+    /// The segments one step of `OPTIMIZE INDEX name LIMIT bytes` rewrites.
+    /// Segments that hold tombstones come first, smallest first while their
+    /// bytes stay within `limit`; the smallest is taken even when it alone
+    /// passes the limit, so a purge always makes progress. With none, the
+    /// small segments the write path's merge would choose
+    /// (`small_candidates`).
+    fn step_candidates(&self, limit: u64) -> HashSet<SegmentId> {
+        let mut tombstoned: Vec<&LoadedSegment> = self
+            .segments
+            .iter()
+            .filter(|segment| !segment.deleted.is_empty())
+            .collect();
+        tombstoned.sort_by_key(|segment| segment.bytes());
+        let mut chosen = HashSet::default();
+        let mut total = 0u64;
+        for segment in tombstoned {
+            let bytes = segment.bytes();
+            if !chosen.is_empty() && total.saturating_add(bytes) > limit {
+                break;
+            }
+            chosen.insert(segment.id());
+            total = total.saturating_add(bytes);
+        }
+        if chosen.is_empty() {
+            self.small_candidates(limit)
+        } else {
+            chosen
+        }
+    }
+
+    /// The small segments a step merges when none holds tombstones: the clean
+    /// segments of the smallest size layer that holds two or more, as the
+    /// write path's merge chooses them, smallest first while their bytes stay
+    /// within `limit`. Two at least, or none: a step never rewrites one clean
+    /// segment alone. An indexer that turns the write path's merge off
+    /// (`PRAGMA fts_merge_threshold = 0`) merges in such steps instead.
+    fn small_candidates(&self, limit: u64) -> HashSet<SegmentId> {
+        for ceiling in FTS_MERGE_LAYER_BYTES {
+            let mut layer: Vec<&LoadedSegment> = self
+                .segments
+                .iter()
+                .filter(|segment| segment.deleted.is_empty() && segment.bytes() <= ceiling)
+                .collect();
+            if layer.len() < 2 {
+                continue;
+            }
+            layer.sort_by_key(|segment| segment.bytes());
+            let mut chosen = HashSet::default();
+            let mut total = 0u64;
+            for segment in layer {
+                let bytes = segment.bytes();
+                if total.saturating_add(bytes) > limit {
+                    break;
+                }
+                chosen.insert(segment.id());
+                total = total.saturating_add(bytes);
+            }
+            if chosen.len() < 2 {
+                chosen.clear();
+            }
+            return chosen;
+        }
+        HashSet::default()
+    }
+
+    /// What steps of `OPTIMIZE INDEX name LIMIT bytes` still have to do: the
+    /// bytes of the segments that hold tombstones, plus those of the small
+    /// segments the next step would merge.
+    fn step_bytes_left(&self, limit: u64) -> u64 {
+        let small = self.small_candidates(limit);
+        self.segments
+            .iter()
+            .filter(|segment| !segment.deleted.is_empty() || small.contains(&segment.id()))
+            .map(LoadedSegment::bytes)
+            .sum()
+    }
+
+    /// `OPTIMIZE INDEX`, in full (`limit` None) or one bounded step. A step
+    /// answers what is left (`step_bytes_left`); in full, 0.
+    fn run_optimize(
+        &mut self,
+        context: &IndexMethodContext,
+        limit: Option<u64>,
+    ) -> IOResultOr<u64> {
+        let conn = context.connection()?;
+        let database_id = context.database().id;
+        self.allocator = conn.get_source_database(database_id).allocators.fts.clone();
+        self.database_id = Some(database_id);
+        self.connection = Some(Arc::downgrade(&conn));
+
+        loop {
+            match self.optimize_state {
+                OptimizeState::Start => {
+                    return_if_io!(self.drive_publish());
+                    if matches!(self.state, FtsState::Ready) {
+                        self.optimize_state = OptimizeState::LoadSnapshot;
+                    } else {
+                        return_if_io!(self.ensure_backing_store(context));
+                        self.optimize_state = OptimizeState::Open;
+                    }
+                }
+                OptimizeState::Open => {
+                    self.opening_for_write = true;
+                    let result = self.drive_open();
+                    if !matches!(result, Ok(IOResult::IO(_))) {
+                        self.opening_for_write = false;
+                    }
+                    return_if_io!(result);
+                    self.optimize_state = OptimizeState::LoadSnapshot;
+                }
+                OptimizeState::LoadSnapshot => {
+                    self.claim_writer_slot()?;
+                    return_if_io!(self.ensure_snapshot_loaded());
+                    self.optimize_state = OptimizeState::Flush;
+                }
+                OptimizeState::Flush => {
+                    if self.pending_op_count() > 0 {
+                        self.stage_flush()?;
+                    }
+                    self.optimize_state = OptimizeState::PublishFlush;
+                    crate::mvcc::yield_points::inject_io_yield!(
+                        context,
+                        crate::index_method::IndexMethodYieldPoint::FtsOptimizeFlushStaged
+                    );
+                }
+                OptimizeState::PublishFlush => {
+                    return_if_io!(self.drive_publish());
+                    let candidates = match limit {
+                        Some(limit) => self.step_candidates(limit),
+                        None => {
+                            let total_tombstones: usize =
+                                self.segments.iter().map(|s| s.deleted.len()).sum();
+                            if self.segments.len() <= 1 && total_tombstones == 0 {
+                                HashSet::default()
+                            } else {
+                                self.segments.iter().map(LoadedSegment::id).collect()
+                            }
+                        }
+                    };
+                    if candidates.is_empty() {
+                        self.optimize_state = OptimizeState::Start;
+                        return Ok(IOResult::Done(
+                            limit.map_or(0, |limit| self.step_bytes_left(limit)),
+                        ));
+                    }
+                    self.stage_merge_claim(&candidates);
+                    self.optimize_state = OptimizeState::Claim;
+                    crate::mvcc::yield_points::inject_io_yield!(
+                        context,
+                        crate::index_method::IndexMethodYieldPoint::FtsOptimizeClaimStaged
+                    );
+                }
+                OptimizeState::Claim => {
+                    return_if_io!(self.drive_merge_claim());
+                    self.optimize_state = OptimizeState::PublishMerge;
+                    crate::mvcc::yield_points::inject_io_yield!(
+                        context,
+                        crate::index_method::IndexMethodYieldPoint::FtsOptimizeMergeStaged
+                    );
+                }
+                OptimizeState::PublishMerge => {
+                    return_if_io!(self.drive_publish());
+                    self.optimize_state = OptimizeState::Start;
+                    return Ok(IOResult::Done(
+                        limit.map_or(0, |limit| self.step_bytes_left(limit)),
+                    ));
+                }
+            }
+        }
     }
 
     /// Complete any in-flight or due batch publication before a mutation.
@@ -4010,78 +4183,17 @@ impl IndexMethodCursor for FtsCursor {
     /// because their tombstones name documents by identity, and the merged
     /// segment keeps that identity.
     fn optimize(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
-        let conn = context.connection()?;
-        let database_id = context.database().id;
-        self.allocator = conn.get_source_database(database_id).allocators.fts.clone();
-        self.database_id = Some(database_id);
-        self.connection = Some(Arc::downgrade(&conn));
+        return_if_io!(self.run_optimize(context, None));
+        Ok(IOResult::Done(()))
+    }
 
-        loop {
-            match self.optimize_state {
-                OptimizeState::Start => {
-                    return_if_io!(self.drive_publish());
-                    if matches!(self.state, FtsState::Ready) {
-                        self.optimize_state = OptimizeState::LoadSnapshot;
-                    } else {
-                        return_if_io!(self.ensure_backing_store(context));
-                        self.optimize_state = OptimizeState::Open;
-                    }
-                }
-                OptimizeState::Open => {
-                    self.opening_for_write = true;
-                    let result = self.drive_open();
-                    if !matches!(result, Ok(IOResult::IO(_))) {
-                        self.opening_for_write = false;
-                    }
-                    return_if_io!(result);
-                    self.optimize_state = OptimizeState::LoadSnapshot;
-                }
-                OptimizeState::LoadSnapshot => {
-                    self.claim_writer_slot()?;
-                    return_if_io!(self.ensure_snapshot_loaded());
-                    self.optimize_state = OptimizeState::Flush;
-                }
-                OptimizeState::Flush => {
-                    if self.pending_op_count() > 0 {
-                        self.stage_flush()?;
-                    }
-                    self.optimize_state = OptimizeState::PublishFlush;
-                    crate::mvcc::yield_points::inject_io_yield!(
-                        context,
-                        crate::index_method::IndexMethodYieldPoint::FtsOptimizeFlushStaged
-                    );
-                }
-                OptimizeState::PublishFlush => {
-                    return_if_io!(self.drive_publish());
-                    let total_tombstones: usize =
-                        self.segments.iter().map(|s| s.deleted.len()).sum();
-                    if self.segments.len() <= 1 && total_tombstones == 0 {
-                        self.optimize_state = OptimizeState::Start;
-                        return Ok(IOResult::Done(()));
-                    }
-                    let all_visible = self.segments.iter().map(LoadedSegment::id).collect();
-                    self.stage_merge_claim(&all_visible);
-                    self.optimize_state = OptimizeState::Claim;
-                    crate::mvcc::yield_points::inject_io_yield!(
-                        context,
-                        crate::index_method::IndexMethodYieldPoint::FtsOptimizeClaimStaged
-                    );
-                }
-                OptimizeState::Claim => {
-                    return_if_io!(self.drive_merge_claim());
-                    self.optimize_state = OptimizeState::PublishMerge;
-                    crate::mvcc::yield_points::inject_io_yield!(
-                        context,
-                        crate::index_method::IndexMethodYieldPoint::FtsOptimizeMergeStaged
-                    );
-                }
-                OptimizeState::PublishMerge => {
-                    return_if_io!(self.drive_publish());
-                    self.optimize_state = OptimizeState::Start;
-                    return Ok(IOResult::Done(()));
-                }
-            }
-        }
+    /// One step of `OPTIMIZE INDEX name LIMIT bytes`: rewrite segments that
+    /// hold tombstones, or else merge small segments, up to about
+    /// `limit_bytes` (see `step_candidates`), and answer what is left. A
+    /// purge, or an indexer whose write path does not merge, calls it until
+    /// it answers 0, each call holding the writers only for its step.
+    fn optimize_step(&mut self, context: &IndexMethodContext, limit_bytes: u64) -> IOResultOr<u64> {
+        self.run_optimize(context, Some(limit_bytes))
     }
 
     /// Estimates the cost of executing a query with the given pattern.

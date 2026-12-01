@@ -334,6 +334,8 @@ pub enum Stmt {
     Optimize {
         /// index name (None means optimize all indexes)
         idx_name: Option<QualifiedName>,
+        /// `LIMIT bytes`: one bounded step, which answers the bytes left
+        limit: Option<Box<Expr>>,
     },
     /// `CREATE SEQUENCE`
     CreateSequence {

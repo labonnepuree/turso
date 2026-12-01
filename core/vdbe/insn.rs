@@ -1453,6 +1453,10 @@ pub enum Insn {
     IndexMethodOptimize {
         db: usize,
         cursor_id: CursorID,
+        /// `LIMIT bytes`: one bounded step (see [crate::index_method::IndexMethodCursor::optimize_step]).
+        limit_reg: Option<usize>,
+        /// Where a bounded step writes the bytes still to do.
+        remaining_reg: Option<usize>,
     },
     /// Query custom index method (call [crate::index_method::IndexMethodCursor::query_start] under the hood)
     IndexMethodQuery {

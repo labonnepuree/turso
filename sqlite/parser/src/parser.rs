@@ -5424,15 +5424,21 @@ impl<'a> Parser<'a> {
     fn parse_optimize(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_OPTIMIZE);
         eat_expect!(self, TK_INDEX);
-        match self.peek()? {
+        let idx_name = match self.peek()? {
             Some(tok) => match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING | TK_JOIN_KW | TK_INDEXED => Ok(Stmt::Optimize {
-                    idx_name: Some(self.parse_fullname(false)?),
-                }),
-                _ => Ok(Stmt::Optimize { idx_name: None }),
+                TK_ID | TK_STRING | TK_JOIN_KW | TK_INDEXED => Some(self.parse_fullname(false)?),
+                _ => None,
             },
-            _ => Ok(Stmt::Optimize { idx_name: None }),
-        }
+            _ => None,
+        };
+        let limit = match self.peek()? {
+            Some(tok) if tok.token_type == TK_LIMIT => {
+                eat_assert!(self, TK_LIMIT);
+                Some(self.parse_expr(0)?)
+            }
+            _ => None,
+        };
+        Ok(Stmt::Optimize { idx_name, limit })
     }
 }
 

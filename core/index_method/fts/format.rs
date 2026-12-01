@@ -435,6 +435,11 @@ impl LoadedSegment {
         self.descriptor.segment_id
     }
 
+    /// The bytes of the segment's files.
+    pub fn bytes(&self) -> u64 {
+        self.descriptor.files.iter().map(|file| file.size).sum()
+    }
+
     pub fn live_docs(&self) -> u64 {
         u64::from(self.descriptor.max_doc).saturating_sub(self.deleted.len() as u64)
     }
