@@ -371,15 +371,34 @@ impl SegmentIdentities {
 /// identity.
 #[derive(Debug)]
 pub(super) struct SegmentData {
-    pub files: HashMap<String, Arc<[u8]>>,
+    pub files: HashMap<String, tantivy::directory::OwnedBytes>,
     pub identities: SegmentIdentities,
+    /// Heap bytes the segment holds: its files and identities, or only its
+    /// identities when its files are mapped (`segment_files = 'mapped'`).
     pub total_bytes: usize,
 }
 
 impl SegmentData {
-    pub fn new(files: HashMap<String, Arc<[u8]>>, identities: SegmentIdentities) -> Self {
+    pub fn new(
+        files: HashMap<String, tantivy::directory::OwnedBytes>,
+        identities: SegmentIdentities,
+    ) -> Self {
         let total_bytes =
             files.values().map(|data| data.len()).sum::<usize>() + identities.resident_bytes();
+        Self {
+            files,
+            identities,
+            total_bytes,
+        }
+    }
+
+    /// A segment whose files are mapped: the OS holds their pages, so they
+    /// count nothing against the byte cache's budget.
+    pub fn mapped(
+        files: HashMap<String, tantivy::directory::OwnedBytes>,
+        identities: SegmentIdentities,
+    ) -> Self {
+        let total_bytes = identities.resident_bytes();
         Self {
             files,
             identities,

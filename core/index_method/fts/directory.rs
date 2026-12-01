@@ -45,9 +45,9 @@ use crate::sync::Arc;
 const TANTIVY_META_FILE: &str = "meta.json";
 const TANTIVY_MANAGED_FILE: &str = ".managed.json";
 
-/// In-memory file handle over resident bytes.
+/// File handle over resident bytes: on the heap, or a mapped file.
 pub(super) struct InMemoryFileHandle {
-    data: Arc<[u8]>,
+    data: OwnedBytes,
 }
 
 impl std::fmt::Debug for InMemoryFileHandle {
@@ -75,7 +75,7 @@ impl FileHandle for InMemoryFileHandle {
         if range.start >= range.end {
             return Ok(OwnedBytes::empty());
         }
-        Ok(OwnedBytes::new(Arc::clone(&self.data)).slice(range))
+        Ok(self.data.slice(range))
     }
 }
 
@@ -94,23 +94,23 @@ fn noop_lock() -> DirectoryLock {
 /// from the visible registry rows; no stored file ever carries that name.
 #[derive(Clone)]
 pub(super) struct SnapshotDirectory {
-    files: Arc<HashMap<PathBuf, Arc<[u8]>>>,
-    meta_json: Arc<[u8]>,
+    files: Arc<HashMap<PathBuf, OwnedBytes>>,
+    meta_json: OwnedBytes,
 }
 
 impl SnapshotDirectory {
-    pub fn new(files: HashMap<PathBuf, Arc<[u8]>>, meta_json: Vec<u8>) -> Self {
+    pub fn new(files: HashMap<PathBuf, OwnedBytes>, meta_json: Vec<u8>) -> Self {
         Self {
             files: Arc::new(files),
-            meta_json: Arc::from(meta_json),
+            meta_json: OwnedBytes::new(meta_json),
         }
     }
 
-    fn lookup(&self, path: &Path) -> Option<Arc<[u8]>> {
+    fn lookup(&self, path: &Path) -> Option<OwnedBytes> {
         if path == Path::new(TANTIVY_META_FILE) {
-            return Some(Arc::clone(&self.meta_json));
+            return Some(self.meta_json.clone());
         }
-        self.files.get(path).map(Arc::clone)
+        self.files.get(path).cloned()
     }
 }
 
@@ -146,7 +146,7 @@ impl Directory for SnapshotDirectory {
             return Err(OpenReadError::FileDoesNotExist(path.to_path_buf()));
         }
         match self.lookup(path) {
-            Some(data) => Ok(data.to_vec()),
+            Some(data) => Ok(data.as_slice().to_vec()),
             None => Err(OpenReadError::FileDoesNotExist(path.to_path_buf())),
         }
     }
@@ -302,7 +302,7 @@ impl Directory for BuildDirectory {
     ) -> std::result::Result<Arc<dyn FileHandle>, OpenReadError> {
         match self.inner.read().files.get(path) {
             Some(data) => Ok(Arc::new(InMemoryFileHandle {
-                data: Arc::clone(data),
+                data: OwnedBytes::new(Arc::clone(data)),
             })),
             None => Err(OpenReadError::FileDoesNotExist(path.to_path_buf())),
         }
