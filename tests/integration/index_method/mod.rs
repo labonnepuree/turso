@@ -7435,3 +7435,91 @@ fn test_fts_top_k_across_segments_is_the_top_of_every_match(tmp_db: TempDatabase
         }
     }
 }
+
+/// `ORDER BY score DESC LIMIT k` of an AND skips the blocks of postings that can't beat the
+/// `k`-th score: its rows are the first `k` of every match ordered by score, for two words, three
+/// words, a word with a one-token prefix, and a word with a group of two rare words and a common
+/// one, as Brain asks them (each word in two fields, one boosted), over segments of several full
+/// blocks, with deleted rows among the best. The best matches of the group hold one rare word or
+/// the other, never both.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_top_k_of_an_and_is_the_top_of_every_match(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, prose TEXT, run TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX docs_fts ON docs USING fts(prose, run) WITH (weights = 'prose=1.0,run=2.0')",
+    )
+    .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    // `word` `times` times.
+    let repeat =
+        |word: &str, times: &str| format!("replace(hex(zeroblob({times})), '00', '{word} ')");
+    // One segment per statement, of 1,500 rows: more than ten full blocks for `alpha`.
+    for segment in 0..3 {
+        conn.execute(format!(
+            "INSERT INTO docs SELECT value, {} || {} || \
+               CASE WHEN value % 3 = 0 THEN 'gamma ' ELSE '' END || \
+               CASE WHEN value % 61 = 5 THEN {} WHEN value % 67 = 9 THEN {} ELSE '' END || \
+               'pre' || (value % 13) || ' ' || {}, \
+               CASE WHEN value % 97 = {segment} THEN 'alpha beta' \
+                    WHEN value % 31 = 0 THEN 'beta' ELSE 'note' END \
+             FROM generate_series({}, {})",
+            repeat("alpha", "1 + value % 4"),
+            repeat("beta", "value % 2 * (1 + value % 5)"),
+            repeat("zeta", "2 + value % 3"),
+            repeat("eta", "2 + value % 4"),
+            repeat("filler", "value % 17"),
+            segment * 1500,
+            segment * 1500 + 1499
+        ))
+        .unwrap();
+    }
+    let queries = [
+        r#""alpha" AND "beta""#,
+        r#""alpha" AND "beta" AND "gamma""#,
+        r#""alpha" AND "pre"*"#,
+        r#""alpha" AND ("zeta" OR "eta" OR "note")"#,
+    ];
+    let ranked = |query: &str, limit: &str| {
+        limbo_exec_rows(
+            &conn,
+            &format!(
+                "SELECT id, fts_score(prose, run, '{query}') AS score FROM docs \
+                 WHERE fts_match(prose, run, '{query}') ORDER BY score DESC{limit}"
+            ),
+        )
+    };
+    // Deleted after their segments were written: tombstones among the best matches.
+    for query in queries {
+        let best = ranked(query, " LIMIT 4");
+        let rusqlite::types::Value::Integer(id) = best[1][0] else {
+            panic!("{query}: {best:?}");
+        };
+        conn.execute(format!("DELETE FROM docs WHERE id = {id}"))
+            .unwrap();
+    }
+    for query in queries {
+        let every = ranked(query, "");
+        assert!(every.len() > 500, "{query}: {} matches", every.len());
+        let scores: HashMap<_, _> = every
+            .iter()
+            .map(|row| (format!("{:?}", row[0]), format!("{:?}", row[1])))
+            .collect();
+        for k in [1, 10, 50] {
+            let top = ranked(query, &format!(" LIMIT {k}"));
+            assert_eq!(top.len(), k, "{query} LIMIT {k}");
+            for (rank, row) in top.iter().enumerate() {
+                let score = format!("{:?}", row[1]);
+                assert_eq!(score, format!("{:?}", every[rank][1]), "{query} LIMIT {k}");
+                assert_eq!(
+                    scores.get(&format!("{:?}", row[0])),
+                    Some(&score),
+                    "{query} LIMIT {k}: {:?}",
+                    row[0]
+                );
+            }
+        }
+    }
+}

@@ -31,6 +31,13 @@ pub(super) struct SumUnion2Query {
     b: Box<dyn Query>,
 }
 
+impl SumUnion2Query {
+    /// Its two clauses.
+    pub(super) fn parts(&self) -> [&dyn Query; 2] {
+        [self.a.as_ref(), self.b.as_ref()]
+    }
+}
+
 impl Clone for SumUnion2Query {
     fn clone(&self) -> Self {
         Self {
