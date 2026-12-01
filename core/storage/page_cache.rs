@@ -815,6 +815,12 @@ impl PageCache {
         }
     }
 
+    /// The numbers of the cached pages.
+    #[cfg(test)]
+    pub fn page_ids(&self) -> Vec<usize> {
+        self.map.keys().map(|key| key.0).collect()
+    }
+
     #[cfg(test)]
     pub fn keys(&mut self) -> Vec<PageCacheKey> {
         self.map.keys().copied().collect()
