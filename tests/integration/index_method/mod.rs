@@ -7023,13 +7023,16 @@ mod fts_unicode61;
 #[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
 mod review_union;
 
-/// `OPTIMIZE INDEX name LIMIT bytes` (ADR 0337 rule 18) takes one bounded step. It rewrites the
-/// segments that hold tombstones, smallest first while they fit in the limit (at least one); with
-/// none, it merges small segments as the write path's merge would, within the limit. It answers
-/// the bytes left. Steps until it answers 0 drop every deleted row.
+/// `OPTIMIZE INDEX name LIMIT bytes` (ADR 0337 rule 18) steps a merge built off the writer. A
+/// step starts building the segments that hold tombstones, smallest first while they fit in the
+/// limit (at least one), or else the small segments the write path's merge would choose. Later
+/// steps write the merged rows a few at a time, swap them in, then delete the rows they replaced.
+/// Each step answers the bytes left. Searches see every live row between steps, a delete made
+/// while a merge builds applies to the merged segment, and steps until 0 leave no deleted row and
+/// no row of a replaced segment.
 #[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
 #[turso_macros::test(mvcc)]
-fn test_fts_optimize_limit_steps_through_tombstoned_segments(tmp_db: TempDatabase) {
+fn test_fts_optimize_limit_steps_a_merge_built_off_the_writer(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
         .unwrap();
@@ -7059,51 +7062,80 @@ fn test_fts_optimize_limit_steps_through_tombstoned_segments(tmp_db: TempDatabas
             other => panic!("unexpected answer {other:?}"),
         }
     };
-    let matches = || {
-        limbo_exec_rows(
-            &conn,
-            "SELECT count(*) FROM docs WHERE fts_match(body, 'common')",
-        )
+    let matches = || match limbo_exec_rows(
+        &conn,
+        "SELECT count(*) FROM docs WHERE fts_match(body, 'common')",
+    )
+    .as_slice()
+    {
+        [row] => match row.as_slice() {
+            [rusqlite::types::Value::Integer(count)] => *count,
+            other => panic!("unexpected count {other:?}"),
+        },
+        other => panic!("unexpected count {other:?}"),
+    };
+    // Steps until the answer is 0, the build running meanwhile on its own thread.
+    let drain = |limit: i64, live: i64| {
+        let mut steps = 0;
+        while step(limit) > 0 {
+            assert_eq!(matches(), live, "after step {steps}");
+            steps += 1;
+            assert!(steps < 1_000_000, "the steps never ended");
+        }
     };
     assert_eq!(segments(), 6);
     assert_eq!(step(1), 0, "no tombstone, nothing to do");
 
-    // One delete in each of three segments: a 1-byte limit rewrites one segment a step.
+    // One delete in each of three segments: a 1-byte limit rewrites one segment a merge.
     conn.execute("DELETE FROM docs WHERE id IN (25, 65, 85)")
         .unwrap();
-    let mut left = Vec::new();
-    loop {
-        let bytes = step(1);
-        left.push(bytes);
-        if bytes == 0 || left.len() > 5 {
-            break;
-        }
-    }
-    assert_eq!(left.len(), 3, "{left:?}");
-    assert!(left[0] > left[1] && left[1] > 0, "{left:?}");
+    drain(1, 117);
     assert_eq!(
         segments(),
         6,
-        "each step rewrote one segment, the others stayed"
+        "each merge rewrote one segment, the others stayed"
     );
-    assert_eq!(matches(), vec![vec![rusqlite::types::Value::Integer(117)]]);
 
-    // A limit above every tombstoned segment rewrites them all in one step, into one segment.
-    // Then the small segments are left: the next step merges them, as the write path would.
-    conn.execute("DELETE FROM docs WHERE id IN (5, 105)")
-        .unwrap();
-    assert!(step(1 << 30) > 0);
-    assert_eq!(segments(), 5);
-    assert_eq!(step(1 << 30), 0);
+    // A delete made after the build started applies to the merged segment.
+    conn.execute("DELETE FROM docs WHERE id = 5").unwrap();
+    assert!(step(1) > 0);
+    conn.execute("DELETE FROM docs WHERE id = 6").unwrap();
+    drain(1, 115);
+
+    // A limit above every segment merges them all, through as many merges as it takes.
+    conn.execute("DELETE FROM docs WHERE id = 105").unwrap();
+    drain(1 << 30, 114);
     assert_eq!(segments(), 1);
-    assert_eq!(matches(), vec![vec![rusqlite::types::Value::Integer(115)]]);
     assert_eq!(
         limbo_exec_rows(
             &conn,
-            "SELECT id FROM docs WHERE fts_match(body, 'common') AND id IN (5, 25, 65, 85, 105)"
+            "SELECT id FROM docs WHERE fts_match(body, 'common') AND id IN (5, 6, 25, 65, 85, 105)"
         ),
         Vec::<Vec<rusqlite::types::Value>>::new()
     );
+
+    // No tombstone is left, and every chunk row belongs to a registered segment.
+    conn.execute("BEGIN").unwrap();
+    let _ = limbo_exec_rows(&conn, "SELECT count(*) FROM docs");
+    let mut dumper =
+        turso_core::index_method::fts::FtsBackingRowDumper::new(&conn, MAIN_DB_ID, "docs_fts")
+            .unwrap();
+    run(&tmp_db, || dumper.step()).unwrap();
+    let rows = std::mem::take(&mut dumper.rows);
+    drop(dumper);
+    conn.execute("ROLLBACK").unwrap();
+    let registered: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|(path, ..)| path.strip_prefix("fts2/seg/"))
+        .collect();
+    assert_eq!(registered.len(), 1);
+    for (path, ..) in &rows {
+        assert!(!path.starts_with("fts2/tomb/"), "{path}");
+        if let Some(rest) = path.strip_prefix("fts2/chunk/") {
+            let segment = rest.split('/').next().unwrap();
+            assert!(registered.contains(segment), "{path} outlived its segment");
+        }
+    }
 }
 
 /// A view over the segment set reuses every segment another view opened unchanged: a new

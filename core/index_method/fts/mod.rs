@@ -37,7 +37,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use std::path::PathBuf;
 use std::{
     cell::RefCell,
@@ -145,6 +145,22 @@ pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Chunk size (512 KiB) for splitting segment files into backing rows.
 pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
+
+/// The rows one step of a background merge writes or deletes: its commit
+/// holds the writers for about the time these bytes take to reach the log.
+const FTS_STEP_WRITE_BYTES: u64 = 4 << 20;
+
+/// The rows one step of a background merge deletes: a delete reads its whole
+/// row, and under MVCC logs it, so it costs several times an insert's bytes.
+const FTS_STEP_DELETE_BYTES: u64 = 1 << 20;
+
+/// The rows one step of a background merge writes or deletes, whatever their
+/// size: small rows cost per row.
+const FTS_STEP_ROWS: usize = 256;
+
+/// The segments one background merge takes at most, smallest first: its swap
+/// claims each one's registry row and retires its files.
+const FTS_MAX_MERGE_INPUTS: usize = 64;
 
 /// ParadeDB-style size layers of the write path's merge, and of a step of
 /// `OPTIMIZE INDEX name LIMIT bytes`. Segments at or past the last boundary
@@ -735,6 +751,75 @@ impl Bm25StatisticsProvider for FtsView {
     }
 }
 
+/// A chunk row and its size in bytes.
+type ChunkRow = (String, i64, u64);
+
+/// A merged segment with its rows, the registry row last. None when no
+/// input document was live.
+type MergeOutcome = Option<(LoadedSegment, Vec<PendingRow>)>;
+
+/// The merge `OPTIMIZE INDEX name LIMIT bytes` builds off the writer, as
+/// Tantivy's index writer merges in the background.
+///
+/// - A step starts the build on its own thread, from the step's snapshot,
+///   and returns.
+/// - Later steps write the merged segment's chunk rows a few at a time. No
+///   registry row names them, so no reader sees them.
+/// - One short step swaps it in: it claims the inputs' registry rows and
+///   inserts the merged segment's registry row. A delete made meanwhile
+///   names its document by identity, so it applies to the merged segment as
+///   it did to the input.
+/// - Later steps delete the inputs' chunk rows, and the tombstones of the
+///   documents the merge dropped, a few at a time.
+///
+/// Progress moves when the step's transaction commits: a step that rolls
+/// back leaves the job where it was.
+#[derive(Default)]
+struct BackgroundMerge {
+    job: Option<MergeJob>,
+    /// Rows no registry row names any more: a swapped merge's inputs' chunk
+    /// rows and its dropped documents' tombstones, or a dropped job's rows.
+    garbage: VecDeque<ChunkRow>,
+    /// What each connection's open transaction did, applied when it commits.
+    pending: HashMap<usize, MergeProgress>,
+    /// Numbers the jobs, so a commit applies its progress to its own job.
+    last_job: u64,
+}
+
+struct MergeJob {
+    number: u64,
+    /// The inputs, in snapshot order.
+    inputs: Vec<SegmentId>,
+    /// Their chunk rows, garbage once the merge is swapped in.
+    input_rows: Vec<ChunkRow>,
+    input_bytes: u64,
+    /// The inputs' tombstones when the build started: the merge drops their
+    /// documents.
+    dropped: Vec<DocumentIdentity>,
+    /// Filled by the build.
+    built: Arc<Mutex<Option<Result<MergeOutcome>>>>,
+    /// Chunk rows of the merged segment committed so far.
+    staged: usize,
+}
+
+#[derive(Default)]
+struct MergeProgress {
+    job: u64,
+    staged: Option<usize>,
+    swapped: bool,
+    deleted_garbage: usize,
+}
+
+/// What one step of a background merge staged.
+enum BackgroundStep {
+    /// Rows to write or delete: drive the publication.
+    Publish,
+    /// The swap: claim the inputs first.
+    Swap,
+    /// Nothing to write in this step.
+    Done,
+}
+
 /// Attachment-level shared state.
 #[derive(Default)]
 struct FtsShared {
@@ -767,6 +852,7 @@ struct FtsShared {
     /// They wait here, not in the merging cursor: a later statement's cursor
     /// for the index replaces that one before the transaction ends.
     retiring: Mutex<HashMap<usize, Vec<SegmentId>>>,
+    merge: Mutex<BackgroundMerge>,
 }
 
 impl std::fmt::Debug for FtsShared {
@@ -1333,6 +1419,7 @@ enum OptimizeState {
     Flush,
     PublishFlush,
     Claim,
+    SwapClaim,
     PublishMerge,
 }
 
@@ -2747,7 +2834,6 @@ impl FtsCursor {
             .filter(|segment| candidate_ids.contains(&segment.segment.id()))
             .map(|segment| segment.segment.clone())
             .collect();
-        let build_dir = BuildDirectory::new(self.allocator.clone());
         let live_total: u64 = self
             .segments
             .iter()
@@ -2755,45 +2841,18 @@ impl FtsCursor {
             .map(LoadedSegment::live_docs)
             .sum();
         let merged = if live_total > 0 {
-            let merged_index = tantivy::indexer::merge_filtered_segments(
+            let merged = merge_into_segment(
                 &input_segments,
-                IndexSettings::default(),
-                vec![None; input_segments.len()],
-                build_dir.clone(),
-            )
-            .map_err(|e| build_dir.write_error(e, "FTS merge failed"))?;
-            let merged_metas = merged_index
-                .searchable_segment_metas()
-                .map_err(|e| LimboError::InternalError(format!("FTS merged metas: {e}")))?;
-            let merged_meta = merged_metas
-                .first()
-                .ok_or_else(|| LimboError::InternalError("FTS merge produced no segment".into()))?;
-            // `merge_filtered_segments` names its output after an OS-random
-            // id; re-key the files to a minted one (see `mint_segment_id`).
-            // Segment file bytes never embed the id, only the names do.
-            let segment_id = self.mint_segment_id();
-            let captured =
-                rename_segment_files(build_dir.captured_files(), &merged_meta.id(), &segment_id)?;
-            // The merge copied every surviving document's identity fast
-            // field with the document. Read the merged segment's
-            // identities back from that field.
-            let identities = read_segment_identities(
+                self.allocator.clone(),
                 &self.shared.scratch_index(&self.schema)?,
                 &self.schema,
-                segment_id,
-                merged_meta.max_doc(),
-                captured
-                    .iter()
-                    .map(|(path, bytes)| (path.clone(), OwnedBytes::new(Arc::clone(bytes))))
-                    .collect(),
+                self.mint_segment_id(),
             )?;
-            let (segment, rows) =
-                segment_rows_from_files(segment_id, merged_meta.max_doc(), captured, identities)?;
             self.shared
                 .stats
                 .segment_builds
                 .fetch_add(1, Ordering::Relaxed);
-            segment.map(|segment| (segment, rows))
+            merged
         } else {
             // Every visible document is tombstoned: retire everything and
             // publish nothing.
@@ -2855,16 +2914,7 @@ impl FtsCursor {
         let mut inserts = Vec::new();
         if let Some((mut segment, rows)) = merged {
             if let Some(mapped) = &mapped {
-                match mapped.write(&segment.descriptor, &segment.data.files) {
-                    Ok(files) => {
-                        segment.data =
-                            Arc::new(SegmentData::mapped(files, segment.data.identities.clone()));
-                    }
-                    Err(error) => tracing::warn!(
-                        %error,
-                        "FTS merged segment stays in memory: its files were not written"
-                    ),
-                }
+                map_files(mapped, &mut segment);
             }
             tracing::debug!(
                 inputs = candidate_ids.len(),
@@ -3008,8 +3058,346 @@ impl FtsCursor {
             .sum()
     }
 
+    /// One step of the background merge (see `BackgroundMerge`), in this
+    /// order: delete up to `FTS_STEP_DELETE_BYTES` of garbage rows; or move
+    /// the job on (write up to `FTS_STEP_WRITE_BYTES` of its chunk rows, or
+    /// stage the swap); or start a build of `step_candidates(limit)`. One
+    /// step per transaction: its progress applies when it commits.
+    fn background_step(&mut self, limit: u64) -> Result<BackgroundStep> {
+        let key = self.connection_key();
+        let shared = Arc::clone(&self.shared);
+        let mut merge = shared.merge.lock();
+        if merge.pending.contains_key(&key) {
+            return Ok(BackgroundStep::Done);
+        }
+        if !merge.garbage.is_empty() {
+            let mut bytes = 0;
+            let targets: Vec<PathTarget> = merge
+                .garbage
+                .iter()
+                .take(FTS_STEP_ROWS)
+                .take_while(|(_, _, size)| {
+                    let more = bytes < FTS_STEP_DELETE_BYTES;
+                    bytes += size;
+                    more
+                })
+                .map(|(path, chunk_no, _)| PathTarget::Row(path.clone(), *chunk_no))
+                .collect();
+            merge.pending.insert(
+                key,
+                MergeProgress {
+                    deleted_garbage: targets.len(),
+                    ..MergeProgress::default()
+                },
+            );
+            self.publish = Some(PendingPublish {
+                inserter: None,
+                deleter: Some(RowDeleter::new(targets)),
+                apply: PublishApply::Nothing,
+            });
+            return Ok(BackgroundStep::Publish);
+        }
+        let Some(job) = merge.job.as_ref() else {
+            let candidates = self.step_candidates(limit);
+            let mut inputs: Vec<&LoadedSegment> = self
+                .segments
+                .iter()
+                .filter(|segment| candidates.contains(&segment.id()))
+                .collect();
+            inputs.sort_by_key(|segment| segment.bytes());
+            let candidates: HashSet<SegmentId> = inputs
+                .iter()
+                .take(FTS_MAX_MERGE_INPUTS)
+                .map(|segment| segment.id())
+                .collect();
+            if !candidates.is_empty() {
+                merge.last_job += 1;
+                let number = merge.last_job;
+                merge.job = Some(self.start_merge_build(&candidates, number)?);
+            }
+            return Ok(BackgroundStep::Done);
+        };
+        let built = job.built.lock().take();
+        let outcome = match built {
+            // Still building.
+            None => return Ok(BackgroundStep::Done),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "FTS background merge failed; its inputs stay");
+                merge.job = None;
+                return Ok(BackgroundStep::Done);
+            }
+            Some(Ok(outcome)) => outcome,
+        };
+        let rows: &[PendingRow] = outcome
+            .as_ref()
+            .map_or(&[], |(_, rows)| &rows[..rows.len().saturating_sub(1)]);
+        let visible: HashSet<SegmentId> = self.segments.iter().map(LoadedSegment::id).collect();
+        if !job.inputs.iter().all(|id| visible.contains(id)) {
+            // Another merge replaced an input: drop the build and its rows.
+            let dropped: Vec<ChunkRow> = rows
+                .iter()
+                .map(|row| (row.path.clone(), row.chunk_no, row.bytes.len() as u64))
+                .collect();
+            if let (Some((segment, _)), Some(mapped)) = (&outcome, self.mapped()) {
+                mapped.remove_segment(&segment.id());
+            }
+            merge.garbage.extend(dropped);
+            merge.job = None;
+            return Ok(BackgroundStep::Done);
+        }
+        let (number, staged) = (job.number, job.staged);
+        let step = if staged < rows.len() {
+            let mut bytes = 0;
+            let batch: Vec<PendingRow> = rows[staged..]
+                .iter()
+                .take(FTS_STEP_ROWS)
+                .take_while(|row| {
+                    let more = bytes < FTS_STEP_WRITE_BYTES;
+                    bytes += row.bytes.len() as u64;
+                    more
+                })
+                .cloned()
+                .collect();
+            merge.pending.insert(
+                key,
+                MergeProgress {
+                    job: number,
+                    staged: Some(staged + batch.len()),
+                    ..MergeProgress::default()
+                },
+            );
+            self.publish = Some(PendingPublish {
+                inserter: Some(RowInserter::new(batch)),
+                deleter: None,
+                apply: PublishApply::Nothing,
+            });
+            BackgroundStep::Publish
+        } else {
+            self.merge_claim = Some(SegmentClaimer::new(job.inputs.clone()));
+            BackgroundStep::Swap
+        };
+        if let Some(job) = merge.job.as_ref() {
+            *job.built.lock() = Some(Ok(outcome));
+        }
+        Ok(step)
+    }
+
+    /// The index's folder of mapped segment files, in mapped mode.
+    fn mapped(&self) -> Option<Arc<mapped::MappedSegments>> {
+        mapped_segments(
+            &self.shared,
+            self.mapped_files,
+            self.connection.as_ref(),
+            self.database_id,
+            &self.index_name,
+        )
+    }
+
+    /// Start building the merge of `candidates` off the writer, from this
+    /// snapshot's segments with their tombstones applied.
+    fn start_merge_build(
+        &mut self,
+        candidates: &HashSet<SegmentId>,
+        number: u64,
+    ) -> Result<MergeJob> {
+        self.ensure_searcher()?;
+        let view = Arc::clone(
+            self.view
+                .as_ref()
+                .ok_or_else(|| LimboError::InternalError("FTS index not initialized".into()))?,
+        );
+        let inputs: Vec<&LoadedSegment> = self
+            .segments
+            .iter()
+            .filter(|segment| candidates.contains(&segment.id()))
+            .collect();
+        let input_segments: Vec<tantivy::Segment> = view
+            .open
+            .iter()
+            .filter(|open| candidates.contains(&open.segment.id()))
+            .map(|open| open.segment.clone())
+            .collect();
+        let live_total: u64 = inputs.iter().map(|segment| segment.live_docs()).sum();
+        let job = MergeJob {
+            number,
+            inputs: inputs.iter().map(|segment| segment.id()).collect(),
+            input_rows: inputs
+                .iter()
+                .flat_map(|segment| chunk_row_sizes(segment))
+                .collect(),
+            input_bytes: inputs.iter().map(|segment| segment.bytes()).sum(),
+            dropped: inputs
+                .iter()
+                .flat_map(|segment| segment.tombstoned_identities())
+                .collect(),
+            built: Arc::new(Mutex::new(None)),
+            staged: 0,
+        };
+        let built = Arc::clone(&job.built);
+        let allocator = self.allocator.clone();
+        let scratch = self.shared.scratch_index(&self.schema)?;
+        let schema = self.schema.clone();
+        let segment_id = self.mint_segment_id();
+        let mapped = self.mapped();
+        run_off_the_writer(move || {
+            let outcome = if live_total == 0 {
+                Ok(None)
+            } else {
+                merge_into_segment(&input_segments, allocator, &scratch, &schema, segment_id)
+            };
+            let outcome = outcome.map(|merged| {
+                merged.map(|(mut segment, rows)| {
+                    if let Some(mapped) = &mapped {
+                        map_files(mapped, &mut segment);
+                    }
+                    (segment, rows)
+                })
+            });
+            *built.lock() = Some(outcome);
+        });
+        Ok(job)
+    }
+
+    /// Finish the claim of the job's inputs, then stage the swap. An input
+    /// another merge holds fails the step: it rolls back, and a later step
+    /// tries again.
+    fn drive_swap_claim(&mut self) -> IOResultOr<()> {
+        let Some(claimer) = self.merge_claim.as_mut() else {
+            return Ok(IOResult::Done(()));
+        };
+        let cursor = self
+            .fts_dir_cursor
+            .as_mut()
+            .ok_or_else(|| LimboError::InternalError("cursor not initialized".into()))?;
+        return_if_io!(claimer.step(cursor.as_mut()));
+        let claimer = self.merge_claim.take().expect("claim checked above");
+        let (_, taken) = claimer.into_outcome();
+        if !taken.is_empty() {
+            return Err(LimboError::WriteWriteConflict.into());
+        }
+        self.stage_merge_swap()?;
+        Ok(IOResult::Done(()))
+    }
+
+    /// Stage the swap of the built job, whose chunk rows are all written:
+    /// insert its registry row, and replace its inputs with it in this
+    /// snapshot. The inputs' tombstones added since the build started apply
+    /// to it. The tombstones of the documents it dropped name no document of
+    /// any segment any more: they go with the garbage.
+    fn stage_merge_swap(&mut self) -> Result<()> {
+        let key = self.connection_key();
+        let shared = Arc::clone(&self.shared);
+        let mut merge = shared.merge.lock();
+        let job = merge
+            .job
+            .as_ref()
+            .ok_or_else(|| LimboError::InternalError("FTS merge swap without a job".into()))?;
+        let built = job.built.lock();
+        let Some(Ok(outcome)) = built.as_ref() else {
+            return Err(LimboError::InternalError(
+                "FTS merge swap before its build".into(),
+            ));
+        };
+        let inputs: HashSet<SegmentId> = job.inputs.iter().copied().collect();
+        let mapped = self.mapped();
+        let mut new_segments = Vec::new();
+        let mut tombstoned = Vec::new();
+        let mut replaced = Vec::new();
+        for segment in &self.segments {
+            let id = segment.id();
+            if inputs.contains(&id) {
+                tombstoned.extend(segment.tombstoned_identities());
+                if mapped.is_some() {
+                    replaced.push(id);
+                }
+                shared.segment_bytes.lock().remove(&id);
+            } else {
+                new_segments.push(segment.clone());
+            }
+        }
+        if !replaced.is_empty() {
+            shared
+                .retiring
+                .lock()
+                .entry(key)
+                .or_default()
+                .extend(replaced);
+        }
+        let mut inserts = Vec::new();
+        if let Some((segment, rows)) = outcome {
+            let mut segment = segment.clone();
+            segment.deleted = tombstoned
+                .into_iter()
+                .filter_map(|identity| segment.data.identities.position_of(identity))
+                .collect();
+            inserts.extend(rows.last().cloned());
+            shared.segment_bytes.lock().put(
+                segment.id(),
+                Arc::clone(&segment.data),
+                fts_max_retained_cache_bytes(),
+            );
+            new_segments.push(segment);
+        }
+        let number = job.number;
+        drop(built);
+        merge.pending.insert(
+            key,
+            MergeProgress {
+                job: number,
+                swapped: true,
+                ..MergeProgress::default()
+            },
+        );
+        shared.stats.segment_builds.fetch_add(1, Ordering::Relaxed);
+        self.publish = Some(PendingPublish {
+            inserter: Some(RowInserter::new(inserts)),
+            deleter: None,
+            apply: PublishApply::ReplaceSegments(new_segments),
+        });
+        Ok(())
+    }
+
+    /// What steps still have to do: `step_bytes_left`, the job's inputs and
+    /// the garbage rows. Positive while anything is left.
+    fn background_bytes_left(&self, limit: u64) -> u64 {
+        let merge = self.shared.merge.lock();
+        let garbage: u64 = merge.garbage.iter().map(|(_, _, size)| size).sum();
+        let job = merge.job.as_ref().map_or(0, |job| job.input_bytes.max(1));
+        self.step_bytes_left(limit).max(job) + garbage
+    }
+
+    /// Apply what this connection's committed transaction did to the
+    /// background merge.
+    fn commit_merge_progress(&self) {
+        let mut merge = self.shared.merge.lock();
+        let Some(progress) = merge.pending.remove(&self.connection_key()) else {
+            return;
+        };
+        let deleted = progress.deleted_garbage.min(merge.garbage.len());
+        merge.garbage.drain(..deleted);
+        if merge
+            .job
+            .as_ref()
+            .is_none_or(|job| job.number != progress.job)
+        {
+            return;
+        }
+        if progress.swapped {
+            if let Some(job) = merge.job.take() {
+                merge.garbage.extend(job.input_rows);
+                merge.garbage.extend(
+                    job.dropped
+                        .iter()
+                        .map(|identity| (document_tombstone_path(*identity), 0, 0)),
+                );
+            }
+        } else if let (Some(staged), Some(job)) = (progress.staged, merge.job.as_mut()) {
+            job.staged = staged;
+        }
+    }
+
     /// `OPTIMIZE INDEX`, in full (`limit` None) or one bounded step. A step
-    /// answers what is left (`step_bytes_left`); in full, 0.
+    /// answers what is left (`background_bytes_left`); in full, 0.
     fn run_optimize(
         &mut self,
         context: &IndexMethodContext,
@@ -3058,23 +3446,28 @@ impl FtsCursor {
                 }
                 OptimizeState::PublishFlush => {
                     return_if_io!(self.drive_publish());
-                    let candidates = match limit {
-                        Some(limit) => self.step_candidates(limit),
-                        None => {
-                            let total_tombstones: usize =
-                                self.segments.iter().map(|s| s.deleted.len()).sum();
-                            if self.segments.len() <= 1 && total_tombstones == 0 {
-                                HashSet::default()
-                            } else {
-                                self.segments.iter().map(LoadedSegment::id).collect()
+                    if let Some(limit) = limit {
+                        self.optimize_state = match self.background_step(limit)? {
+                            BackgroundStep::Publish => OptimizeState::PublishMerge,
+                            BackgroundStep::Swap => OptimizeState::SwapClaim,
+                            BackgroundStep::Done => {
+                                self.optimize_state = OptimizeState::Start;
+                                return Ok(IOResult::Done(self.background_bytes_left(limit)));
                             }
-                        }
-                    };
+                        };
+                        continue;
+                    }
+                    let total_tombstones: usize =
+                        self.segments.iter().map(|s| s.deleted.len()).sum();
+                    let candidates: HashSet<SegmentId> =
+                        if self.segments.len() <= 1 && total_tombstones == 0 {
+                            HashSet::default()
+                        } else {
+                            self.segments.iter().map(LoadedSegment::id).collect()
+                        };
                     if candidates.is_empty() {
                         self.optimize_state = OptimizeState::Start;
-                        return Ok(IOResult::Done(
-                            limit.map_or(0, |limit| self.step_bytes_left(limit)),
-                        ));
+                        return Ok(IOResult::Done(0));
                     }
                     self.stage_merge_claim(&candidates);
                     self.optimize_state = OptimizeState::Claim;
@@ -3091,11 +3484,19 @@ impl FtsCursor {
                         crate::index_method::IndexMethodYieldPoint::FtsOptimizeMergeStaged
                     );
                 }
+                OptimizeState::SwapClaim => {
+                    let claimed = self.drive_swap_claim();
+                    if claimed.is_err() {
+                        self.optimize_state = OptimizeState::Start;
+                    }
+                    return_if_io!(claimed);
+                    self.optimize_state = OptimizeState::PublishMerge;
+                }
                 OptimizeState::PublishMerge => {
                     return_if_io!(self.drive_publish());
                     self.optimize_state = OptimizeState::Start;
                     return Ok(IOResult::Done(
-                        limit.map_or(0, |limit| self.step_bytes_left(limit)),
+                        limit.map_or(0, |limit| self.background_bytes_left(limit)),
                     ));
                 }
             }
@@ -3515,6 +3916,111 @@ fn rename_segment_files(
         .collect()
 }
 
+/// Merge `inputs`, their tombstones applied, into one segment named
+/// `segment_id`, with its rows. Memory and CPU only: a background merge runs
+/// it off the writer.
+fn merge_into_segment(
+    inputs: &[tantivy::Segment],
+    allocator: DynAllocator,
+    scratch: &Index,
+    schema: &Schema,
+    segment_id: SegmentId,
+) -> Result<MergeOutcome> {
+    let build_dir = BuildDirectory::new(allocator);
+    let merged_index = tantivy::indexer::merge_filtered_segments(
+        inputs,
+        IndexSettings::default(),
+        vec![None; inputs.len()],
+        build_dir.clone(),
+    )
+    .map_err(|e| build_dir.write_error(e, "FTS merge failed"))?;
+    let merged_metas = merged_index
+        .searchable_segment_metas()
+        .map_err(|e| LimboError::InternalError(format!("FTS merged metas: {e}")))?;
+    let merged_meta = merged_metas
+        .first()
+        .ok_or_else(|| LimboError::InternalError("FTS merge produced no segment".into()))?;
+    // `merge_filtered_segments` names its output after an OS-random id;
+    // re-key the files to a minted one (see `mint_segment_id`). Segment file
+    // bytes never embed the id, only the names do.
+    let captured =
+        rename_segment_files(build_dir.captured_files(), &merged_meta.id(), &segment_id)?;
+    // The merge copied every surviving document's identity fast field with
+    // the document. Read the merged segment's identities back from that
+    // field.
+    let identities = read_segment_identities(
+        scratch,
+        schema,
+        segment_id,
+        merged_meta.max_doc(),
+        captured
+            .iter()
+            .map(|(path, bytes)| (path.clone(), OwnedBytes::new(Arc::clone(bytes))))
+            .collect(),
+    )?;
+    let (segment, rows) =
+        segment_rows_from_files(segment_id, merged_meta.max_doc(), captured, identities)?;
+    Ok(segment.map(|segment| (segment, rows)))
+}
+
+/// Serve a merged segment from its mapped files, once written.
+fn map_files(mapped: &mapped::MappedSegments, segment: &mut LoadedSegment) {
+    match mapped.write(&segment.descriptor, &segment.data.files) {
+        Ok(files) => {
+            segment.data = Arc::new(SegmentData::mapped(files, segment.data.identities.clone()));
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "FTS merged segment stays in memory: its files were not written"
+        ),
+    }
+}
+
+/// A segment's chunk rows, with their sizes.
+fn chunk_row_sizes(segment: &LoadedSegment) -> Vec<ChunkRow> {
+    let chunk = DEFAULT_CHUNK_SIZE as u64;
+    let id = segment.id();
+    let mut rows = Vec::new();
+    for (file_ord, file) in segment.descriptor.files.iter().enumerate() {
+        let path = segment_chunk_path(&id, file_ord as u32);
+        for chunk_no in 0..file.num_chunks {
+            let start = u64::from(chunk_no) * chunk;
+            rows.push((
+                path.clone(),
+                i64::from(chunk_no),
+                file.size.saturating_sub(start).min(chunk),
+            ));
+        }
+    }
+    rows
+}
+
+/// Run `work` on its own thread; here, where no thread can start.
+fn run_off_the_writer(work: impl FnOnce() + Send + 'static) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let work = Arc::new(Mutex::new(Some(work)));
+        let on_thread = Arc::clone(&work);
+        let spawned = std::thread::Builder::new()
+            .name("fts-merge".into())
+            .spawn(move || {
+                let work = on_thread.lock().take();
+                if let Some(work) = work {
+                    work();
+                }
+            });
+        if spawned.is_ok() {
+            return;
+        }
+        let work = work.lock().take();
+        if let Some(work) = work {
+            work();
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    work();
+}
+
 fn segment_rows_from_files(
     segment_id: SegmentId,
     max_doc: u32,
@@ -3737,6 +4243,7 @@ impl IndexMethodCursor for FtsCursor {
         self.control = None;
         *self.shared.segment_bytes.lock() = SegmentByteCache::default();
         *self.shared.open_segments.lock() = OpenSegmentCache::default();
+        *self.shared.merge.lock() = BackgroundMerge::default();
         if self.mapped_files {
             *self.shared.mapped.lock() = None;
             if let Some(folder) =
@@ -4387,6 +4894,11 @@ impl IndexMethodCursor for FtsCursor {
         // The statement's backing rows (if any were staged) are undone by
         // the engine's savepoint rollback; drop the in-memory mirror and
         // rescan on the next access.
+        self.shared
+            .merge
+            .lock()
+            .pending
+            .remove(&self.connection_key());
         self.purge_own_published();
         self.reset_to_init();
     }
@@ -4395,10 +4907,16 @@ impl IndexMethodCursor for FtsCursor {
         // Own segments are durable now; the shared byte cache entries stay.
         self.own_published.clear();
         self.retire_replaced();
+        self.commit_merge_progress();
     }
 
     fn on_transaction_rolled_back(&mut self, _context: &IndexMethodContext) {
         self.shared.retiring.lock().remove(&self.connection_key());
+        self.shared
+            .merge
+            .lock()
+            .pending
+            .remove(&self.connection_key());
         self.purge_own_published();
         self.reset_to_init();
     }
@@ -4443,7 +4961,9 @@ impl IndexMethodCursor for FtsCursor {
     /// hold tombstones, or else merge small segments, up to about
     /// `limit_bytes` (see `step_candidates`), and answer what is left. A
     /// purge, or an indexer whose write path does not merge, calls it until
-    /// it answers 0, each call holding the writers only for its step.
+    /// it answers 0. The merge builds off the writer, and each step writes
+    /// at most `FTS_STEP_WRITE_BYTES` of rows (see `BackgroundMerge`): while
+    /// a merge builds, a step writes nothing and answers the same bytes.
     fn optimize_step(&mut self, context: &IndexMethodContext, limit_bytes: u64) -> IOResultOr<u64> {
         self.run_optimize(context, Some(limit_bytes))
     }
