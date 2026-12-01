@@ -43,7 +43,7 @@ Recovery classifies startup state using two checks:
 | Case | Startup artifacts | Recovery behavior |
 |---|---|---|
 | 1 | WAL has committed frames + log header valid | Complete interrupted checkpoint: backfill WAL into DB, sync DB, truncate WAL. Then run logical-log recovery with metadata cutoff. |
-| 2 | WAL has committed frames + log header missing (`NoLog`) | Fail closed with `Corrupt`. |
+| 2 | WAL has committed frames + log header missing (`NoLog`) | As case 1, with no log header to reuse: complete the interrupted checkpoint, and the log gets a fresh header. A passive checkpoint leaves this state (it empties the log and keeps the WAL), and so does a TRUNCATE checkpoint stopped between steps 8 and 10 below. Recovered whether or not the open enables passive checkpoints. |
 | 3 | WAL has committed frames + log header invalid/torn | Fail closed with `Corrupt`. |
 | 4 | WAL has no committed frames | Truncate/discard WAL tail bytes and continue logical-log recovery. |
 | 5 | No WAL + log header invalid/torn | Fail closed with `Corrupt`. |
@@ -51,7 +51,7 @@ Recovery classifies startup state using two checks:
 | 7 | No WAL + empty log (0 bytes / `NoLog`) | Timestamp state loaded from metadata row if present; no replay. |
 
 Notes:
-- After checkpoint, the log is truncated to 0 bytes. On restart this is case 7.
+- After checkpoint, the log is truncated to 0 bytes. On restart this is case 7, or case 2 when the WAL kept frames.
 - Torn tail in log body is treated as EOF (prefix frames remain valid).
 - First invalid frame during forward scan terminates the scan (prefix preserved), matching SQLite WAL availability semantics.
 - Missing or corrupt metadata row is treated as corruption when the metadata table is expected to exist.

@@ -8859,13 +8859,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             self.storage.set_header(header);
                         }
                         HeaderReadResult::NoLog => {
-                            if !connection.experimental_mvcc_passive_checkpoint_enabled() {
-                                return Err(LimboError::Corrupt(
-                                    "WAL has committed frames but logical log header is missing"
-                                        .to_string(),
-                                )
-                                .into());
-                            }
+                            // An empty log beside committed WAL frames is what a
+                            // passive checkpoint leaves (it empties the log and
+                            // keeps the WAL), and what a TRUNCATE checkpoint
+                            // leaves when it stops between emptying the log and
+                            // truncating the WAL. The frames are committed pager
+                            // transactions carrying the metadata row that bounds
+                            // replay, and an empty log holds no frame to lose:
+                            // recover them whatever options this open passes. The
+                            // store's files decide, not the opener's options.
                         }
                         HeaderReadResult::Invalid => {
                             // Present but undecodable: a torn header write / genuine
