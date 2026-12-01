@@ -7017,4 +7017,6 @@ fn test_fts_two_field_union_scores_like_buffered_union(tmp_db: TempDatabase) {
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 mod fts5_scoring;
 #[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+mod fts_unicode61;
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
 mod review_union;
