@@ -235,7 +235,7 @@ pub(super) fn parse_query(query: &str, analyzer: &mut TextAnalyzer) -> Result<Ve
 }
 
 /// The smallest byte string above every string that starts with `prefix`.
-fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
     while let Some(last) = end.pop() {
         if last < u8::MAX {

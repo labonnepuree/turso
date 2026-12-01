@@ -7149,6 +7149,78 @@ fn test_fts_new_segment_opens_only_itself(tmp_db: TempDatabase) {
     assert_eq!(opens(), before);
 }
 
+/// Under the default scoring, a one-token prefix, `"w"*` or `w*`, matches the index's terms that
+/// start with `w`: at most `max_expansions` of them, the most frequent first, ties in byte order.
+/// Tantivy's parser alone rejects `"w"*` and reads `w*` as the term `w`.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_one_token_prefix_is_its_most_frequent_terms(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX docs_fts ON docs USING fts(title, body) \
+         WITH (weights = 'title=2.0,body=1.0', max_expansions = 2)",
+    )
+    .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    // One segment per row. Starting with "frank": franklin in 3 rows, frank in 2, frankfurt in 1.
+    for (id, title, body) in [
+        (1, "franklin", "notes"),
+        (2, "minutes", "franklin road"),
+        (3, "report", "franklin"),
+        (4, "frank", "agenda"),
+        (5, "memo", "frank"),
+        (6, "frankfurt", "trip"),
+        (7, "francis", "visit"),
+    ] {
+        conn.execute(format!(
+            "INSERT INTO docs VALUES ({id}, '{title}', '{body}')"
+        ))
+        .unwrap();
+    }
+    let ids = |query: &str| {
+        let mut ids: Vec<String> = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM docs WHERE fts_match(title, body, '{query}')"),
+        )
+        .iter()
+        .map(|row| format!("{:?}", row[0]))
+        .collect();
+        ids.sort();
+        ids
+    };
+    let expected = |list: &[i64]| -> Vec<String> {
+        let mut ids: Vec<String> = list.iter().map(|id| format!("Integer({id})")).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids("\"frank\"*"), expected(&[1, 2, 3, 4, 5]));
+    assert_eq!(ids("frank*"), expected(&[1, 2, 3, 4, 5]));
+    // In the title alone, the three terms are in one row each: frank and frankfurt come first.
+    assert_eq!(ids("title:\"frank\"*"), expected(&[4, 6]));
+    assert_eq!(ids("\"memo\" AND \"frank\"*"), expected(&[5]));
+    assert_eq!(ids("\"zebra\"*"), expected(&[]));
+
+    let ranked = |limit: &str| {
+        limbo_exec_rows(
+            &conn,
+            &format!(
+                "SELECT id, fts_score(title, body, '\"frank\"*') AS score FROM docs \
+                 WHERE fts_match(title, body, '\"frank\"*') ORDER BY score DESC{limit}"
+            ),
+        )
+    };
+    let every = ranked("");
+    for k in [1, 3] {
+        let top = ranked(&format!(" LIMIT {k}"));
+        assert_eq!(top.len(), k);
+        for (rank, row) in top.iter().enumerate() {
+            assert_eq!(format!("{:?}", row[1]), format!("{:?}", every[rank][1]));
+        }
+    }
+}
+
 /// `ORDER BY score DESC LIMIT k` keeps one pruning threshold across segments, and skips the
 /// documents deleted since a segment was written: its rows are the first `k` of every match
 /// ordered by score, for one word (a union of two fields), a union of words and an intersection.
