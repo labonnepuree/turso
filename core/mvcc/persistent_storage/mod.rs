@@ -86,6 +86,19 @@ pub trait DurableStorage: Send + Sync + Debug {
         checkpointed_through_ts: u64,
     ) -> Result<(Completion, LogicalLogTruncateOutcome)>;
 
+    /// After a checkpoint made the frames with `commit_ts <=
+    /// checkpointed_through_ts` durable and `truncate` kept the log for later
+    /// frames, drop the covered frames from the log's front
+    /// (`LogicalLog::compact`). `sync_type` is None when syncs are off. Returns
+    /// whether the log shrank.
+    fn compact(
+        &self,
+        _checkpointed_through_ts: u64,
+        _sync_type: Option<FileSyncType>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Reset the logical log to a fresh header-only file.
     ///
     /// Used after an external database restore so future MVCC recovery starts
@@ -233,6 +246,21 @@ impl DurableStorage for Storage {
         Ok((c, outcome))
     }
 
+    fn compact(
+        &self,
+        checkpointed_through_ts: u64,
+        sync_type: Option<FileSyncType>,
+    ) -> Result<bool> {
+        let mut log = self.logical_log.write();
+        let compacted = log.compact(checkpointed_through_ts, sync_type)?;
+        let offset = log.offset;
+        drop(log);
+        if compacted {
+            self.shadow_offset_store(offset);
+        }
+        Ok(compacted)
+    }
+
     fn reset_to_fresh_header(&self) -> Result<Completion> {
         let c = self.logical_log.write().reset_to_fresh_header()?;
         self.shadow_offset_store(0);
@@ -281,9 +309,9 @@ impl DurableStorage for Storage {
     }
 
     fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
-        let mut log = self.logical_log.write();
-        log.offset = offset;
-        log.running_crc = running_crc;
+        self.logical_log
+            .write()
+            .restore_after_recovery(offset, running_crc);
         self.shadow_offset_store(offset);
     }
 

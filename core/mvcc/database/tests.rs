@@ -3078,6 +3078,77 @@ fn test_blocking_truncate_zeros_log_when_commit_races_acquire_lock() {
     );
 }
 
+/// A passive checkpoint during which another connection commits keeps that
+/// commit in the logical log, and only it: the frames the checkpoint made
+/// durable leave the log, so the log stays bounded while commits keep coming.
+/// Every row survives a reopen.
+#[test]
+fn test_passive_checkpoint_drops_the_frames_it_made_durable() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn = db.connect();
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    for id in 1..=20 {
+        conn.execute(format!("INSERT INTO t VALUES ({id}, 'collected')"))
+            .unwrap();
+    }
+
+    let mvcc_store = db.get_mvcc_store();
+    let pager = conn.pager.load().clone();
+    let mut checkpoint_sm = CheckpointStateMachine::new(
+        pager.clone(),
+        mvcc_store.clone(),
+        conn.clone(),
+        true,
+        conn.get_sync_mode(),
+        crate::MAIN_DB_ID,
+        CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        },
+    );
+    while checkpoint_sm.state_for_test() != CheckpointState::BeginPagerTxn {
+        match checkpoint_sm.step(&()).unwrap() {
+            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
+            TransitionResult::Continue => {}
+            TransitionResult::Done(_) => panic!("checkpoint finished before collecting rows"),
+        }
+    }
+
+    let sibling = db.connect();
+    let before = mvcc_store.storage.logical_log_offset();
+    sibling
+        .execute("INSERT INTO t VALUES (100, 'after-snapshot')")
+        .unwrap();
+    let frame = mvcc_store.storage.logical_log_offset() - before;
+
+    loop {
+        match checkpoint_sm.step(&()).unwrap() {
+            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
+            TransitionResult::Continue => {}
+            TransitionResult::Done(_) => break,
+        }
+    }
+    assert_eq!(
+        mvcc_store.get_logical_log_file().size().unwrap(),
+        crate::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE as u64 + frame,
+        "the log must keep only the commit that landed after the snapshot"
+    );
+
+    sibling
+        .execute("INSERT INTO t VALUES (101, 'after-checkpoint')")
+        .unwrap();
+    drop(sibling);
+    drop(conn);
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT id FROM t ORDER BY id");
+    let ids: Vec<i64> = rows.iter().map(|row| row[0].as_int().unwrap()).collect();
+    let expected: Vec<i64> = (1..=20).chain([100, 101]).collect();
+    assert_eq!(ids, expected);
+}
+
 /// Regression for https://github.com/tursodatabase/turso/issues/8076.
 ///
 /// With `experimental_mvcc_passive_checkpoint` enabled, an explicit TRUNCATE checkpoint

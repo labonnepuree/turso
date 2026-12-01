@@ -302,6 +302,11 @@ const LOG_HDR_SALT_SIZE: usize = 8;
 const LOG_HDR_RESERVED_START: usize = LOG_HDR_SALT_START + LOG_HDR_SALT_SIZE; // 16
 const LOG_HDR_CRC_START: usize = 52;
 const LOG_HDR_RESERVED_SIZE: usize = LOG_HDR_CRC_START - LOG_HDR_RESERVED_START; // 36
+/// Header flag: the frames start at the offset in reserved bytes 0..8 and chain
+/// from the CRC in reserved bytes 8..12, instead of right after the header and
+/// from the salt's CRC. Set by `LogicalLog::compact`; a fresh header clears it.
+const LOG_HDR_FLAG_MOVED_FRAMES: u8 = 1 << 1;
+const LOG_HDR_MOVED_FRAMES_SIZE: usize = 12;
 pub(crate) const FRAME_MAGIC: u32 = 0x5854564D; // "MVTX" in LE
 pub(crate) const EXT_FRAME_MAGIC: u32 = 0x5845564D; // "MVEX" in LE
 const END_MAGIC: u32 = 0x4554564D; // "MVTE" in LE
@@ -477,6 +482,37 @@ impl LogHeader {
         }
     }
 
+    /// Where the first frame starts.
+    pub(crate) fn frames_start(&self) -> u64 {
+        if self.flags & LOG_HDR_FLAG_MOVED_FRAMES == 0 {
+            return LOG_HDR_SIZE as u64;
+        }
+        let mut start = [0u8; 8];
+        start.copy_from_slice(&self.reserved[..8]);
+        u64::from_le_bytes(start)
+    }
+
+    /// The CRC the first frame chains from.
+    pub(crate) fn chain_seed(&self) -> u32 {
+        if self.flags & LOG_HDR_FLAG_MOVED_FRAMES == 0 {
+            return derive_initial_crc(self.salt);
+        }
+        let mut seed = [0u8; 4];
+        seed.copy_from_slice(&self.reserved[8..LOG_HDR_MOVED_FRAMES_SIZE]);
+        u32::from_le_bytes(seed)
+    }
+
+    fn set_moved_frames(&mut self, start: u64, seed: u32) {
+        self.flags |= LOG_HDR_FLAG_MOVED_FRAMES;
+        self.reserved[..8].copy_from_slice(&start.to_le_bytes());
+        self.reserved[8..LOG_HDR_MOVED_FRAMES_SIZE].copy_from_slice(&seed.to_le_bytes());
+    }
+
+    fn clear_moved_frames(&mut self) {
+        self.flags &= !LOG_HDR_FLAG_MOVED_FRAMES;
+        self.reserved[..LOG_HDR_MOVED_FRAMES_SIZE].fill(0);
+    }
+
     fn encode(&self) -> [u8; LOG_HDR_SIZE] {
         let mut buf = [0u8; LOG_HDR_SIZE];
         buf[0..4].copy_from_slice(&LOG_MAGIC.to_le_bytes());
@@ -509,7 +545,7 @@ impl LogHeader {
             )));
         }
         let flags = buf[5];
-        if flags & 0b1111_1110 != 0 {
+        if flags & !(0b0000_0001 | LOG_HDR_FLAG_MOVED_FRAMES) != 0 {
             return Err(LimboError::Corrupt(
                 "Invalid logical log header flags".to_string(),
             ));
@@ -554,20 +590,32 @@ impl LogHeader {
 
         let mut reserved = [0u8; LOG_HDR_RESERVED_SIZE];
         reserved.copy_from_slice(&buf[LOG_HDR_RESERVED_START..LOG_HDR_CRC_START]);
-        if reserved.iter().any(|b| *b != 0) {
+        let moved = flags & LOG_HDR_FLAG_MOVED_FRAMES != 0;
+        let unused = if moved {
+            &reserved[LOG_HDR_MOVED_FRAMES_SIZE..]
+        } else {
+            &reserved[..]
+        };
+        if unused.iter().any(|b| *b != 0) {
             return Err(LimboError::Corrupt(
                 "Logical log header reserved bytes must be zero".to_string(),
             ));
         }
 
-        Ok(Self {
+        let header = Self {
             version,
             flags,
             hdr_len,
             salt,
             hdr_crc32c,
             reserved,
-        })
+        };
+        if header.frames_start() < LOG_HDR_SIZE as u64 {
+            return Err(LimboError::Corrupt(
+                "Logical log frames start inside the header".to_string(),
+            ));
+        }
+        Ok(header)
     }
 }
 
@@ -575,6 +623,14 @@ impl LogHeader {
 /// The salt is mixed into a 32-bit CRC state that seeds the first frame's checksum.
 fn derive_initial_crc(salt: u64) -> u32 {
     crc32c::crc32c(&salt.to_le_bytes())
+}
+
+/// Where a frame starts, the CRC it chains from, and its commit timestamp.
+#[derive(Debug, Clone, Copy)]
+struct FrameMark {
+    start: u64,
+    crc_before: u32,
+    commit_ts: u64,
 }
 
 #[cfg_attr(feature = "aristo-instr", derive(aristo::instrument::Inspect))]
@@ -599,6 +655,12 @@ pub struct LogicalLog {
     /// tests may override via `new_with_encrypted_payload_chunk_size_for_test`.
     encrypted_payload_chunk_size: usize,
     max_appended_commit_ts: u64,
+    /// The frames in the log, in file order: `compact` finds the first one a
+    /// checkpoint did not cover here.
+    frames: Vec<FrameMark>,
+    /// The mark of a deferred-offset write; `advance_offset_after_success` adds
+    /// it to `frames`.
+    pending_frame: Option<FrameMark>,
 }
 
 #[cfg(feature = "aristo-instr")]
@@ -630,6 +692,8 @@ impl LogicalLog {
             encryption_ctx,
             encrypted_payload_chunk_size,
             max_appended_commit_ts: 0,
+            frames: Vec::new(),
+            pending_frame: None,
         }
     }
 
@@ -653,8 +717,28 @@ impl LogicalLog {
 
     pub(crate) fn set_header(&mut self, header: LogHeader) {
         self.discard_pending_header_upgrade();
-        self.running_crc = derive_initial_crc(header.salt);
+        self.running_crc = header.chain_seed();
         self.header = Some(header);
+    }
+
+    /// Set the writer where recovery stopped. The frames recovery read count as
+    /// one, covered by the next checkpoint, as `max_appended_commit_ts` (0 after
+    /// recovery) already assumes.
+    pub(crate) fn restore_after_recovery(&mut self, offset: u64, running_crc: u32) {
+        self.offset = offset;
+        self.running_crc = running_crc;
+        self.frames.clear();
+        self.pending_frame = None;
+        if let Some(header) = &self.header {
+            let start = header.frames_start();
+            if offset > start {
+                self.frames.push(FrameMark {
+                    start,
+                    crc_before: header.chain_seed(),
+                    commit_ts: 0,
+                });
+            }
+        }
     }
 
     pub(crate) fn header(&self) -> Option<&LogHeader> {
@@ -886,12 +970,23 @@ impl LogicalLog {
             );
         });
 
+        let mark = FrameMark {
+            start: if is_first_write {
+                LOG_HDR_SIZE as u64
+            } else {
+                self.offset
+            },
+            crc_before: self.running_crc,
+            commit_ts,
+        };
         let c = self.file.pwrite(self.offset, buffer, c)?;
         if advance_offset_immediately {
             self.offset += buffer_len as u64;
             self.running_crc = crc;
+            self.frames.push(mark);
         } else {
             self.pending_running_crc = Some(crc);
+            self.pending_frame = Some(mark);
         }
         Ok((c, buffer_len as u64))
     }
@@ -969,6 +1064,9 @@ impl LogicalLog {
             .pending_running_crc
             .take()
             .expect("advance_offset_after_success called without pending deferred write");
+        if let Some(mark) = self.pending_frame.take() {
+            self.frames.push(mark);
+        }
     }
 
     /// Discard the pending running CRC staged by a deferred write whose
@@ -978,6 +1076,7 @@ impl LogicalLog {
     /// running CRC from a value staged for a write that never confirmed.
     pub fn discard_pending_write(&mut self) {
         self.pending_running_crc = None;
+        self.pending_frame = None;
     }
 
     pub fn sync(&mut self, sync_type: FileSyncType) -> Result<Completion> {
@@ -1052,9 +1151,12 @@ impl LogicalLog {
         self.pending_header_upgrade = None;
         let mut header = self.current_or_new_header()?;
         header.salt = self.io.generate_random_number() as u64;
+        header.clear_moved_frames();
         self.running_crc = derive_initial_crc(header.salt);
         self.pending_running_crc = None;
         self.header = Some(header);
+        self.frames.clear();
+        self.pending_frame = None;
 
         let completion = Completion::new_trunc(move |result| {
             if let Err(err) = result {
@@ -1098,8 +1200,11 @@ impl LogicalLog {
         self.discard_pending_header_upgrade();
         let mut header = self.current_or_new_header()?;
         header.salt = self.io.generate_random_number() as u64;
+        header.clear_moved_frames();
         self.running_crc = derive_initial_crc(header.salt);
         self.pending_running_crc = None;
+        self.frames.clear();
+        self.pending_frame = None;
 
         let mut group = CompletionGroup::new(|_| {});
         let (header, _header_c) = self.write_header(header, Some(&mut group))?;
@@ -1113,6 +1218,142 @@ impl LogicalLog {
         let _truncate_c = self.file.truncate(LOG_HDR_SIZE as u64, c)?;
         self.offset = 0;
         Ok(group.build())
+    }
+
+    /// Drop the frames a checkpoint made durable when later frames keep the
+    /// log from being truncated: a passive checkpoint, with commits landing
+    /// while it ran, would otherwise leave the whole log in place, and the log
+    /// would grow for as long as commits keep coming. The frames from the first
+    /// one the checkpoint did not cover move to the front in three durable
+    /// steps, so a crash between any two leaves a log recovery reads whole:
+    ///
+    /// 1. the header says the frames start at that frame, with the CRC it
+    ///    chains from;
+    /// 2. the frames from there are copied right after the header, over frames
+    ///    the checkpoint already made durable;
+    /// 3. the header says the frames start right after it, and the file is cut
+    ///    after the copy.
+    ///
+    /// The copied bytes are unchanged: their CRC chain continues from the seed
+    /// in the header, and the salt (the encryption's associated data) stays.
+    /// Moves nothing, and returns false, while a write is in flight, or while
+    /// the covered frames take less room than the others (the copy would
+    /// overwrite frames step 1 still points to). Holding the log, it holds
+    /// commits for the copy and three syncs.
+    pub fn compact(
+        &mut self,
+        checkpointed_through_ts: u64,
+        sync_type: Option<FileSyncType>,
+    ) -> Result<bool> {
+        self.compact_steps(checkpointed_through_ts, sync_type, 3)
+    }
+
+    /// `compact`, stopping after `steps` of its three steps (tests stop early
+    /// to read the log a crash would leave).
+    fn compact_steps(
+        &mut self,
+        checkpointed_through_ts: u64,
+        sync_type: Option<FileSyncType>,
+        steps: u8,
+    ) -> Result<bool> {
+        if self.pending_running_crc.is_some() || self.pending_header_upgrade.is_some() {
+            return Ok(false);
+        }
+        let Some(header) = self.header.clone() else {
+            return Ok(false);
+        };
+        let Some(first_live) = self
+            .frames
+            .iter()
+            .position(|frame| frame.commit_ts > checkpointed_through_ts)
+        else {
+            return Ok(false);
+        };
+        let live = self.frames[first_live];
+        let front = LOG_HDR_SIZE as u64;
+        let len = self.offset - live.start;
+        if live.start - front < len {
+            return Ok(false);
+        }
+
+        let mut moved = header;
+        moved.set_moved_frames(live.start, live.crc_before);
+        let (moved, c) = self.write_header(moved, None)?;
+        self.io.wait_for_completion(c)?;
+        self.sync_and_wait(sync_type)?;
+        self.header = Some(moved.clone());
+        if steps == 1 {
+            return Ok(false);
+        }
+
+        let bytes = self.read_at(live.start, len as usize)?;
+        let c = Completion::new_write(|_: Result<i32, CompletionError>| {});
+        let c = self.file.pwrite(front, Arc::new(Buffer::new(bytes)), c)?;
+        self.io.wait_for_completion(c)?;
+        self.sync_and_wait(sync_type)?;
+        if steps == 2 {
+            return Ok(false);
+        }
+
+        let mut at_front = moved;
+        at_front.set_moved_frames(front, live.crc_before);
+        let (at_front, c) = self.write_header(at_front, None)?;
+        self.io.wait_for_completion(c)?;
+        self.sync_and_wait(sync_type)?;
+        self.header = Some(at_front);
+        let shift = live.start - front;
+        self.offset -= shift;
+        self.frames.drain(..first_live);
+        for frame in &mut self.frames {
+            frame.start -= shift;
+        }
+        // Bytes past the copy are frames that no longer chain: recovery stops
+        // before them, so the cut need not be synced.
+        let c = Completion::new_trunc(move |result| {
+            if let Err(err) = result {
+                tracing::error!("logical_log_compact truncate failed: {}", err);
+            }
+        });
+        let c = self.file.truncate(self.offset, c)?;
+        self.io.wait_for_completion(c)?;
+        Ok(true)
+    }
+
+    fn sync_and_wait(&self, sync_type: Option<FileSyncType>) -> Result<()> {
+        let Some(sync_type) = sync_type else {
+            return Ok(());
+        };
+        let c = self.file.sync(Completion::new_sync(|_| {}), sync_type)?;
+        self.io.wait_for_completion(c)
+    }
+
+    fn read_at(&self, pos: u64, len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let got = Arc::new(RwLock::new(Vec::new()));
+            let sink = got.clone();
+            let complete: Box<ReadComplete> = Box::new(move |res| {
+                if let Ok((buf, bytes_read)) = res {
+                    if bytes_read > 0 {
+                        sink.write()
+                            .extend_from_slice(&buf.as_slice()[..bytes_read as usize]);
+                    }
+                }
+                None
+            });
+            let buffer = Arc::new(Buffer::new_temporary(len - out.len()));
+            let c = Completion::new_read(buffer, complete);
+            let c = self.file.pread(pos + out.len() as u64, c)?;
+            self.io.wait_for_completion(c)?;
+            let got = std::mem::take(&mut *got.write());
+            if got.is_empty() {
+                return Err(LimboError::Corrupt(
+                    "Logical log short read while compacting".to_string(),
+                ));
+            }
+            out.extend_from_slice(&got);
+        }
+        Ok(out)
     }
 
     fn discard_pending_header_upgrade(&mut self) {
@@ -1809,14 +2050,19 @@ impl StreamingLogicalLogReader {
 
         match LogHeader::decode(&header_bytes) {
             Ok(header) => {
-                self.running_crc = derive_initial_crc(header.salt);
+                let start = header.frames_start() as usize;
+                if start > self.file_size {
+                    self.set_invalid_header_state();
+                    return Ok(IOResult::Done(HeaderReadResult::Invalid));
+                }
+                self.running_crc = header.chain_seed();
                 self.header = Some(header.clone());
-                self.offset = hdr_len;
+                self.offset = start;
                 self.buffer.write().clear();
                 self.buffer_offset = 0;
                 self.frame_anchor = 0;
                 self.frame_in_progress = None;
-                self.last_valid_offset = hdr_len;
+                self.last_valid_offset = start;
                 Ok(IOResult::Done(HeaderReadResult::Valid(header)))
             }
             Err(LimboError::Corrupt(_)) => {
@@ -6087,6 +6333,114 @@ mod tests {
         io.wait_for_completion(c).unwrap();
         assert_eq!(log.header.as_ref().unwrap().salt, salt_before);
         assert_eq!(log.offset, offset_before);
+    }
+
+    fn read_commit_timestamps(io: &Arc<dyn crate::IO>, file: Arc<dyn crate::File>) -> Vec<u64> {
+        let mut reader = StreamingLogicalLogReader::new(file, None);
+        assert!(matches!(
+            reader.try_read_header(io).unwrap(),
+            HeaderReadResult::Valid(_)
+        ));
+        let mut commits = Vec::new();
+        loop {
+            match io.block(|| reader.parse_next_transaction()).unwrap() {
+                ParseResult::Frame(frame) => commits.push(frame.commit_ts),
+                ParseResult::Eof | ParseResult::InvalidFrame => return commits,
+            }
+        }
+    }
+
+    /// A checkpoint covered the frames up to 30 while a frame at 40 came after
+    /// it. Compacting keeps only that frame, at the front, and a crash after
+    /// any of the three steps leaves a log recovery reads as the frame at 40
+    /// alone. A writer recovered from the compacted log chains on.
+    #[test]
+    fn test_compact_keeps_the_frames_a_checkpoint_did_not_cover() {
+        init_tracing();
+        for steps in 1..=3u8 {
+            let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+            let name = format!("compact-{steps}.db-log");
+            let file = io
+                .open_file(&name, crate::OpenFlags::Create, false)
+                .unwrap();
+            let mut log = LogicalLog::new(file.clone(), io.clone(), None);
+            for (rowid, commit_ts) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
+                append_single_table_op_tx(
+                    &mut log,
+                    &io,
+                    (-2).into(),
+                    rowid,
+                    commit_ts,
+                    false,
+                    false,
+                    "row",
+                );
+            }
+            let tail = log.offset - log.frames[3].start;
+
+            let compacted = log
+                .compact_steps(30, Some(crate::io::FileSyncType::Fsync), steps)
+                .unwrap();
+            assert_eq!(compacted, steps == 3);
+            assert_eq!(read_commit_timestamps(&io, file.clone()), vec![40]);
+            if steps < 3 {
+                continue;
+            }
+            assert_eq!(file.size().unwrap(), LOG_HDR_SIZE as u64 + tail);
+
+            let mut reader = StreamingLogicalLogReader::new(file.clone(), None);
+            let header = match reader.try_read_header(&io).unwrap() {
+                HeaderReadResult::Valid(header) => header,
+                _ => panic!("compacted header must be valid"),
+            };
+            while let ParseResult::Frame(_) = io.block(|| reader.parse_next_transaction()).unwrap()
+            {
+            }
+            let mut recovered = LogicalLog::new(file.clone(), io.clone(), None);
+            recovered.set_header(header);
+            recovered.restore_after_recovery(reader.last_valid_offset as u64, reader.running_crc);
+            append_single_table_op_tx(&mut recovered, &io, (-2).into(), 5, 50, false, false, "row");
+            assert_eq!(read_commit_timestamps(&io, file.clone()), vec![40, 50]);
+        }
+    }
+
+    /// Compacting moves nothing when the checkpoint covered no frame, or when
+    /// the frames it covered take less room than the others.
+    #[test]
+    fn test_compact_moves_nothing_it_could_overwrite() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = io
+            .open_file("compact-none.db-log", crate::OpenFlags::Create, false)
+            .unwrap();
+        let mut log = LogicalLog::new(file.clone(), io.clone(), None);
+        append_single_table_op_tx(&mut log, &io, (-2).into(), 1, 10, false, false, "a");
+        append_single_table_op_tx(
+            &mut log,
+            &io,
+            (-2).into(),
+            2,
+            20,
+            false,
+            false,
+            "bbbbbbbbbbbbbbbbbbbb",
+        );
+        append_single_table_op_tx(
+            &mut log,
+            &io,
+            (-2).into(),
+            3,
+            30,
+            false,
+            false,
+            "cccccccccccccccccccc",
+        );
+        let size = file.size().unwrap();
+
+        assert!(!log.compact(5, None).unwrap());
+        assert!(!log.compact(10, None).unwrap());
+        assert_eq!(file.size().unwrap(), size);
+        assert_eq!(read_commit_timestamps(&io, file), vec![10, 20, 30]);
     }
 
     /// What this test checks: Corrupting frame 1 in a multi-frame log invalidates frame 2 even
