@@ -14,7 +14,7 @@ use crate::storage::{
         CELL_PTR_SIZE_BYTES, INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
         MINIMUM_CELL_SIZE,
     },
-    wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
+    wal::{CheckpointResult, RollbackTo, Wal, WalChange, IOV_MAX},
 };
 use crate::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
@@ -3264,13 +3264,8 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
         };
-        let changed = wal.begin_read_tx()?;
-        if changed {
-            // Someone else changed the database -> assume our page cache is invalid (this is default SQLite behavior, we can probably do better with more granular invalidation)
-            self.clear_page_cache(false);
-            // Invalidate cached schema cookie to force re-read on next access
-            self.set_schema_cookie(None);
-        }
+        let change = wal.begin_read_tx_with_changes()?;
+        self.drop_changed_pages(change);
         Ok(())
     }
 
@@ -3279,11 +3274,46 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
-        if wal.mvcc_refresh_if_db_changed() {
-            // Prevents stale page cache reads after MVCC checkpoints update the DB file.
-            self.clear_page_cache(false);
-            self.set_schema_cookie(None);
+        // Prevents stale page cache reads after MVCC checkpoints update the DB file.
+        self.drop_changed_pages(wal.mvcc_refresh_changes());
+    }
+
+    /// Drop from the page cache what other connections changed since this one's last
+    /// snapshot: the pages of the frames they committed since, or every page when the WAL
+    /// can't tell (a restart, another process). Passive checkpoints add frames several times
+    /// a second, and clearing the whole cache on each made every search read its pages again.
+    fn drop_changed_pages(&self, change: WalChange) {
+        match change {
+            WalChange::Unchanged => return,
+            WalChange::Pages(pages) => {
+                if !self.drop_cached_pages(&pages) {
+                    self.clear_page_cache(false);
+                }
+            }
+            WalChange::All => self.clear_page_cache(false),
         }
+        // Invalidate cached schema cookie to force re-read on next access
+        self.set_schema_cookie(None);
+    }
+
+    /// Drop `pages` from the page cache. False when one of them is in use and can't be.
+    fn drop_cached_pages(&self, pages: &[u64]) -> bool {
+        if pages.is_empty() {
+            return true;
+        }
+        // A cursor's page stack may hold one of them.
+        self.invalidate_all_cursors();
+        let mut cache = self.page_cache.write();
+        pages
+            .iter()
+            .map(|&page_id| PageCacheKey::new(page_id as usize))
+            .all(|key| !cache.contains_key(&key) || cache.delete(key).is_ok())
+    }
+
+    /// The numbers of the pages in this connection's page cache.
+    #[cfg(test)]
+    pub(crate) fn cached_page_ids(&self) -> Vec<usize> {
+        self.page_cache.read().page_ids()
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
