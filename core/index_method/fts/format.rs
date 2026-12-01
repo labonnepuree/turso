@@ -36,6 +36,7 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::BTreeSet;
+use tantivy::directory::OwnedBytes;
 use tantivy::{index::SegmentId, schema::Schema, Index, IndexMeta, IndexSettings};
 
 use crate::sync::Arc;
@@ -324,56 +325,169 @@ impl SegmentDescriptor {
 /// identity is for writing a tombstone. Identity to position is for applying
 /// one. The code builds it once per segment load and caches it with the
 /// segment bytes, because a segment never changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Building it decodes two fast fields and sorts every position: about 10 ms
+/// for 200,000 documents. A segment whose files are mapped keeps it in a file
+/// of its own too (`encode`), which a later load maps and reads in place.
+#[derive(Debug, Clone)]
 pub(super) struct SegmentIdentities {
-    by_position: Vec<DocumentIdentity>,
-    /// Positions sorted by their identity, for binary search.
-    positions_by_identity: Vec<u32>,
+    table: IdentityTable,
 }
+
+#[derive(Debug, Clone)]
+enum IdentityTable {
+    Owned {
+        by_position: Vec<DocumentIdentity>,
+        /// Positions sorted by their identity, for binary search.
+        positions_by_identity: Vec<u32>,
+    },
+    /// `SegmentIdentities::encode`'s bytes for `docs` documents.
+    Encoded { bytes: OwnedBytes, docs: usize },
+}
+
+/// `encode`'s header: these 8 bytes, the document count (u32, little-endian)
+/// and 4 zero bytes. Then each position's identity (u128), then the positions
+/// sorted by identity (u32), all little-endian.
+const IDENTITIES_MAGIC: &[u8; 8] = b"FTSIDS01";
+const IDENTITIES_HEADER: usize = 16;
+const IDENTITY_BYTES: usize = size_of::<u128>();
+const POSITION_BYTES: usize = size_of::<u32>();
 
 impl SegmentIdentities {
     pub fn new(by_position: Vec<DocumentIdentity>) -> Self {
         let mut positions_by_identity: Vec<u32> = (0..by_position.len() as u32).collect();
         positions_by_identity.sort_unstable_by_key(|position| by_position[*position as usize]);
         Self {
-            by_position,
-            positions_by_identity,
+            table: IdentityTable::Owned {
+                by_position,
+                positions_by_identity,
+            },
         }
     }
 
+    /// `encode`'s bytes for a segment of `docs` documents, read in place. None
+    /// when they are not that.
+    pub fn from_encoded(bytes: OwnedBytes, docs: u32) -> Option<Self> {
+        let count = docs as usize;
+        let header = bytes.as_slice().get(..IDENTITIES_HEADER)?;
+        let valid = bytes.len() == IDENTITIES_HEADER + count * (IDENTITY_BYTES + POSITION_BYTES)
+            && header[..8] == IDENTITIES_MAGIC[..]
+            && header[8..12] == docs.to_le_bytes();
+        valid.then_some(Self {
+            table: IdentityTable::Encoded { bytes, docs: count },
+        })
+    }
+
+    /// The bytes `from_encoded` reads.
+    pub fn encode(&self) -> Vec<u8> {
+        let docs = self.len();
+        let mut out =
+            Vec::with_capacity(IDENTITIES_HEADER + docs * (IDENTITY_BYTES + POSITION_BYTES));
+        out.extend_from_slice(IDENTITIES_MAGIC);
+        out.extend_from_slice(&(docs as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        for position in 0..docs {
+            out.extend_from_slice(&self.at(position).0.to_le_bytes());
+        }
+        for index in 0..docs {
+            out.extend_from_slice(&self.sorted(index).to_le_bytes());
+        }
+        out
+    }
+
+    fn len(&self) -> usize {
+        match &self.table {
+            IdentityTable::Owned { by_position, .. } => by_position.len(),
+            IdentityTable::Encoded { docs, .. } => *docs,
+        }
+    }
+
+    /// The identity at `position`, below `len`.
+    fn at(&self, position: usize) -> DocumentIdentity {
+        match &self.table {
+            IdentityTable::Owned { by_position, .. } => by_position[position],
+            IdentityTable::Encoded { bytes, .. } => {
+                let start = IDENTITIES_HEADER + position * IDENTITY_BYTES;
+                let mut raw = [0; IDENTITY_BYTES];
+                raw.copy_from_slice(&bytes.as_slice()[start..start + IDENTITY_BYTES]);
+                DocumentIdentity(u128::from_le_bytes(raw))
+            }
+        }
+    }
+
+    /// The `index`-th position in identity order, below `len`.
+    fn sorted(&self, index: usize) -> u32 {
+        match &self.table {
+            IdentityTable::Owned {
+                positions_by_identity,
+                ..
+            } => positions_by_identity[index],
+            IdentityTable::Encoded { bytes, docs } => {
+                let start = IDENTITIES_HEADER + docs * IDENTITY_BYTES + index * POSITION_BYTES;
+                let mut raw = [0; POSITION_BYTES];
+                raw.copy_from_slice(&bytes.as_slice()[start..start + POSITION_BYTES]);
+                u32::from_le_bytes(raw)
+            }
+        }
+    }
+
+    /// Heap bytes: none when read in place from a mapped file.
     pub fn resident_bytes(&self) -> usize {
-        self.by_position.len() * (size_of::<DocumentIdentity>() + size_of::<u32>())
+        match &self.table {
+            IdentityTable::Owned { by_position, .. } => {
+                by_position.len() * (size_of::<DocumentIdentity>() + size_of::<u32>())
+            }
+            IdentityTable::Encoded { .. } => 0,
+        }
     }
 
     pub fn identity_of(&self, position: u32) -> Option<DocumentIdentity> {
-        self.by_position.get(position as usize).copied()
+        let position = position as usize;
+        (position < self.len()).then(|| self.at(position))
     }
 
     pub fn position_of(&self, identity: DocumentIdentity) -> Option<u32> {
-        self.positions_by_identity
-            .binary_search_by_key(&identity, |position| self.by_position[*position as usize])
-            .ok()
-            .map(|index| self.positions_by_identity[index])
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let position = self.sorted(middle);
+            match self.at(position as usize).cmp(&identity) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Some(position),
+            }
+        }
+        None
     }
 
     /// The positions of every document whose identity is in `tombstones`.
     /// Walks whichever side is smaller: the tombstone set or the segment.
     pub fn tombstoned_positions(&self, tombstones: &HashSet<DocumentIdentity>) -> BTreeSet<u32> {
-        if tombstones.len() < self.by_position.len() {
+        if tombstones.len() < self.len() {
             tombstones
                 .iter()
                 .filter_map(|identity| self.position_of(*identity))
                 .collect()
         } else {
-            self.by_position
-                .iter()
-                .enumerate()
-                .filter(|(_, identity)| tombstones.contains(identity))
-                .map(|(position, _)| position as u32)
+            (0..self.len())
+                .filter(|position| tombstones.contains(&self.at(*position)))
+                .map(|position| position as u32)
                 .collect()
         }
     }
 }
+
+/// The same identities in the same order, however they are held.
+impl PartialEq for SegmentIdentities {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && (0..self.len()).all(|index| {
+                self.at(index) == other.at(index) && self.sorted(index) == other.sorted(index)
+            })
+    }
+}
+
+impl Eq for SegmentIdentities {}
 
 /// The resident bytes of one immutable segment: each file's contents by
 /// file name, plus its document identities. Connections share it, keyed by

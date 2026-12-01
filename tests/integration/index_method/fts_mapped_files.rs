@@ -33,6 +33,15 @@ fn markers(folder: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Every segment with a marker keeps its identities beside its files.
+fn assert_identities_kept(folder: &Path) {
+    let names = names(folder);
+    for marker in markers(folder) {
+        let identities = marker.replace(".ready", ".ids");
+        assert!(names.contains(&identities), "{names:?}");
+    }
+}
+
 fn ids(conn: &std::sync::Arc<turso_core::Connection>, word: &str) -> Vec<i64> {
     limbo_exec_rows(
         conn,
@@ -91,16 +100,19 @@ fn test_fts_mapped_segment_files_are_written_mapped_and_removed() {
     let conn = db.connect_limbo();
     assert_eq!(ids(&conn, "hello"), expected_hello());
     assert_eq!(markers(&folder).len(), 3, "{:?}", names(&folder));
+    assert_identities_kept(&folder);
     drop(conn);
     drop(db);
 
-    // The next maps them: no segment is loaded from its chunks.
+    // The next maps them: no segment is loaded from its chunks, and none
+    // holds heap bytes, its identities mapped too.
     let db = TempDatabase::new_with_existent_with_opts(&path, opts());
     let conn = db.connect_limbo();
     assert_eq!(ids(&conn, "hello"), expected_hello());
     let stats = fts_attachment_test_stats(&db, &conn, "docs", "docs_fts");
     assert_eq!(stats.full_snapshot_loads, Some(0));
     assert_eq!(stats.segment_count, Some(3));
+    assert_eq!(stats.cached_bytes, Some(0));
 
     // A merge leaves the merged segment's files and the replaced ones' tombstones.
     conn.execute("OPTIMIZE INDEX docs_fts").unwrap();
@@ -127,6 +139,40 @@ fn test_fts_mapped_segment_files_are_written_mapped_and_removed() {
     assert_eq!(stats.full_snapshot_loads, Some(0));
     conn.execute("DROP INDEX docs_fts").unwrap();
     assert!(!folder.exists());
+}
+
+/// A segment mapped before segments kept their identities gets them at its
+/// first load, which decodes them once; every later load maps them, and the
+/// tombstones they apply hide the same rows.
+#[test]
+fn test_fts_mapped_segments_keep_their_identities() {
+    let path = three_segments();
+    let folder = folder(&path);
+    let db = TempDatabase::new_with_existent_with_opts(&path, opts());
+    let conn = db.connect_limbo();
+    conn.execute("DELETE FROM docs WHERE id % 9 = 0").unwrap();
+    let expected: Vec<i64> = expected_hello()
+        .into_iter()
+        .filter(|id| id % 9 != 0)
+        .collect();
+    assert_eq!(ids(&conn, "hello"), expected);
+    drop(conn);
+    drop(db);
+    // As a build before this one left the folder.
+    for name in names(&folder) {
+        if name.ends_with(".ids") {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+    }
+    for _ in 0..2 {
+        let db = TempDatabase::new_with_existent_with_opts(&path, opts());
+        let conn = db.connect_limbo();
+        assert_eq!(ids(&conn, "hello"), expected);
+        assert_identities_kept(&folder);
+        let stats = fts_attachment_test_stats(&db, &conn, "docs", "docs_fts");
+        assert_eq!(stats.full_snapshot_loads, Some(0));
+        assert_eq!(stats.cached_bytes, Some(0));
+    }
 }
 
 /// A crash leaves the registry's segments, old or new, and at worst files

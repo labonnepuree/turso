@@ -364,6 +364,46 @@ fn rowid_lookup_uses_current_deletes_with_reordered_segments() {
     assert!(cursor.live_postings_for_rowid(99).unwrap().is_empty());
 }
 
+/// A segment's identities read in place from their encoding answer as the
+/// decoded ones: each position's identity, each identity's position, and the
+/// positions of a tombstone set smaller or larger than the segment. Bytes that
+/// are not an encoding of that many documents read as none.
+#[test]
+fn encoded_identities_answer_as_the_decoded_ones() {
+    let raw = [9u128, 3, u128::MAX, 7, 1 << 70, 5, 0];
+    let identities =
+        SegmentIdentities::new(raw.iter().map(|raw| DocumentIdentity::new(*raw)).collect());
+    let encoded = identities.encode();
+    let read = SegmentIdentities::from_encoded(OwnedBytes::new(encoded.clone()), 7).unwrap();
+    assert_eq!(read, identities);
+    assert_eq!(read.resident_bytes(), 0);
+    for (position, raw) in raw.iter().enumerate() {
+        let identity = DocumentIdentity::new(*raw);
+        assert_eq!(read.identity_of(position as u32), Some(identity));
+        assert_eq!(read.position_of(identity), Some(position as u32));
+    }
+    assert_eq!(read.identity_of(7), None);
+    assert_eq!(read.position_of(DocumentIdentity::new(4)), None);
+    for tombstones in [vec![7u128, 4, 0], (0..20).collect()] {
+        let tombstones: HashSet<DocumentIdentity> =
+            tombstones.into_iter().map(DocumentIdentity::new).collect();
+        assert_eq!(
+            read.tombstoned_positions(&tombstones),
+            identities.tombstoned_positions(&tombstones)
+        );
+    }
+    let mut wrong_magic = encoded.clone();
+    wrong_magic[0] ^= 1;
+    for (bytes, docs) in [
+        (encoded.clone(), 6),
+        (encoded[..encoded.len() - 1].to_vec(), 7),
+        (wrong_magic, 7),
+        (Vec::new(), 0),
+    ] {
+        assert!(SegmentIdentities::from_encoded(OwnedBytes::new(bytes), docs).is_none());
+    }
+}
+
 fn identities_of(segment: &LoadedSegment) -> Vec<DocumentIdentity> {
     (0..segment.descriptor.max_doc)
         .map(|position| segment.data.identities.identity_of(position).unwrap())
