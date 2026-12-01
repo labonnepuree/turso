@@ -63,6 +63,7 @@ use uncased::UncasedStr;
 mod directory;
 mod format;
 mod rows;
+mod sum_union;
 
 use directory::{BuildDirectory, SnapshotDirectory};
 use format::{
@@ -3115,6 +3116,17 @@ impl IndexMethodCursor for FtsCursor {
         if let Some(error) = parse_errors.first() {
             return Err(LimboError::InternalError(format!("FTS parse error: {error:?}")).into());
         }
+        // `+(a:w b:w)` inside an AND seeks each field instead of buffering a window (sum_union.rs).
+        // The query parsed again without field boosts shows which parts are bare terms.
+        let query = match self.index.as_ref() {
+            Some(index) if sum_union::has_candidate(query.as_ref()) => {
+                let plain =
+                    tantivy::query::QueryParser::for_index(index, self.default_fields.clone());
+                let (plain, _) = plain.parse_query_lenient(&query_str);
+                sum_union::rewrite(query, plain.as_ref())
+            }
+            _ => query,
+        };
 
         // TopDocs keeps a heap proportional to its limit. Cap that heap at the
         // number of live documents: this preserves unlimited-query semantics
