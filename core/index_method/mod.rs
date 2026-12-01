@@ -582,6 +582,8 @@ pub struct IndexMethodTestStats {
     pub read_cache_hits: Option<usize>,
     /// Read-snapshot cache lookups that required a full snapshot load.
     pub read_cache_misses: Option<usize>,
+    /// Segments opened for search: a view reopens none it shares with another.
+    pub segment_opens: Option<usize>,
     /// Complete backing-directory snapshots loaded by the async scan.
     pub full_snapshot_loads: Option<usize>,
     /// Cross-snapshot control-record validations that reused a cached manifest.

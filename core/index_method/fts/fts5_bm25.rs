@@ -44,7 +44,7 @@ use tantivy::{
     postings::{Postings, SegmentPostings},
     schema::{Field, IndexRecordOption},
     tokenizer::{TextAnalyzer, TokenStream},
-    DocAddress, DocId, DocSet, Searcher, SegmentReader, Term, TERMINATED,
+    DocAddress, DocId, DocSet, SegmentReader, Term, TERMINATED,
 };
 
 const K1: f64 = 1.2;
@@ -570,7 +570,7 @@ fn segment_totals(
 
 /// Every live row that matches, with FTS5's bm25 score, positive.
 pub(super) fn search(
-    searcher: &Searcher,
+    segments: &[SegmentReader],
     scoring: &Fts5Scoring,
     clauses: &[Clause],
     rowids: &[Column<i64>],
@@ -581,7 +581,7 @@ pub(super) fn search(
         return Ok(Vec::new());
     }
     let (mut rows, mut tokens) = (0u64, 0u64);
-    for segment in searcher.segment_readers() {
+    for segment in segments {
         let (r, t) = segment_totals(segment, deleted.get(&segment.segment_id()).copied(), sums)?;
         rows += r;
         tokens += t;
@@ -596,7 +596,7 @@ pub(super) fn search(
     let mut idf = Vec::with_capacity(phrases.len());
     for phrase in &phrases {
         let mut hits = 0u64;
-        for segment in searcher.segment_readers() {
+        for segment in segments {
             let mut bits = vec![0u64; (segment.max_doc() as usize).div_ceil(64)];
             for (_, mut docs) in phrase_docs(segment, scoring, phrase)? {
                 while docs.doc() != TERMINATED {
@@ -625,7 +625,7 @@ pub(super) fn search(
     let columns = scoring.fields.len();
     let mut counts = vec![0u32; phrases.len() * columns];
     let mut out = Vec::new();
-    for (ord, segment) in searcher.segment_readers().iter().enumerate() {
+    for (ord, segment) in segments.iter().enumerate() {
         let lengths = segment
             .fast_fields()
             .u64(LENGTH_FIELD)

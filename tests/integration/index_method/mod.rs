@@ -7105,3 +7105,46 @@ fn test_fts_optimize_limit_steps_through_tombstoned_segments(tmp_db: TempDatabas
         Vec::<Vec<rusqlite::types::Value>>::new()
     );
 }
+
+/// A view over the segment set reuses every segment another view opened unchanged: a new
+/// segment costs one open, not one per segment of the index. Tantivy's reader reopens all of
+/// them on each reload, which took 321 ms at 515 segments.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_new_segment_opens_only_itself(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    for id in 0..6 {
+        conn.execute(format!("INSERT INTO docs VALUES ({id}, 'common row {id}')"))
+            .unwrap();
+    }
+    let count = |conn: &Arc<turso_core::Connection>| {
+        limbo_exec_rows(
+            conn,
+            "SELECT count(*) FROM docs WHERE fts_match(body, 'common')",
+        )
+    };
+    let opens = || {
+        fts_attachment_test_stats(&tmp_db, &conn, "docs", "docs_fts")
+            .segment_opens
+            .unwrap()
+    };
+    assert_eq!(count(&conn), vec![vec![rusqlite::types::Value::Integer(6)]]);
+    let before = opens();
+    conn.execute("INSERT INTO docs VALUES (6, 'common row 6')")
+        .unwrap();
+    assert_eq!(count(&conn), vec![vec![rusqlite::types::Value::Integer(7)]]);
+    assert_eq!(opens() - before, 1, "only the new segment opens");
+    // Another connection's view reuses them all.
+    let other = tmp_db.connect_limbo();
+    let before = opens();
+    assert_eq!(
+        count(&other),
+        vec![vec![rusqlite::types::Value::Integer(7)]]
+    );
+    assert_eq!(opens(), before);
+}
