@@ -202,6 +202,23 @@ impl CollationSeq {
     }
 }
 
+/// Whether a column of the table is a value an index method computes, such
+/// as an FTS score: it has no column of the table, and no collation.
+fn covered_by_index_method(
+    referenced_tables: &TableReferences,
+    table: turso_parser::ast::TableInternalId,
+    column: usize,
+) -> bool {
+    referenced_tables
+        .find_joined_table_by_internal_id(table)
+        .is_some_and(|joined| match &joined.op {
+            crate::translate::plan::Operation::IndexMethodQuery(module) => {
+                module.covered_columns.contains_key(&column)
+            }
+            _ => false,
+        })
+}
+
 fn resolve_collation_name(
     collation: &str,
     symbol_table: Option<&SymbolTable>,
@@ -429,7 +446,9 @@ pub fn get_expr_collation_ctx_with_symbols(
             Expr::Column { table, column, .. } => {
                 // generated columns (the SELF_TABLE placeholder) don't inherit an implicit
                 // collation from their expression, so we skip them
-                if !table.is_self_table() {
+                if !table.is_self_table()
+                    && !covered_by_index_method(referenced_tables, *table, *column)
+                {
                     let (_, table_ref) = referenced_tables
                         .find_table_by_internal_id(*table)
                         .ok_or_else(|| {
@@ -505,7 +524,9 @@ fn comparison_operand_column_collseq(
             }
             Expr::Cast { expr: sub_expr, .. } => expr = sub_expr.as_ref(),
             Expr::Column { table, column, .. } => {
-                if table.is_self_table() {
+                if table.is_self_table()
+                    || covered_by_index_method(referenced_tables, *table, *column)
+                {
                     return Ok(None);
                 }
                 let (_, table_ref) = referenced_tables
@@ -570,6 +591,9 @@ fn get_collseq_parts_from_expr_with_symbols(
                 }
             }
             Expr::Column { table, column, .. } => {
+                if covered_by_index_method(referenced_tables, *table, *column) {
+                    return Ok(WalkControl::Continue);
+                }
                 let (_, table_ref) = referenced_tables
                     .find_table_by_internal_id(*table)
                     .ok_or_else(|| crate::LimboError::ParseError("table not found".to_string()))?;

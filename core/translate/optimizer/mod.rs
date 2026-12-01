@@ -412,6 +412,12 @@ fn try_match_index_method_pattern(
         (None, Some(_)) | (None, None) => {}
     }
 
+    // A LIMIT the index applied before the query's own ORDER BY would keep
+    // rows by the index's order, not the query's.
+    if pattern_has_limit && !pattern_has_order_by && !order_by.is_empty() {
+        return None;
+    }
+
     // Match OFFSET if pattern has it
     match (
         pattern.limit.as_ref().and_then(|x| x.offset.as_ref()),
@@ -470,6 +476,53 @@ fn try_match_index_method_pattern(
         pattern_has_limit,
         pattern_columns: columns.clone(),
     })
+}
+
+/// Whether a query's expression is one the index computes: equivalent, an FTS
+/// function's columns in any order, as the pattern matched them
+/// (`try_capture_parameters_column_agnostic`).
+fn computed_by_index(query: &ast::Expr, covered: &ast::Expr) -> bool {
+    if exprs_are_equivalent(query, covered) {
+        return true;
+    }
+    let columns = count_fts_column_args(covered);
+    let (
+        ast::Expr::FunctionCall {
+            name: query_name,
+            args: query_args,
+            ..
+        },
+        ast::Expr::FunctionCall {
+            name: covered_name,
+            args: covered_args,
+            ..
+        },
+    ) = (query, covered)
+    else {
+        return false;
+    };
+    if columns == 0
+        || !query_name
+            .as_str()
+            .eq_ignore_ascii_case(covered_name.as_str())
+        || query_args.len() != covered_args.len()
+    {
+        return false;
+    }
+    let others = query_args[columns..]
+        .iter()
+        .zip(&covered_args[columns..])
+        .all(|(a, b)| exprs_are_equivalent(a, b));
+    let mut used = vec![false; columns];
+    others
+        && query_args[..columns].iter().all(|column| {
+            let found =
+                (0..columns).find(|&i| !used[i] && exprs_are_equivalent(column, &covered_args[i]));
+            if let Some(i) = found {
+                used[i] = true;
+            }
+            found.is_some()
+        })
 }
 
 /// Build covered columns mapping from pattern columns.
@@ -1270,6 +1323,94 @@ fn apply_select_table_plan(
         &mut plan.group_by,
         table_plan,
     )?;
+    cover_index_method_values(plan)
+}
+
+/// A join's index method, chosen among the other access methods, computes
+/// values the query names, such as an FTS score. Its result columns, ORDER BY
+/// and remaining WHERE terms read the index's values, as the single-table
+/// path's do (`optimize_table_access_with_custom_modules`): evaluated again as
+/// scalar functions, they would know no index. The chosen pattern is matched
+/// again for its parameters; the covered ids follow the pattern's columns, as
+/// `build_covered_columns_mapping` gave them to the candidate.
+fn cover_index_method_values(plan: &mut SelectPlan) -> Result<()> {
+    use super::expr::{walk_expr_mut, WalkControl};
+    for table_idx in 0..plan.table_references.joined_tables().len() {
+        let mut covered_exprs = Vec::new();
+        let table_id;
+        {
+            let table = &plan.table_references.joined_tables()[table_idx];
+            table_id = table.internal_id;
+            let Operation::IndexMethodQuery(query) = &table.op else {
+                continue;
+            };
+            if query.covered_columns.is_empty() {
+                continue;
+            }
+            let Some(module) = &query.index.index_method else {
+                continue;
+            };
+            let Some(pattern) = module.definition().patterns.get(query.pattern_idx).cloned() else {
+                continue;
+            };
+            let Some(matched) = try_match_index_method_pattern(
+                &pattern,
+                table,
+                &plan.where_clause,
+                &plan.order_by,
+                &plan.limit,
+                &plan.offset,
+                query.pattern_idx,
+                true,
+            ) else {
+                continue;
+            };
+            let mapping =
+                build_covered_columns_mapping(&matched.pattern_columns, &matched.parameters);
+            if mapping != query.covered_columns {
+                continue;
+            }
+            for (&covered_id, &pattern_column_id) in &mapping {
+                let ast::ResultColumn::Expr(pattern_expr, _) =
+                    &matched.pattern_columns[pattern_column_id]
+                else {
+                    continue;
+                };
+                if let Some(substituted) =
+                    try_substitute_parameters(pattern_expr, &matched.parameters)
+                {
+                    covered_exprs.push((substituted, covered_id));
+                }
+            }
+        }
+        let cover = |expr: &mut ast::Expr| -> Result<()> {
+            walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
+                let Some(&(_, covered_id)) = covered_exprs
+                    .iter()
+                    .find(|(covered, _)| computed_by_index(e, covered))
+                else {
+                    return Ok(WalkControl::Continue);
+                };
+                *e = ast::Expr::Column {
+                    database: None,
+                    table: table_id,
+                    column: covered_id,
+                    is_rowid_alias: false,
+                };
+                Ok(WalkControl::SkipChildren)
+            })?;
+            Ok(())
+        };
+        for column in plan.result_columns.iter_mut() {
+            cover(&mut column.expr)?;
+        }
+        for (expr, _, _) in plan.order_by.iter_mut() {
+            cover(expr)?;
+        }
+        for term in plan.where_clause.iter_mut().filter(|term| !term.consumed) {
+            cover(&mut term.expr)?;
+        }
+    }
     Ok(())
 }
 
@@ -1959,6 +2100,7 @@ fn optimize_table_access_with_custom_modules(
             // and increment covered_column_id per matching query column, not per pattern column.
             let mut covered_column_id = 1_000_000;
             let mut covered_columns = HashMap::default();
+            let mut covered_exprs = Vec::new();
             for (pattern_column_id, pattern_column) in
                 pattern_match.pattern_columns.iter().enumerate()
             {
@@ -1971,7 +2113,7 @@ fn optimize_table_access_with_custom_modules(
                     continue;
                 };
                 for query_column in result_columns.iter_mut() {
-                    if !exprs_are_equivalent(&query_column.expr, &substituted) {
+                    if !computed_by_index(&query_column.expr, &substituted) {
                         continue;
                     }
                     query_column.expr = ast::Expr::Column {
@@ -1983,6 +2125,38 @@ fn optimize_table_access_with_custom_modules(
                     covered_columns.insert(covered_column_id, pattern_column_id);
                     covered_column_id += 1;
                 }
+                covered_exprs.push((substituted, pattern_column_id));
+            }
+            // The ORDER BY and the WHERE terms the index leaves read the
+            // index's values too. Evaluated again as scalar functions, these
+            // expressions would know no index (a score of an FTS index).
+            use super::expr::{walk_expr_mut, WalkControl};
+            let table_id = table.internal_id;
+            let mut cover = |expr: &mut ast::Expr| -> Result<()> {
+                walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
+                    let Some((_, pattern_column_id)) = covered_exprs
+                        .iter()
+                        .find(|(covered, _)| computed_by_index(e, covered))
+                    else {
+                        return Ok(WalkControl::Continue);
+                    };
+                    *e = ast::Expr::Column {
+                        database: None,
+                        table: table_id,
+                        column: covered_column_id,
+                        is_rowid_alias: false,
+                    };
+                    covered_columns.insert(covered_column_id, *pattern_column_id);
+                    covered_column_id += 1;
+                    Ok(WalkControl::SkipChildren)
+                })?;
+                Ok(())
+            };
+            for (expr, _, _) in order_by.iter_mut() {
+                cover(expr)?;
+            }
+            for term in where_query.iter_mut().filter(|term| !term.consumed) {
+                cover(&mut term.expr)?;
             }
 
             // Calculate whether WHERE is completely covered for ORDER BY/LIMIT clearing

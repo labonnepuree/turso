@@ -62,6 +62,7 @@ use uncased::UncasedStr;
 
 mod directory;
 mod format;
+mod fts5_bm25;
 mod rows;
 mod sum_union;
 
@@ -328,7 +329,11 @@ pub fn fts_match(text: &str, query: &str) -> bool {
 
 /// Parse field weights from a string like "body=2.0,title=1.0"
 /// Returns a HashMap mapping column names to tantivy 'boost factors'
-fn parse_field_weights(weights_str: &str, columns: &[IndexColumn]) -> Result<HashMap<String, f32>> {
+fn parse_field_weights(
+    weights_str: &str,
+    columns: &[IndexColumn],
+    allow_zero: bool,
+) -> Result<HashMap<String, f32>> {
     let mut weights = HashMap::default();
 
     if weights_str.is_empty() {
@@ -372,9 +377,9 @@ fn parse_field_weights(weights_str: &str, columns: &[IndexColumn]) -> Result<Has
                 "invalid weight value '{weight_str}' for column '{col_name}'. Expected a number (e.g., 2.0)",
             ))
         })?;
-        if !weight.is_finite() || weight <= 0.0 {
+        if !weight.is_finite() || weight < 0.0 || (weight == 0.0 && !allow_zero) {
             return Err(LimboError::ParseError(format!(
-                "weight for column '{col_name}' must be finite and positive, got {weight}",
+                "weight for column '{col_name}' must be finite and positive, or 0 with scoring = 'fts5', got {weight}",
             )));
         }
 
@@ -382,6 +387,31 @@ fn parse_field_weights(weights_str: &str, columns: &[IndexColumn]) -> Result<Has
     }
 
     Ok(weights)
+}
+
+/// Each text column becomes a Tantivy field of its own name, and Tantivy
+/// refuses two fields of one name by panicking. A column named like another
+/// or like a field the index keeps for itself is refused here, before any
+/// schema changes: at CREATE INDEX, and at a column's rename.
+fn check_field_names<'a>(names: impl Iterator<Item = &'a str>, fts5: bool) -> Result<()> {
+    let mut reserved = vec![ROWID_FIELD, IDENTITY_HI_FIELD, IDENTITY_LO_FIELD];
+    if fts5 {
+        reserved.push(fts5_bm25::LENGTH_FIELD);
+    }
+    let mut seen = HashSet::default();
+    for name in names {
+        if reserved.contains(&name) {
+            return Err(LimboError::ParseError(format!(
+                "FTS cannot index a column named '{name}': the index keeps a field of that name"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(LimboError::ParseError(format!(
+                "FTS cannot index column '{name}' twice"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Factory for creating FTS index attachments.
@@ -545,6 +575,8 @@ struct FtsShared {
     /// processes; the next scan or merge corrects it.
     visible_segment_estimate: AtomicUsize,
     stats: FtsRuntimeStats,
+    /// Each segment's sum of row lengths over every document, for `scoring = 'fts5'`.
+    fts5_lengths: Mutex<HashMap<SegmentId, u64>>,
 }
 
 impl std::fmt::Debug for FtsShared {
@@ -598,6 +630,8 @@ pub struct FtsIndexAttachment {
     /// (min_gram, max_gram) for the ngram tokenizer, from the WITH clause
     /// `min_gram`/`max_gram` keys. [DEFAULT_NGRAM_WINDOW] unless configured.
     ngram_window: (usize, usize),
+    /// FTS5's ranking, from the WITH clause `scoring = 'fts5'` (fts5_bm25.rs).
+    fts5: Option<fts5_bm25::Fts5Scoring>,
     shared: Arc<FtsShared>,
 }
 
@@ -611,7 +645,14 @@ pub const SUPPORTED_TOKENIZERS: &[&str] = &[
 ];
 
 /// Supported keys in the WITH clause of an FTS index
-pub const SUPPORTED_WITH_KEYS: &[&str] = &["tokenizer", "weights", "min_gram", "max_gram"];
+pub const SUPPORTED_WITH_KEYS: &[&str] = &[
+    "tokenizer",
+    "weights",
+    "min_gram",
+    "max_gram",
+    "scoring",
+    "extra_tokens",
+];
 
 /// Ngram window used when `min_gram`/`max_gram` are not given.
 pub const DEFAULT_NGRAM_WINDOW: (usize, usize) = (2, 3);
@@ -707,6 +748,56 @@ impl FtsIndexAttachment {
             )));
         }
 
+        // FTS5's ranking: WITH (scoring = 'fts5', extra_tokens = '<column>').
+        let scoring = match parameters.get(UncasedStr::new("scoring")) {
+            None => "bm25".to_string(),
+            Some(Value::Text(t)) => t
+                .to_string()
+                .trim_matches(|c| c == '\'' || c == '"')
+                .to_string(),
+            Some(_) => String::new(),
+        };
+        let fts5_scoring = match scoring.as_str() {
+            "bm25" => false,
+            "fts5" => true,
+            other => {
+                return Err(LimboError::ParseError(format!(
+                    "unsupported FTS scoring '{other}'. Supported scorings: bm25, fts5"
+                )))
+            }
+        };
+        // `extra_tokens` names the index's last column, which holds each
+        // row's tokens of the FTS5 columns this index does not hold. It is
+        // counted in the row's length, and neither indexed nor searched.
+        let extra_tokens_column = match parameters.get(UncasedStr::new("extra_tokens")) {
+            None => false,
+            Some(Value::Text(t)) if fts5_scoring => {
+                let name = t.to_string();
+                let name = name.trim_matches(|c| c == '\'' || c == '"');
+                match cfg.columns.last() {
+                    Some(last) if cfg.columns.len() > 1 && last.name.eq_ignore_ascii_case(name) => {
+                        true
+                    }
+                    _ => {
+                        return Err(LimboError::ParseError(format!(
+                            "FTS WITH parameter 'extra_tokens' must name the index's last column, after its text columns, got '{name}'"
+                        )))
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(LimboError::ParseError(
+                    "FTS WITH parameter 'extra_tokens' names the index's last column, with scoring = 'fts5'"
+                        .to_string(),
+                ))
+            }
+        };
+        let text_count = cfg.columns.len() - usize::from(extra_tokens_column);
+        check_field_names(
+            cfg.columns[..text_count].iter().map(|c| c.name.as_str()),
+            fts5_scoring,
+        )?;
+
         // Parse field weights from WITH clause: weights='body=2.0,title=1.0'
         let field_weights = if let Some(weights_value) = parameters.get(UncasedStr::new("weights"))
         {
@@ -717,10 +808,26 @@ impl FtsIndexAttachment {
                 }
                 _ => String::new(),
             };
-            parse_field_weights(&weights_str, &cfg.columns)?
+            parse_field_weights(&weights_str, &cfg.columns[..text_count], fts5_scoring)?
         } else {
             HashMap::default()
         };
+
+        // FTS5's weights, read again as f64, as FTS5's bm25() reads them;
+        // `parse_field_weights` validated them above.
+        let mut fts5_weights: HashMap<String, f64> = HashMap::default();
+        if fts5_scoring {
+            if let Some(Value::Text(t)) = parameters.get(UncasedStr::new("weights")) {
+                let text = t.to_string();
+                for part in text.trim_matches(|c| c == '\'' || c == '"').split(',') {
+                    if let Some((name, weight)) = part.split_once('=') {
+                        if let Ok(weight) = weight.trim().parse::<f64>() {
+                            fts5_weights.insert(name.trim().to_string(), weight);
+                        }
+                    }
+                }
+            }
+        }
 
         // Build Tantivy schema (no Directory or Index creation yet)
         let mut schema_builder = Schema::builder();
@@ -736,8 +843,8 @@ impl FtsIndexAttachment {
         let identity_lo_field =
             schema_builder.add_u64_field(IDENTITY_LO_FIELD, tantivy::schema::FAST);
 
-        let mut text_fields = Vec::with_capacity(cfg.columns.len());
-        for col in &cfg.columns {
+        let mut text_fields = Vec::with_capacity(text_count);
+        for col in &cfg.columns[..text_count] {
             let opts = tantivy::schema::TextOptions::default().set_indexing_options(
                 tantivy::schema::TextFieldIndexing::default()
                     .set_tokenizer(&tokenizer_name)
@@ -746,13 +853,23 @@ impl FtsIndexAttachment {
             let field = schema_builder.add_text_field(&col.name, opts);
             text_fields.push((col.clone(), field));
         }
+        let fts5 = fts5_scoring.then(|| fts5_bm25::Fts5Scoring {
+            fields: text_fields
+                .iter()
+                .map(|(col, field)| (*field, fts5_weights.get(&col.name).copied().unwrap_or(1.0)))
+                .collect(),
+            length_field: schema_builder
+                .add_u64_field(fts5_bm25::LENGTH_FIELD, tantivy::schema::FAST),
+            extra_tokens_column,
+        });
 
         let schema = schema_builder.build();
 
         // Build query patterns for FTS
         // Order matters: more specific patterns should come first
-        let cols = cfg
-            .columns
+        // The query names the text columns only: an `extra_tokens` column is
+        // counted, never searched.
+        let cols = cfg.columns[..text_count]
             .iter()
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>()
@@ -812,6 +929,7 @@ impl FtsIndexAttachment {
             patterns,
             field_weights,
             ngram_window,
+            fts5,
             shared: Arc::new(FtsShared::default()),
         })
     }
@@ -834,6 +952,34 @@ impl IndexMethodAttachment for FtsIndexAttachment {
 
     fn init(&self) -> Result<Box<dyn IndexMethodCursor>> {
         Ok(Box::new(FtsCursor::new(self)))
+    }
+
+    fn check_column_rename(&self, old: &str, _new: &str) -> Result<()> {
+        // The index names its columns in its definition and in its WITH
+        // clause (`weights`, `extra_tokens`), and names its Tantivy fields
+        // after them. A rename would leave an index the next open cannot
+        // attach, or one whose fields clash with those it keeps.
+        if self
+            .cfg
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(old))
+        {
+            return Err(LimboError::ParseError(format!(
+                "cannot rename column {old}: FTS index {} names it. Drop the index, rename the column, then create the index again",
+                self.cfg.index_name
+            )));
+        }
+        Ok(())
+    }
+
+    fn scalar_match_error(&self) -> Option<String> {
+        self.fts5.as_ref().map(|_| {
+            format!(
+                "fts_match on the columns of FTS index {} is answered only by that index, which reads FTS5's query syntax: this statement's shape does not use the index",
+                self.cfg.index_name
+            )
+        })
     }
 }
 
@@ -998,6 +1144,44 @@ impl FtsHitStream {
     }
 }
 
+/// Register the custom tokenizers in a tokenizer manager.
+fn register_tokenizers_into(
+    tokenizers: &tantivy::tokenizer::TokenizerManager,
+    ngram_window: (usize, usize),
+) {
+    tokenizers.register("raw", RawTokenizer::default());
+    tokenizers.register("simple", SimpleTokenizer::default());
+    tokenizers.register("whitespace", WhitespaceTokenizer::default());
+    // Full n-grams for substring matching (not prefix-only). The window
+    // comes from the WITH clause `min_gram`/`max_gram` keys and was
+    // validated at CREATE INDEX time, so construction cannot fail here.
+    let (min_gram, max_gram) = ngram_window;
+    if let Ok(ngram) = NgramTokenizer::new(min_gram, max_gram, false) {
+        // Lowercase the n-grams so matching is case-insensitive, like the
+        // other tokenizers.
+        let analyzer = TextAnalyzer::builder(ngram)
+            .filter(tantivy::tokenizer::LowerCaser)
+            .build();
+        tokenizers.register("ngram", analyzer);
+    }
+}
+
+/// The analyzer a text field of this index is indexed with.
+fn index_analyzer(schema: &Schema, field: Field, ngram_window: (usize, usize)) -> TextAnalyzer {
+    let name = match schema.get_field_entry(field).field_type() {
+        tantivy::schema::FieldType::Str(options) => options
+            .get_indexing_options()
+            .map(|indexing| indexing.tokenizer().to_string()),
+        _ => None,
+    }
+    .unwrap_or_else(|| "default".to_string());
+    let tokenizers = tantivy::tokenizer::TokenizerManager::default();
+    register_tokenizers_into(&tokenizers, ngram_window);
+    tokenizers
+        .get(&name)
+        .expect("the index's tokenizer is registered")
+}
+
 /// Cursor for executing FTS operations (queries, inserts, deletes).
 ///
 /// A write cursor never opens a Tantivy `IndexWriter`: it buffers documents
@@ -1080,7 +1264,10 @@ pub struct FtsCursor {
     holds_writer_slot: bool,
 
     // Query iteration.
-    current_hits: Vec<(f32, DocAddress, i64)>,
+    current_hits: Vec<(f64, DocAddress, i64)>,
+    /// FTS5's ranking and the index's tokenizer, for `scoring = 'fts5'`.
+    fts5: Option<Arc<fts5_bm25::Fts5Scoring>>,
+    fts5_analyzer: Option<TextAnalyzer>,
     streaming_hits: Option<FtsHitStream>,
     hit_pos: usize,
     current_pattern: i64,
@@ -1143,6 +1330,14 @@ impl FtsCursor {
             opening_for_write: false,
             holds_writer_slot: false,
             current_hits: Vec::new(),
+            fts5: attachment.fts5.clone().map(Arc::new),
+            fts5_analyzer: attachment.fts5.as_ref().map(|fts5| {
+                index_analyzer(
+                    &attachment.schema,
+                    fts5.fields[0].0,
+                    attachment.ngram_window,
+                )
+            }),
             streaming_hits: None,
             hit_pos: 0,
             current_pattern: FTS_PATTERN_SCORE,
@@ -1234,22 +1429,7 @@ impl FtsCursor {
 
     /// Register custom tokenizers with a Tantivy index.
     fn register_tokenizers(&self, index: &Index) {
-        let tokenizers = index.tokenizers();
-        tokenizers.register("raw", RawTokenizer::default());
-        tokenizers.register("simple", SimpleTokenizer::default());
-        tokenizers.register("whitespace", WhitespaceTokenizer::default());
-        // Full n-grams for substring matching (not prefix-only). The window
-        // comes from the WITH clause `min_gram`/`max_gram` keys and was
-        // validated at CREATE INDEX time, so construction cannot fail here.
-        let (min_gram, max_gram) = self.ngram_window;
-        if let Ok(ngram) = NgramTokenizer::new(min_gram, max_gram, false) {
-            // Lowercase the n-grams so matching is case-insensitive, like the
-            // other tokenizers.
-            let analyzer = TextAnalyzer::builder(ngram)
-                .filter(tantivy::tokenizer::LowerCaser)
-                .build();
-            tokenizers.register("ngram", analyzer);
-        }
+        register_tokenizers_into(index.tokenizers(), self.ngram_window);
     }
 
     fn build_query_parser(&self, index: &Index) -> Arc<tantivy::query::QueryParser> {
@@ -2946,6 +3126,43 @@ impl IndexMethodCursor for FtsCursor {
             }
         }
 
+        if let (Some(fts5), Some(analyzer)) = (&self.fts5, &self.fts5_analyzer) {
+            // The row's length as FTS5 counts it: every token of every
+            // column, and the row's `extra_tokens`.
+            let columns = &values[..values.len() - 1];
+            let (columns, extra) = match columns.split_last() {
+                Some((extra, texts)) if fts5.extra_tokens_column => (texts, Some(extra)),
+                _ => (columns, None),
+            };
+            let extra = match extra {
+                None | Some(Register::Value(Value::Null)) => 0,
+                Some(Register::Value(Value::Numeric(crate::numeric::Numeric::Integer(n))))
+                    if *n >= 0 =>
+                {
+                    *n as u64
+                }
+                Some(_) => {
+                    return Err(LimboError::InternalError(
+                        "FTS: the extra_tokens column must hold a non-negative integer or NULL"
+                            .into(),
+                    )
+                    .into())
+                }
+            };
+            let mut texts: Vec<String> = Vec::new();
+            for reg in columns {
+                match reg {
+                    Register::Value(Value::Text(t)) => texts.push(t.as_str().to_string()),
+                    Register::Value(Value::Null) => {}
+                    Register::Value(value) => texts.extend(value.cast_text()),
+                    _ => {}
+                }
+            }
+            let mut analyzer = analyzer.clone();
+            let length = fts5_bm25::token_count(&mut analyzer, texts.iter().map(String::as_str));
+            doc.add_u64(fts5.length_field, length + extra);
+        }
+
         self.doc_buffer.push(BufferedDoc { rowid, doc });
         Ok(IOResult::Done(()))
     }
@@ -3079,6 +3296,43 @@ impl IndexMethodCursor for FtsCursor {
             query => query.to_string(),
         };
 
+        if let (Some(fts5), Some(analyzer)) = (&self.fts5, &self.fts5_analyzer) {
+            if query_str.len() > FTS_MAX_QUERY_BYTES {
+                return Err(LimboError::InternalError(format!(
+                    "FTS query is too long ({} bytes; the limit is {FTS_MAX_QUERY_BYTES})",
+                    query_str.len()
+                ))
+                .into());
+            }
+            let mut analyzer = analyzer.clone();
+            let clauses = fts5_bm25::parse_query(&query_str, &mut analyzer)?;
+            let deleted: HashMap<SegmentId, &BTreeSet<u32>> = self
+                .segments
+                .iter()
+                .map(|segment| (segment.id(), &segment.deleted))
+                .collect();
+            let mut hits = fts5_bm25::search(
+                searcher,
+                fts5,
+                &clauses,
+                &self.rowid_readers,
+                &deleted,
+                &self.shared.fts5_lengths,
+            )?;
+            // SQLite's order for FTS5's matches by score: the score, then the
+            // lower rowid first among ties, the order FTS5 reads its rows in.
+            // A query that asks another order among ties says so in its own
+            // ORDER BY, which the planner sorts.
+            hits.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.2.cmp(&b.2))
+            });
+            hits.truncate(bounded_query_limit(limit_raw, searcher.num_docs()));
+            self.current_hits = hits;
+            return Ok(IOResult::Done(!self.current_hits.is_empty()));
+        }
+
         let parser = self
             .cached_parser
             .as_deref()
@@ -3205,7 +3459,7 @@ impl IndexMethodCursor for FtsCursor {
                         LimboError::InternalError("FTS: rowid fast field missing value".into())
                     })?;
                     self.current_hits.push((
-                        score,
+                        f64::from(score),
                         DocAddress::new(segment_ord as u32, doc_id),
                         rowid,
                     ));
@@ -3242,7 +3496,7 @@ impl IndexMethodCursor for FtsCursor {
                 let rowid = rowid_reader.first(doc_addr.doc_id).ok_or_else(|| {
                     LimboError::InternalError("FTS: rowid fast field missing value".into())
                 })?;
-                self.current_hits.push((score, doc_addr, rowid));
+                self.current_hits.push((f64::from(score), doc_addr, rowid));
             }
         }
 
@@ -3295,9 +3549,12 @@ impl IndexMethodCursor for FtsCursor {
             | FTS_PATTERN_COMBINED_ORDERED_LIMIT => {
                 // For fts_score and combined patterns, return the actual score
                 let score = if let Some(stream) = &self.streaming_hits {
-                    stream.current.map(|(score, _)| score).ok_or_else(|| {
-                        LimboError::InternalError("FTS: query_column out of bounds".into())
-                    })?
+                    stream
+                        .current
+                        .map(|(score, _)| f64::from(score))
+                        .ok_or_else(|| {
+                            LimboError::InternalError("FTS: query_column out of bounds".into())
+                        })?
                 } else {
                     self.current_hits
                         .get(self.hit_pos)
@@ -3306,14 +3563,14 @@ impl IndexMethodCursor for FtsCursor {
                             LimboError::InternalError("FTS: query_column out of bounds".into())
                         })?
                 };
-                Ok(IOResult::Done(Value::from_f64(score as f64)))
+                Ok(IOResult::Done(Value::from_f64(score)))
             }
             _ => {
                 // Unknown pattern - return score as default
                 let (score, _, _) = self.current_hits.get(self.hit_pos).ok_or_else(|| {
                     LimboError::InternalError("FTS: query_column out of bounds".into())
                 })?;
-                Ok(IOResult::Done(Value::from_f64(*score as f64)))
+                Ok(IOResult::Done(Value::from_f64(*score)))
             }
         }
     }

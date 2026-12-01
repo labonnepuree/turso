@@ -3335,9 +3335,18 @@ fn test_fts_column_order_agnostic(tmp_db: TempDatabase) {
         &conn,
         "SELECT id, fts_score(body, title, 'database') as score FROM articles WHERE (body, title) MATCH 'database' ORDER BY score DESC",
     );
-    assert_that!(rows_score_reversed)
+    assert_that!(rows_score_reversed.clone())
         .named("fts_score rows for the reversed column order")
         .has_length(2);
+    // The index computes the score whatever the columns' order: it was 0 when the order differed.
+    let rows_score_standard = limbo_exec_rows(
+        &conn,
+        "SELECT id, fts_score(title, body, 'database') as score FROM articles WHERE (title, body) MATCH 'database' ORDER BY score DESC",
+    );
+    assert_eq!(rows_score_reversed, rows_score_standard);
+    assert!(rows_score_standard
+        .iter()
+        .all(|row| matches!(row[1], rusqlite::types::Value::Real(score) if score > 0.0)));
 }
 
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -7005,5 +7014,7 @@ fn test_fts_two_field_union_scores_like_buffered_union(tmp_db: TempDatabase) {
     }
 }
 
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+mod fts5_scoring;
 #[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
 mod review_union;

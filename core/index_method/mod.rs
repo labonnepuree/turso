@@ -65,6 +65,77 @@ pub struct IndexMethodConfiguration {
 pub trait IndexMethodAttachment: std::fmt::Debug + Send + Sync {
     fn definition<'a>(&'a self) -> IndexMethodDefinition<'a>;
     fn init(&self) -> Result<Box<dyn IndexMethodCursor>>;
+    /// Whether the index can still attach once its column `old` is named
+    /// `new`. `ALTER TABLE ... RENAME COLUMN` asks it before the schema
+    /// changes, so a rename never leaves an index the next open cannot
+    /// attach.
+    fn check_column_rename(&self, _old: &str, _new: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Why `fts_match` on columns this index holds, evaluated row by row
+    /// where no index answers it, would not give the index's answer: the
+    /// index cannot be used, or it reads a query syntax the row-by-row match
+    /// does not. `None` lets the row-by-row match answer.
+    fn scalar_match_error(&self) -> Option<String> {
+        None
+    }
+}
+
+/// An index whose definition its method cannot attach, such as one a
+/// build without the method opens, or one an older build let a rename
+/// break. The database still opens: the index's table and every other
+/// table read as usual, and anything that needs the index fails with the
+/// reason, writes to its table included, so the index never falls behind.
+#[derive(Debug)]
+pub(crate) struct UnavailableIndexMethod {
+    method_name: String,
+    table_name: String,
+    index_name: String,
+    reason: String,
+}
+
+impl UnavailableIndexMethod {
+    pub(crate) fn new(
+        method_name: &str,
+        table_name: &str,
+        index_name: &str,
+        reason: impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            method_name: method_name.to_string(),
+            table_name: table_name.to_string(),
+            index_name: index_name.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+}
+
+impl IndexMethodAttachment for UnavailableIndexMethod {
+    fn definition<'a>(&'a self) -> IndexMethodDefinition<'a> {
+        IndexMethodDefinition {
+            method_name: &self.method_name,
+            table_name: &self.table_name,
+            index_name: &self.index_name,
+            patterns: &[],
+            backing_btree: false,
+            results_materialized: true,
+            mvcc_support: IndexMethodMvccSupport::TransactionalBackingStore,
+        }
+    }
+
+    fn init(&self) -> Result<Box<dyn IndexMethodCursor>> {
+        Err(crate::LimboError::ParseError(format!(
+            "index {} cannot be used: {}",
+            self.index_name, self.reason
+        )))
+    }
+
+    fn scalar_match_error(&self) -> Option<String> {
+        Some(format!(
+            "index {} cannot be used: {}",
+            self.index_name, self.reason
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

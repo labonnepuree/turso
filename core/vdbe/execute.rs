@@ -12180,9 +12180,14 @@ pub fn op_function(
             use crate::function::FtsFunc;
             match fts_func {
                 FtsFunc::Score => {
-                    // Without an FTS index match, return 0.0 as a default score
-                    state.registers[*dest]
-                        .set_float(NonNan::new(0.0).expect("0.0 is a valid NonNan"));
+                    // Only an FTS index computes a score. A query that reaches
+                    // this scalar asked fts_score where no index query covers
+                    // it: answering 0 would rank or filter its rows wrongly.
+                    return Err(LimboError::InvalidArgument(
+                        "fts_score is computed only by an FTS index: ask it beside fts_match on the same columns, with the same query value"
+                            .to_string(),
+                    )
+                    .into());
                 }
                 FtsFunc::Match => {
                     // fts_match(col1, col2, ..., query): returns 1 if any column matches query

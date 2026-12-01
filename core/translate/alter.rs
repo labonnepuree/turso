@@ -1960,6 +1960,23 @@ pub fn translate_alter_table(
                 None
             };
 
+            // An index method may keep fields of its own beside its columns':
+            // it refuses a new name it could not attach, before the schema
+            // changes.
+            if rename {
+                for index in table_indexes.iter() {
+                    if let Some(method) = &index.index_method {
+                        if index
+                            .columns
+                            .iter()
+                            .any(|column| column.name.eq_ignore_ascii_case(from))
+                        {
+                            method.check_column_rename(from, col_name)?;
+                        }
+                    }
+                }
+            }
+
             let indexes_to_rewrite = if let Some(altered_table) = &altered_table {
                 if !rewrites_physical_layout && !virtual_generated_values_may_change {
                     Vec::new()
