@@ -48,6 +48,12 @@ pub(super) const FTS2_CONTROL_PATH: &str = "fts2/control";
 pub(super) const FTS2_SEGMENT_PREFIX: &str = "fts2/seg/";
 pub(super) const FTS2_CHUNK_PREFIX: &str = "fts2/chunk/";
 pub(super) const FTS2_TOMB_PREFIX: &str = "fts2/tomb/";
+/// A row per segment whose chunk rows a crash could leave behind: the
+/// segment a merge stages, until its swap, and each segment a merge
+/// replaced, until its chunk rows are deleted. Its value is the segment's
+/// descriptor, which lists those rows. Sorts between the control row and
+/// the registry.
+pub(super) const FTS2_GC_PREFIX: &str = "fts2/gc/";
 
 /// Every row path starts with this; a stored row without it was written
 /// by the pre-registry implementation.
@@ -93,6 +99,10 @@ pub(super) fn segment_chunk_path(segment_id: &SegmentId, file_ord: u32) -> Strin
         "{FTS2_CHUNK_PREFIX}{}/{file_ord:04}",
         segment_id.uuid_string()
     )
+}
+
+pub(super) fn segment_gc_path(segment_id: &SegmentId) -> String {
+    format!("{FTS2_GC_PREFIX}{}", segment_id.uuid_string())
 }
 
 pub(super) fn segment_chunk_prefix(segment_id: &SegmentId) -> String {

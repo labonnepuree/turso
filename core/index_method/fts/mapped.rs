@@ -268,10 +268,25 @@ impl MappedSegments {
     /// loses its files, under the lock writes publish their marker under.
     pub fn retire(&self, ids: &[SegmentId]) {
         let mut retired = self.retired.lock();
+        let mut prefixes: HashSet<String> = HashSet::default();
         for id in ids {
             retired.insert(*id);
             let _ = fs::File::create(self.folder.join(Self::gone_name(id)));
-            self.remove_segment(id);
+            let _ = fs::remove_file(self.folder.join(Self::marker_name(id)));
+            prefixes.insert(format!("{}.", id.uuid_string()));
+        }
+        // One pass over the folder for all of them: a pass per segment read
+        // the folder once for each, seconds for a merge of many segments.
+        if let Ok(entries) = fs::read_dir(&self.folder) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(dot) = name.find('.') else {
+                    continue;
+                };
+                if prefixes.contains(&name[..=dot]) && !name.ends_with(&format!(".{GONE_EXT}")) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
         drop(retired);
         let _ = self.sync_folder();

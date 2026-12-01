@@ -107,14 +107,30 @@ fn row_path(record: &ImmutableRecord) -> Result<String> {
 
 /// Seek key positioned at (or before) the first possible row for `path`.
 pub(super) fn seek_key_for_path(path: &str) -> Result<ImmutableRecord> {
+    seek_key_for_row(path, 0)
+}
+
+/// Seek key positioned at (or before) the row `chunk_no` of `path`.
+fn seek_key_for_row(path: &str, chunk_no: i64) -> Result<ImmutableRecord> {
     ImmutableRecord::from_values(
         [
             ValueRef::Text(TextRef::new(path, TextSubtype::Text)),
-            ValueRef::Numeric(Numeric::Integer(0)),
+            ValueRef::Numeric(Numeric::Integer(chunk_no)),
             ValueRef::Blob(&[]),
         ],
         3,
     )
+}
+
+/// Extract only the chunk number from the cursor's current record.
+fn row_chunk_no(record: &ImmutableRecord) -> Result<i64> {
+    record
+        .get_value_opt(1)
+        .and_then(|value| match value {
+            ValueRef::Numeric(Numeric::Integer(value)) => Some(value),
+            _ => None,
+        })
+        .ok_or_else(|| LimboError::Corrupt("FTS row chunk number is not an integer".into()))
 }
 
 /// The row in flight, with its serialized key. The record lives in the
@@ -222,20 +238,26 @@ pub(super) enum PathTarget {
     Exact(String),
     /// Every row whose path starts with this string.
     Prefix(String),
+    /// The one row of this path and chunk number: a bounded step deletes a
+    /// large file a few chunks at a time.
+    Row(String, i64),
 }
 
 impl PathTarget {
-    fn seek_path(&self) -> &str {
+    fn seek_key(&self) -> Result<ImmutableRecord> {
         match self {
-            Self::Exact(path) | Self::Prefix(path) => path,
+            Self::Exact(path) | Self::Prefix(path) => seek_key_for_path(path),
+            Self::Row(path, chunk_no) => seek_key_for_row(path, *chunk_no),
         }
     }
 
-    fn matches(&self, path: &str) -> bool {
-        match self {
-            Self::Exact(target) => path == target,
+    fn matches(&self, record: &ImmutableRecord) -> Result<bool> {
+        let path = row_path(record)?;
+        Ok(match self {
+            Self::Exact(target) => path == *target,
             Self::Prefix(prefix) => path.starts_with(prefix.as_str()),
-        }
+            Self::Row(target, chunk_no) => path == *target && row_chunk_no(record)? == *chunk_no,
+        })
     }
 }
 
@@ -294,7 +316,7 @@ impl RowDeleter {
                 DeletePhase::Seeking => {
                     let seek_key = match &self.seek_key {
                         Some(seek_key) => seek_key,
-                        None => self.seek_key.insert(seek_key_for_path(target.seek_path())?),
+                        None => self.seek_key.insert(target.seek_key()?),
                     };
                     let seek_result = return_if_io!(cursor.seek(
                         SeekKey::IndexKey(seek_key.as_record_ref()),
@@ -322,8 +344,7 @@ impl RowDeleter {
                     let record = return_if_io!(cursor.record()).ok_or_else(|| {
                         LimboError::Corrupt("FTS cursor has no record payload".into())
                     })?;
-                    let path = row_path(record)?;
-                    if target.matches(&path) {
+                    if target.matches(record)? {
                         self.phase = DeletePhase::Deleting;
                     } else {
                         self.next_target();
