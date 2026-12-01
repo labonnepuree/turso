@@ -62,6 +62,7 @@ use uncased::UncasedStr;
 
 mod directory;
 mod format;
+mod fts5_bm25;
 mod rows;
 mod sum_union;
 
@@ -545,6 +546,8 @@ struct FtsShared {
     /// processes; the next scan or merge corrects it.
     visible_segment_estimate: AtomicUsize,
     stats: FtsRuntimeStats,
+    /// Each segment's sum of row lengths over every document, for `scoring = 'fts5'`.
+    fts5_lengths: Mutex<HashMap<SegmentId, u64>>,
 }
 
 impl std::fmt::Debug for FtsShared {
@@ -598,6 +601,8 @@ pub struct FtsIndexAttachment {
     /// (min_gram, max_gram) for the ngram tokenizer, from the WITH clause
     /// `min_gram`/`max_gram` keys. [DEFAULT_NGRAM_WINDOW] unless configured.
     ngram_window: (usize, usize),
+    /// FTS5's ranking, from the WITH clause `scoring = 'fts5'` (fts5_bm25.rs).
+    fts5: Option<fts5_bm25::Fts5Scoring>,
     shared: Arc<FtsShared>,
 }
 
@@ -611,7 +616,14 @@ pub const SUPPORTED_TOKENIZERS: &[&str] = &[
 ];
 
 /// Supported keys in the WITH clause of an FTS index
-pub const SUPPORTED_WITH_KEYS: &[&str] = &["tokenizer", "weights", "min_gram", "max_gram"];
+pub const SUPPORTED_WITH_KEYS: &[&str] = &[
+    "tokenizer",
+    "weights",
+    "min_gram",
+    "max_gram",
+    "scoring",
+    "extra_tokens",
+];
 
 /// Ngram window used when `min_gram`/`max_gram` are not given.
 pub const DEFAULT_NGRAM_WINDOW: (usize, usize) = (2, 3);
@@ -722,6 +734,51 @@ impl FtsIndexAttachment {
             HashMap::default()
         };
 
+        // FTS5's ranking: WITH (scoring = 'fts5', extra_tokens = N). Its weights are read again
+        // as f64, as FTS5's bm25() reads them; `parse_field_weights` validated them above.
+        let scoring = match parameters.get(UncasedStr::new("scoring")) {
+            None => "bm25".to_string(),
+            Some(Value::Text(t)) => t
+                .to_string()
+                .trim_matches(|c| c == '\'' || c == '"')
+                .to_string(),
+            Some(_) => String::new(),
+        };
+        let fts5_scoring = match scoring.as_str() {
+            "bm25" => false,
+            "fts5" => true,
+            other => {
+                return Err(LimboError::ParseError(format!(
+                    "unsupported FTS scoring '{other}'. Supported scorings: bm25, fts5"
+                )))
+            }
+        };
+        let extra_tokens = match parameters.get(UncasedStr::new("extra_tokens")) {
+            None => 0,
+            Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) if *v >= 0 && fts5_scoring => {
+                u64::try_from(*v).expect("checked to be non-negative")
+            }
+            Some(_) => {
+                return Err(LimboError::ParseError(
+                    "FTS WITH parameter 'extra_tokens' must be a non-negative integer, with scoring = 'fts5'"
+                        .to_string(),
+                ))
+            }
+        };
+        let mut fts5_weights: HashMap<String, f64> = HashMap::default();
+        if fts5_scoring {
+            if let Some(Value::Text(t)) = parameters.get(UncasedStr::new("weights")) {
+                let text = t.to_string();
+                for part in text.trim_matches(|c| c == '\'' || c == '"').split(',') {
+                    if let Some((name, weight)) = part.split_once('=') {
+                        if let Ok(weight) = weight.trim().parse::<f64>() {
+                            fts5_weights.insert(name.trim().to_string(), weight);
+                        }
+                    }
+                }
+            }
+        }
+
         // Build Tantivy schema (no Directory or Index creation yet)
         let mut schema_builder = Schema::builder();
 
@@ -746,6 +803,15 @@ impl FtsIndexAttachment {
             let field = schema_builder.add_text_field(&col.name, opts);
             text_fields.push((col.clone(), field));
         }
+        let fts5 = fts5_scoring.then(|| fts5_bm25::Fts5Scoring {
+            fields: text_fields
+                .iter()
+                .map(|(col, field)| (*field, fts5_weights.get(&col.name).copied().unwrap_or(1.0)))
+                .collect(),
+            length_field: schema_builder
+                .add_u64_field(fts5_bm25::LENGTH_FIELD, tantivy::schema::FAST),
+            extra_tokens,
+        });
 
         let schema = schema_builder.build();
 
@@ -812,6 +878,7 @@ impl FtsIndexAttachment {
             patterns,
             field_weights,
             ngram_window,
+            fts5,
             shared: Arc::new(FtsShared::default()),
         })
     }
@@ -1000,6 +1067,44 @@ impl FtsHitStream {
 
 /// Cursor for executing FTS operations (queries, inserts, deletes).
 ///
+/// Register the custom tokenizers in a tokenizer manager.
+fn register_tokenizers_into(
+    tokenizers: &tantivy::tokenizer::TokenizerManager,
+    ngram_window: (usize, usize),
+) {
+    tokenizers.register("raw", RawTokenizer::default());
+    tokenizers.register("simple", SimpleTokenizer::default());
+    tokenizers.register("whitespace", WhitespaceTokenizer::default());
+    // Full n-grams for substring matching (not prefix-only). The window
+    // comes from the WITH clause `min_gram`/`max_gram` keys and was
+    // validated at CREATE INDEX time, so construction cannot fail here.
+    let (min_gram, max_gram) = ngram_window;
+    if let Ok(ngram) = NgramTokenizer::new(min_gram, max_gram, false) {
+        // Lowercase the n-grams so matching is case-insensitive, like the
+        // other tokenizers.
+        let analyzer = TextAnalyzer::builder(ngram)
+            .filter(tantivy::tokenizer::LowerCaser)
+            .build();
+        tokenizers.register("ngram", analyzer);
+    }
+}
+
+/// The analyzer a text field of this index is indexed with.
+fn index_analyzer(schema: &Schema, field: Field, ngram_window: (usize, usize)) -> TextAnalyzer {
+    let name = match schema.get_field_entry(field).field_type() {
+        tantivy::schema::FieldType::Str(options) => options
+            .get_indexing_options()
+            .map(|indexing| indexing.tokenizer().to_string()),
+        _ => None,
+    }
+    .unwrap_or_else(|| "default".to_string());
+    let tokenizers = tantivy::tokenizer::TokenizerManager::default();
+    register_tokenizers_into(&tokenizers, ngram_window);
+    tokenizers
+        .get(&name)
+        .expect("the index's tokenizer is registered")
+}
+
 /// A write cursor never opens a Tantivy `IndexWriter`: it buffers documents
 /// and builds one immutable segment per flush boundary through
 /// `SegmentWriter`, then publishes the segment by inserting registry and
@@ -1080,7 +1185,10 @@ pub struct FtsCursor {
     holds_writer_slot: bool,
 
     // Query iteration.
-    current_hits: Vec<(f32, DocAddress, i64)>,
+    current_hits: Vec<(f64, DocAddress, i64)>,
+    /// FTS5's ranking and the index's tokenizer, for `scoring = 'fts5'`.
+    fts5: Option<Arc<fts5_bm25::Fts5Scoring>>,
+    fts5_analyzer: Option<TextAnalyzer>,
     streaming_hits: Option<FtsHitStream>,
     hit_pos: usize,
     current_pattern: i64,
@@ -1143,6 +1251,14 @@ impl FtsCursor {
             opening_for_write: false,
             holds_writer_slot: false,
             current_hits: Vec::new(),
+            fts5: attachment.fts5.clone().map(Arc::new),
+            fts5_analyzer: attachment.fts5.as_ref().map(|fts5| {
+                index_analyzer(
+                    &attachment.schema,
+                    fts5.fields[0].0,
+                    attachment.ngram_window,
+                )
+            }),
             streaming_hits: None,
             hit_pos: 0,
             current_pattern: FTS_PATTERN_SCORE,
@@ -1234,22 +1350,7 @@ impl FtsCursor {
 
     /// Register custom tokenizers with a Tantivy index.
     fn register_tokenizers(&self, index: &Index) {
-        let tokenizers = index.tokenizers();
-        tokenizers.register("raw", RawTokenizer::default());
-        tokenizers.register("simple", SimpleTokenizer::default());
-        tokenizers.register("whitespace", WhitespaceTokenizer::default());
-        // Full n-grams for substring matching (not prefix-only). The window
-        // comes from the WITH clause `min_gram`/`max_gram` keys and was
-        // validated at CREATE INDEX time, so construction cannot fail here.
-        let (min_gram, max_gram) = self.ngram_window;
-        if let Ok(ngram) = NgramTokenizer::new(min_gram, max_gram, false) {
-            // Lowercase the n-grams so matching is case-insensitive, like the
-            // other tokenizers.
-            let analyzer = TextAnalyzer::builder(ngram)
-                .filter(tantivy::tokenizer::LowerCaser)
-                .build();
-            tokenizers.register("ngram", analyzer);
-        }
+        register_tokenizers_into(index.tokenizers(), self.ngram_window);
     }
 
     fn build_query_parser(&self, index: &Index) -> Arc<tantivy::query::QueryParser> {
@@ -2946,6 +3047,22 @@ impl IndexMethodCursor for FtsCursor {
             }
         }
 
+        if let (Some(fts5), Some(analyzer)) = (&self.fts5, &self.fts5_analyzer) {
+            // The row's length as FTS5 counts it: every token of every column.
+            let mut texts: Vec<String> = Vec::new();
+            for reg in &values[..values.len() - 1] {
+                match reg {
+                    Register::Value(Value::Text(t)) => texts.push(t.as_str().to_string()),
+                    Register::Value(Value::Null) => {}
+                    Register::Value(value) => texts.extend(value.cast_text()),
+                    _ => {}
+                }
+            }
+            let mut analyzer = analyzer.clone();
+            let length = fts5_bm25::token_count(&mut analyzer, texts.iter().map(String::as_str));
+            doc.add_u64(fts5.length_field, length);
+        }
+
         self.doc_buffer.push(BufferedDoc { rowid, doc });
         Ok(IOResult::Done(()))
     }
@@ -3079,6 +3196,40 @@ impl IndexMethodCursor for FtsCursor {
             query => query.to_string(),
         };
 
+        if let (Some(fts5), Some(analyzer)) = (&self.fts5, &self.fts5_analyzer) {
+            if query_str.len() > FTS_MAX_QUERY_BYTES {
+                return Err(LimboError::InternalError(format!(
+                    "FTS query is too long ({} bytes; the limit is {FTS_MAX_QUERY_BYTES})",
+                    query_str.len()
+                ))
+                .into());
+            }
+            let mut analyzer = analyzer.clone();
+            let clauses = fts5_bm25::parse_query(&query_str, &mut analyzer)?;
+            let deleted: HashMap<SegmentId, &BTreeSet<u32>> = self
+                .segments
+                .iter()
+                .map(|segment| (segment.id(), &segment.deleted))
+                .collect();
+            let mut hits = fts5_bm25::search(
+                searcher,
+                fts5,
+                &clauses,
+                &self.rowid_readers,
+                &deleted,
+                &self.shared.fts5_lengths,
+            )?;
+            // FTS5's order: the score, then the higher rowid first among ties.
+            hits.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.2.cmp(&a.2))
+            });
+            hits.truncate(bounded_query_limit(limit_raw, searcher.num_docs()));
+            self.current_hits = hits;
+            return Ok(IOResult::Done(!self.current_hits.is_empty()));
+        }
+
         let parser = self
             .cached_parser
             .as_deref()
@@ -3205,7 +3356,7 @@ impl IndexMethodCursor for FtsCursor {
                         LimboError::InternalError("FTS: rowid fast field missing value".into())
                     })?;
                     self.current_hits.push((
-                        score,
+                        f64::from(score),
                         DocAddress::new(segment_ord as u32, doc_id),
                         rowid,
                     ));
@@ -3242,7 +3393,7 @@ impl IndexMethodCursor for FtsCursor {
                 let rowid = rowid_reader.first(doc_addr.doc_id).ok_or_else(|| {
                     LimboError::InternalError("FTS: rowid fast field missing value".into())
                 })?;
-                self.current_hits.push((score, doc_addr, rowid));
+                self.current_hits.push((f64::from(score), doc_addr, rowid));
             }
         }
 
@@ -3295,9 +3446,12 @@ impl IndexMethodCursor for FtsCursor {
             | FTS_PATTERN_COMBINED_ORDERED_LIMIT => {
                 // For fts_score and combined patterns, return the actual score
                 let score = if let Some(stream) = &self.streaming_hits {
-                    stream.current.map(|(score, _)| score).ok_or_else(|| {
-                        LimboError::InternalError("FTS: query_column out of bounds".into())
-                    })?
+                    stream
+                        .current
+                        .map(|(score, _)| f64::from(score))
+                        .ok_or_else(|| {
+                            LimboError::InternalError("FTS: query_column out of bounds".into())
+                        })?
                 } else {
                     self.current_hits
                         .get(self.hit_pos)
@@ -3306,14 +3460,14 @@ impl IndexMethodCursor for FtsCursor {
                             LimboError::InternalError("FTS: query_column out of bounds".into())
                         })?
                 };
-                Ok(IOResult::Done(Value::from_f64(score as f64)))
+                Ok(IOResult::Done(Value::from_f64(score)))
             }
             _ => {
                 // Unknown pattern - return score as default
                 let (score, _, _) = self.current_hits.get(self.hit_pos).ok_or_else(|| {
                     LimboError::InternalError("FTS: query_column out of bounds".into())
                 })?;
-                Ok(IOResult::Done(Value::from_f64(*score as f64)))
+                Ok(IOResult::Done(Value::from_f64(*score)))
             }
         }
     }
