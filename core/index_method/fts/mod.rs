@@ -62,6 +62,7 @@ use tantivy::{
 use turso_parser::ast::{Select, SortOrder};
 use uncased::UncasedStr;
 
+mod conjunction;
 mod directory;
 mod format;
 mod fts5_bm25;
@@ -649,19 +650,33 @@ impl FtsView {
     /// `TopDocs::order_by_score` returns, with one threshold across segments. Tantivy's collector
     /// starts each segment from no threshold, so each of hundreds of small segments scored its
     /// first `k` matches and every match above its own `k`-th. A weight prunes with block-max
-    /// WAND for one term or a union of terms (`Weight::for_each_pruning`); an intersection
-    /// scores each of its matches, and only the heap is spared.
-    fn top_k(&self, query: &dyn Query, k: usize) -> tantivy::Result<Vec<(f32, DocAddress)>> {
-        let weight = query.weight(self.scoring(true))?;
+    /// WAND for one term or a union of terms (`Weight::for_each_pruning`). An intersection that
+    /// `conjunction` describes skips the blocks that can't beat the threshold (conjunction.rs);
+    /// any other one scores each of its matches.
+    fn top_k(
+        &self,
+        query: &dyn Query,
+        k: usize,
+        conjunction: Option<&conjunction::Conjunction>,
+    ) -> tantivy::Result<Vec<(f32, DocAddress)>> {
+        let statistics = conjunction::Statistics::new(self);
+        let weight = query.weight(EnableScoring::enabled_from_statistics_provider(
+            &statistics,
+            &self.anchor,
+        ))?;
+        let pruned = conjunction
+            .map(|conjunction| conjunction.prepare(&statistics, self.anchor.schema()))
+            .transpose()?;
         // The worst kept hit on top.
         let mut kept: BinaryHeap<Ranked> = BinaryHeap::with_capacity(k + 1);
         let mut threshold = f32::MIN;
         for (segment_ord, reader) in self.readers.iter().enumerate() {
             let alive = reader.alive_bitset();
             let segment_ord = segment_ord as u32;
-            // Tantivy calls back only above the threshold, and documents come in address
-            // order: a later document that ties the `k`-th score ranks after it.
-            weight.for_each_pruning(threshold, reader, &mut |doc, score| {
+            let from = threshold;
+            // Called back only above the threshold, and documents come in address order: a
+            // later document that ties the `k`-th score ranks after it.
+            let mut collect = |doc: tantivy::DocId, score: f32| {
                 if alive.is_some_and(|alive| alive.is_deleted(doc)) {
                     return threshold;
                 }
@@ -673,7 +688,13 @@ impl FtsView {
                     threshold = kept.peek().map_or(threshold, |worst| worst.0);
                 }
                 threshold
-            })?;
+            };
+            match &pruned {
+                Some(pruned) => {
+                    pruned.for_each_pruning(weight.as_ref(), reader, from, &mut collect)?
+                }
+                None => weight.for_each_pruning(from, reader, &mut collect)?,
+            }
         }
         Ok(kept
             .into_sorted_vec()
@@ -4682,13 +4703,16 @@ impl IndexMethodCursor for FtsCursor {
             return Err(LimboError::InternalError(format!("FTS parse error: {error:?}")).into());
         }
         let query = unwrap_single_clause(query);
-        // `+(a:w b:w)` inside an AND seeks each field instead of buffering a window (sum_union.rs).
         // The query parsed again without field boosts shows which parts are bare terms.
-        let query = if sum_union::has_candidate(query.as_ref()) {
-            let (plain, _) = parse(&self.query_parsers().1);
-            sum_union::rewrite(query, unwrap_single_clause(plain).as_ref())
-        } else {
-            query
+        let plain = (sum_union::has_candidate(query.as_ref())
+            || conjunction::has_candidate(query.as_ref()))
+        .then(|| unwrap_single_clause(parse(&self.query_parsers().1).0));
+        // `+(a:w b:w)` inside an AND seeks each field instead of buffering a window (sum_union.rs).
+        let query = match &plain {
+            Some(plain) if sum_union::has_candidate(query.as_ref()) => {
+                sum_union::rewrite(query, plain.as_ref())
+            }
+            _ => query,
         };
 
         // TopDocs keeps a heap proportional to its limit. Cap that heap at the
@@ -4774,8 +4798,13 @@ impl IndexMethodCursor for FtsCursor {
             return Ok(IOResult::Done(!self.current_hits.is_empty()));
         }
 
+        // An AND of terms and unions of terms skips the blocks that can't make the top
+        // (conjunction.rs).
+        let conjunction = plain.as_ref().and_then(|plain| {
+            conjunction::Conjunction::of(query.as_ref(), plain.as_ref(), &self.field_boosts)
+        });
         let top_docs = searcher
-            .top_k(query.as_ref(), limit)
+            .top_k(query.as_ref(), limit, conjunction.as_ref())
             .map_err(|e| LimboError::InternalError(format!("FTS search error: {e}")))?;
 
         // Group results by segment for efficient fast field access.
