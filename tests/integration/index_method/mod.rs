@@ -7148,3 +7148,64 @@ fn test_fts_new_segment_opens_only_itself(tmp_db: TempDatabase) {
     );
     assert_eq!(opens(), before);
 }
+
+/// `ORDER BY score DESC LIMIT k` keeps one pruning threshold across segments, and skips the
+/// documents deleted since a segment was written: its rows are the first `k` of every match
+/// ordered by score, for one word (a union of two fields), a union of words and an intersection.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_top_k_across_segments_is_the_top_of_every_match(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX docs_fts ON docs USING fts(title, body) WITH (weights = 'title=2.0,body=1.0')",
+    )
+    .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    // One segment per statement, with the best matches spread over them.
+    for id in 0..40 {
+        let title = "alpha ".repeat(id % 3);
+        let mut body = "alpha ".repeat(id % 5 + 1);
+        if id % 2 == 0 {
+            body.push_str("beta ");
+        }
+        body.push_str(&"filler ".repeat(id % 7));
+        conn.execute(format!(
+            "INSERT INTO docs VALUES ({id}, '{title}', '{body}')"
+        ))
+        .unwrap();
+    }
+    // Deleted after their segments were written: tombstones, among the best matches.
+    conn.execute("DELETE FROM docs WHERE id IN (4, 14, 29)")
+        .unwrap();
+    for query in ["+(title:alpha body:alpha)", "alpha OR beta", "+alpha +beta"] {
+        let ranked = |limit: &str| {
+            limbo_exec_rows(
+                &conn,
+                &format!(
+                    "SELECT id, fts_score(title, body, '{query}') AS score FROM docs \
+                     WHERE fts_match(title, body, '{query}') ORDER BY score DESC{limit}"
+                ),
+            )
+        };
+        let every = ranked("");
+        let scores: HashMap<_, _> = every
+            .iter()
+            .map(|row| (format!("{:?}", row[0]), format!("{:?}", row[1])))
+            .collect();
+        for k in [1, 3, 7] {
+            let top = ranked(&format!(" LIMIT {k}"));
+            assert_eq!(top.len(), k, "{query} LIMIT {k}");
+            for (rank, row) in top.iter().enumerate() {
+                let score = format!("{:?}", row[1]);
+                assert_eq!(score, format!("{:?}", every[rank][1]), "{query} LIMIT {k}");
+                assert_eq!(
+                    scores.get(&format!("{:?}", row[0])),
+                    Some(&score),
+                    "{query}"
+                );
+            }
+        }
+    }
+}

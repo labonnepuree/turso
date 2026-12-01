@@ -37,19 +37,20 @@ use crate::{
 };
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::path::PathBuf;
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tantivy::{
-    collector::Collector,
     directory::{OwnedBytes, RamDirectory},
     fastfield::Column,
     index::SegmentId,
     indexer::{AddOperation, SegmentWriter},
-    query::{Bm25StatisticsProvider, EnableScoring, Query, QueryParser, Scorer},
+    query::{
+        Bm25StatisticsProvider, BooleanQuery, EnableScoring, Occur, Query, QueryParser, Scorer,
+    },
     schema::{Field, IndexRecordOption, Schema},
     tokenizer::{
         NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer, TokenStream, TokenizerManager,
@@ -611,13 +612,98 @@ impl FtsView {
     }
 
     /// `Searcher::search` over this view's segments.
-    fn search<C: Collector>(&self, query: &dyn Query, collector: &C) -> tantivy::Result<C::Fruit> {
+    #[cfg(test)]
+    fn search<C: tantivy::collector::Collector>(
+        &self,
+        query: &dyn Query,
+        collector: &C,
+    ) -> tantivy::Result<C::Fruit> {
         let weight = query.weight(self.scoring(collector.requires_scoring()))?;
         let mut fruits = Vec::with_capacity(self.readers.len());
         for (segment_ord, reader) in self.readers.iter().enumerate() {
             fruits.push(collector.collect_segment(weight.as_ref(), segment_ord as u32, reader)?);
         }
         collector.merge_fruits(fruits)
+    }
+}
+
+impl FtsView {
+    /// The `k` best live documents by score, best first, ties in document order: what
+    /// `TopDocs::order_by_score` returns, with one threshold across segments. Tantivy's collector
+    /// starts each segment from no threshold, so each of hundreds of small segments scored its
+    /// first `k` matches and every match above its own `k`-th. A weight prunes with block-max
+    /// WAND for one term or a union of terms (`Weight::for_each_pruning`); an intersection
+    /// scores each of its matches, and only the heap is spared.
+    fn top_k(&self, query: &dyn Query, k: usize) -> tantivy::Result<Vec<(f32, DocAddress)>> {
+        let weight = query.weight(self.scoring(true))?;
+        // The worst kept hit on top.
+        let mut kept: BinaryHeap<Ranked> = BinaryHeap::with_capacity(k + 1);
+        let mut threshold = f32::MIN;
+        for (segment_ord, reader) in self.readers.iter().enumerate() {
+            let alive = reader.alive_bitset();
+            let segment_ord = segment_ord as u32;
+            // Tantivy calls back only above the threshold, and documents come in address
+            // order: a later document that ties the `k`-th score ranks after it.
+            weight.for_each_pruning(threshold, reader, &mut |doc, score| {
+                if alive.is_some_and(|alive| alive.is_deleted(doc)) {
+                    return threshold;
+                }
+                kept.push(Ranked(score, DocAddress::new(segment_ord, doc)));
+                if kept.len() > k {
+                    kept.pop();
+                }
+                if kept.len() == k {
+                    threshold = kept.peek().map_or(threshold, |worst| worst.0);
+                }
+                threshold
+            })?;
+        }
+        Ok(kept
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Ranked(score, address)| (score, address))
+            .collect())
+    }
+}
+
+/// A hit ordered worst first: a lower score, then a later address.
+struct Ranked(f32, DocAddress);
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.0.total_cmp(&self.0).then_with(|| {
+            (self.1.segment_ord, self.1.doc_id).cmp(&(other.1.segment_ord, other.1.doc_id))
+        })
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Ranked {}
+
+/// `+(prose:w run:w)` as `(prose:w run:w)`: a boolean query of one required or optional clause
+/// matches and scores as that clause. Tantivy hides the clause behind it from pruning, since
+/// `BooleanWeight::for_each_pruning` runs block-max WAND only on a union of terms at its own level.
+fn unwrap_single_clause(query: Box<dyn Query>) -> Box<dyn Query> {
+    let inner = query
+        .downcast_ref::<BooleanQuery>()
+        .and_then(|boolean| match boolean.clauses() {
+            [(Occur::Must | Occur::Should, clause)] => Some(clause.box_clone()),
+            _ => None,
+        });
+    match inner {
+        Some(inner) => unwrap_single_clause(inner),
+        None => query,
     }
 }
 
@@ -3932,11 +4018,12 @@ impl IndexMethodCursor for FtsCursor {
         if let Some(error) = parse_errors.first() {
             return Err(LimboError::InternalError(format!("FTS parse error: {error:?}")).into());
         }
+        let query = unwrap_single_clause(query);
         // `+(a:w b:w)` inside an AND seeks each field instead of buffering a window (sum_union.rs).
         // The query parsed again without field boosts shows which parts are bare terms.
         let query = if sum_union::has_candidate(query.as_ref()) {
             let (plain, _) = self.query_parsers().1.parse_query_lenient(&query_str);
-            sum_union::rewrite(query, plain.as_ref())
+            sum_union::rewrite(query, unwrap_single_clause(plain).as_ref())
         } else {
             query
         };
@@ -4025,10 +4112,7 @@ impl IndexMethodCursor for FtsCursor {
         }
 
         let top_docs = searcher
-            .search(
-                query.as_ref(),
-                &tantivy::collector::TopDocs::with_limit(limit).order_by_score(),
-            )
+            .top_k(query.as_ref(), limit)
             .map_err(|e| LimboError::InternalError(format!("FTS search error: {e}")))?;
 
         // Group results by segment for efficient fast field access.
