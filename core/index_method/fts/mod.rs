@@ -65,6 +65,11 @@ mod format;
 mod fts5_bm25;
 mod rows;
 mod sum_union;
+mod unicode61;
+mod unicode61_tables;
+
+#[cfg(feature = "test_helper")]
+pub use unicode61::unicode61_tokens_for_test;
 
 use directory::{BuildDirectory, SnapshotDirectory};
 use format::{
@@ -632,6 +637,8 @@ pub struct FtsIndexAttachment {
     ngram_window: (usize, usize),
     /// FTS5's ranking, from the WITH clause `scoring = 'fts5'` (fts5_bm25.rs).
     fts5: Option<fts5_bm25::Fts5Scoring>,
+    /// FTS5's `remove_diacritics` for the `unicode61` tokenizer, from the WITH clause.
+    remove_diacritics: u8,
     shared: Arc<FtsShared>,
 }
 
@@ -642,6 +649,7 @@ pub const SUPPORTED_TOKENIZERS: &[&str] = &[
     "simple",     // Basic whitespace/punctuation split
     "whitespace", // Split on whitespace only
     "ngram",      // N-gram tokenizer (2-3 chars by default)
+    "unicode61",  // SQLite FTS5's unicode61, with its remove_diacritics option
 ];
 
 /// Supported keys in the WITH clause of an FTS index
@@ -652,10 +660,14 @@ pub const SUPPORTED_WITH_KEYS: &[&str] = &[
     "max_gram",
     "scoring",
     "extra_tokens",
+    "remove_diacritics",
 ];
 
 /// Ngram window used when `min_gram`/`max_gram` are not given.
 pub const DEFAULT_NGRAM_WINDOW: (usize, usize) = (2, 3);
+
+/// `remove_diacritics` when not given: FTS5's default for `unicode61`.
+pub const DEFAULT_REMOVE_DIACRITICS: u8 = 1;
 
 impl FtsIndexAttachment {
     #[aristo::intent(
@@ -797,6 +809,21 @@ impl FtsIndexAttachment {
             cfg.columns[..text_count].iter().map(|c| c.name.as_str()),
             fts5_scoring,
         )?;
+        // FTS5's option of the unicode61 tokenizer:
+        // WITH (tokenizer = 'unicode61', remove_diacritics = 2)
+        let remove_diacritics = match parameters.get(UncasedStr::new("remove_diacritics")) {
+            None => DEFAULT_REMOVE_DIACRITICS,
+            Some(Value::Numeric(crate::numeric::Numeric::Integer(v)))
+                if (0..=2).contains(v) && tokenizer_name == "unicode61" =>
+            {
+                u8::try_from(*v).expect("checked to be 0, 1 or 2")
+            }
+            Some(_) => {
+                return Err(LimboError::ParseError(format!(
+                    "FTS WITH parameter 'remove_diacritics' must be 0, 1 or 2 and requires tokenizer = 'unicode61', got tokenizer = '{tokenizer_name}'"
+                )))
+            }
+        };
 
         // Parse field weights from WITH clause: weights='body=2.0,title=1.0'
         let field_weights = if let Some(weights_value) = parameters.get(UncasedStr::new("weights"))
@@ -930,6 +957,7 @@ impl FtsIndexAttachment {
             field_weights,
             ngram_window,
             fts5,
+            remove_diacritics,
             shared: Arc::new(FtsShared::default()),
         })
     }
@@ -1148,6 +1176,7 @@ impl FtsHitStream {
 fn register_tokenizers_into(
     tokenizers: &tantivy::tokenizer::TokenizerManager,
     ngram_window: (usize, usize),
+    remove_diacritics: u8,
 ) {
     tokenizers.register("raw", RawTokenizer::default());
     tokenizers.register("simple", SimpleTokenizer::default());
@@ -1164,10 +1193,19 @@ fn register_tokenizers_into(
             .build();
         tokenizers.register("ngram", analyzer);
     }
+    tokenizers.register(
+        "unicode61",
+        unicode61::Unicode61Tokenizer::new(remove_diacritics),
+    );
 }
 
 /// The analyzer a text field of this index is indexed with.
-fn index_analyzer(schema: &Schema, field: Field, ngram_window: (usize, usize)) -> TextAnalyzer {
+fn index_analyzer(
+    schema: &Schema,
+    field: Field,
+    ngram_window: (usize, usize),
+    remove_diacritics: u8,
+) -> TextAnalyzer {
     let name = match schema.get_field_entry(field).field_type() {
         tantivy::schema::FieldType::Str(options) => options
             .get_indexing_options()
@@ -1176,7 +1214,7 @@ fn index_analyzer(schema: &Schema, field: Field, ngram_window: (usize, usize)) -
     }
     .unwrap_or_else(|| "default".to_string());
     let tokenizers = tantivy::tokenizer::TokenizerManager::default();
-    register_tokenizers_into(&tokenizers, ngram_window);
+    register_tokenizers_into(&tokenizers, ngram_window, remove_diacritics);
     tokenizers
         .get(&name)
         .expect("the index's tokenizer is registered")
@@ -1197,6 +1235,8 @@ pub struct FtsCursor {
     identity_lo_field: Field,
     /// (min_gram, max_gram) window for the ngram tokenizer
     ngram_window: (usize, usize),
+    /// `remove_diacritics` for the unicode61 tokenizer
+    remove_diacritics: u8,
     text_fields: Vec<(IndexColumn, Field)>,
     /// The user-visible index name, for error messages.
     index_name: String,
@@ -1295,6 +1335,7 @@ impl FtsCursor {
             identity_hi_field: attachment.identity_hi_field,
             identity_lo_field: attachment.identity_lo_field,
             ngram_window: attachment.ngram_window,
+            remove_diacritics: attachment.remove_diacritics,
             text_fields,
             index_name: attachment.cfg.index_name.clone(),
             store,
@@ -1336,6 +1377,7 @@ impl FtsCursor {
                     &attachment.schema,
                     fts5.fields[0].0,
                     attachment.ngram_window,
+                    attachment.remove_diacritics,
                 )
             }),
             streaming_hits: None,
@@ -1429,7 +1471,11 @@ impl FtsCursor {
 
     /// Register custom tokenizers with a Tantivy index.
     fn register_tokenizers(&self, index: &Index) {
-        register_tokenizers_into(index.tokenizers(), self.ngram_window);
+        register_tokenizers_into(
+            index.tokenizers(),
+            self.ngram_window,
+            self.remove_diacritics,
+        );
     }
 
     fn build_query_parser(&self, index: &Index) -> Arc<tantivy::query::QueryParser> {
