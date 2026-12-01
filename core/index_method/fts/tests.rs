@@ -238,7 +238,7 @@ fn segment_build_round_trips_through_synthesized_snapshot() {
     cursor.segments = vec![segment];
     cursor.snapshot_loaded = true;
     cursor.ensure_searcher().unwrap();
-    let searcher = cursor.searcher.as_ref().unwrap();
+    let searcher = cursor.view.as_deref().unwrap();
     assert_eq!(searcher.num_docs(), 3);
 
     let parser = cursor.cached_parser.as_ref().unwrap();
@@ -285,7 +285,7 @@ fn merged_segment_files_can_be_rekeyed_to_a_minted_id() {
     cursor.segments = vec![rekeyed];
     cursor.snapshot_loaded = true;
     cursor.ensure_searcher().unwrap();
-    let searcher = cursor.searcher.as_ref().unwrap();
+    let searcher = cursor.view.as_deref().unwrap();
     let (query, _) = cursor
         .cached_parser
         .as_ref()
@@ -329,7 +329,7 @@ fn tombstoned_docs_are_invisible_at_the_reader_level() {
     cursor.segments = vec![segment];
     cursor.snapshot_loaded = true;
     cursor.ensure_searcher().unwrap();
-    let searcher = cursor.searcher.as_ref().unwrap();
+    let searcher = cursor.view.as_deref().unwrap();
     assert_eq!(searcher.num_docs(), 2);
     let parser = cursor.cached_parser.as_ref().unwrap();
     let (query, _) = parser.parse_query_lenient("hello");
@@ -409,7 +409,7 @@ fn segment_load_reads_the_identities_the_build_wrote() {
     let mut cursor = FtsCursor::new(&attachment);
     cursor.segments = vec![segment];
     cursor.ensure_searcher().unwrap();
-    let reader = &cursor.searcher.as_ref().unwrap().segment_readers()[0];
+    let reader = &cursor.view.as_deref().unwrap().segment_readers()[0];
     let hi = reader.fast_fields().u64(IDENTITY_HI_FIELD).unwrap();
     let lo = reader.fast_fields().u64(IDENTITY_LO_FIELD).unwrap();
     for (position, identity) in written.iter().enumerate() {
@@ -556,22 +556,16 @@ fn merge_keeps_document_identities_and_retires_only_dropped_tombstones() {
 }
 
 #[test]
-fn snapshots_with_different_segment_sets_do_not_share_searchers() {
+fn segments_opened_with_other_tombstones_are_not_shared() {
     let attachment = test_attachment();
     let (segment_a, _) = build_and_load_segment(&attachment, &[(1, "alpha")]);
     let (segment_b, _) = build_and_load_segment(&attachment, &[(2, "beta")]);
-
-    let key_a = searcher_key(std::slice::from_ref(&segment_a));
-    let key_ab = searcher_key(&[segment_a.clone(), segment_b]);
-    assert_ne!(key_a, key_ab);
+    assert_ne!(open_segment_key(&segment_a), open_segment_key(&segment_b));
 
     // Tombstone state is part of the identity.
     let mut tombstoned = segment_a.clone();
     tombstoned.deleted.insert(0);
-    assert_ne!(
-        searcher_key(std::slice::from_ref(&segment_a)),
-        searcher_key(std::slice::from_ref(&tombstoned))
-    );
+    assert_ne!(open_segment_key(&segment_a), open_segment_key(&tombstoned));
 }
 
 #[test]
@@ -616,7 +610,15 @@ fn query_rowid_readers_follow_cached_searcher_order_and_snapshot() {
     let mut cached = FtsCursor::new(&attachment);
     cached.segments = vec![second, first];
     cached.ensure_searcher().unwrap();
-    assert!(Arc::ptr_eq(&original.rowid_readers, &cached.rowid_readers));
+    // The same segments in another order share each opened segment.
+    let shared = |a: &FtsCursor, b: &FtsCursor| {
+        let (a, b) = (a.view.as_deref().unwrap(), b.view.as_deref().unwrap());
+        b.open
+            .iter()
+            .filter(|open| a.open.iter().any(|other| Arc::ptr_eq(open, other)))
+            .count()
+    };
+    assert_eq!(shared(&original, &cached), 2);
 
     for cursor in [&mut original, &mut cached] {
         for pattern in [FTS_PATTERN_MATCH, FTS_PATTERN_COMBINED] {
@@ -658,7 +660,7 @@ fn query_rowid_readers_follow_cached_searcher_order_and_snapshot() {
     assert!(cached.rowid_readers.is_empty());
     let deleted = query_hits(&mut cached, FTS_PATTERN_COMBINED_ORDERED_LIMIT, "alpha", 1);
     assert_eq!(deleted[0].0, 400);
-    assert!(!Arc::ptr_eq(&original.rowid_readers, &cached.rowid_readers));
+    assert_eq!(shared(&original, &cached), 1);
     assert_eq!(
         query_hits(&mut original, FTS_PATTERN_COMBINED_ORDERED, "alpha", -1),
         ranked

@@ -44,18 +44,19 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tantivy::{
+    collector::Collector,
     directory::{OwnedBytes, RamDirectory},
     fastfield::Column,
     index::SegmentId,
     indexer::{AddOperation, SegmentWriter},
-    query::{EnableScoring, Query, Scorer},
+    query::{Bm25StatisticsProvider, EnableScoring, Query, QueryParser, Scorer},
     schema::{Field, IndexRecordOption, Schema},
     tokenizer::{
-        NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer, TokenStream,
+        NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer, TokenStream, TokenizerManager,
         WhitespaceTokenizer,
     },
-    DocAddress, DocSet, Index, IndexReader, IndexSettings, Searcher, SegmentReader,
-    TantivyDocument, Term, TERMINATED,
+    DocAddress, DocSet, Index, IndexSettings, Searcher, SegmentReader, TantivyDocument, Term,
+    TERMINATED,
 };
 use turso_parser::ast::{Select, SortOrder};
 use uncased::UncasedStr;
@@ -162,7 +163,9 @@ const FTS_MAX_QUERY_NESTING: usize = 64;
 /// Maximum assembled searchers retained per FTS attachment. Entries are
 /// keyed by the visible segment set (plus per-segment tombstone state), so
 /// any snapshot seeing the same set shares one entry.
-const FTS_MAX_CACHED_SEARCHERS: usize = 4;
+/// Opened segments kept for reuse beyond the current view's own: room for
+/// another snapshot's set and the segments a merge just replaced.
+const FTS_SPARE_OPEN_SEGMENTS: usize = 16;
 
 /// Aggregate resident byte budget for the shared per-segment cache.
 ///
@@ -457,10 +460,13 @@ struct FtsWriterSlot {
 struct FtsRuntimeStats {
     /// Immutable segments built by this attachment (one per flush boundary).
     segment_builds: AtomicUsize,
-    /// Searcher-cache lookups / hits / misses.
+    /// Views assembled / assembled from opened segments alone / that opened
+    /// at least one segment.
     read_cache_lookups: AtomicUsize,
     read_cache_hits: AtomicUsize,
     read_cache_misses: AtomicUsize,
+    /// Segments opened for search (`open_segment`).
+    segment_opens: AtomicUsize,
     /// Segments whose chunks were loaded from backing storage (byte-cache
     /// misses).
     segment_loads: AtomicUsize,
@@ -514,59 +520,131 @@ impl SegmentByteCache {
     }
 }
 
-/// Cache identity of one assembled searcher: the visible segment set with
-/// each segment's tombstone state. Exact comparison — a wrong reuse would
+/// Cache identity of one opened segment: its id, its size and its
+/// tombstones at the snapshot. Exact comparison — a wrong reuse would
 /// silently produce wrong query results.
-type SearcherKey = Vec<(SegmentId, u32, BTreeSet<u32>)>;
+type OpenSegmentKey = (SegmentId, u32, BTreeSet<u32>);
 
-fn searcher_key(segments: &[LoadedSegment]) -> SearcherKey {
-    let mut key: SearcherKey = segments
-        .iter()
-        .map(|segment| {
-            (
-                segment.id(),
-                segment.descriptor.max_doc,
-                segment.deleted.clone(),
-            )
-        })
-        .collect();
-    key.sort_by_key(|(id, _, _)| id.uuid_string());
-    key
+fn open_segment_key(segment: &LoadedSegment) -> OpenSegmentKey {
+    (
+        segment.id(),
+        segment.descriptor.max_doc,
+        segment.deleted.clone(),
+    )
 }
 
-struct SearcherCacheEntry {
-    key: SearcherKey,
-    index: Index,
-    reader: IndexReader,
-    parser: Arc<tantivy::query::QueryParser>,
-    rowid_readers: Arc<[Column<i64>]>,
+/// One segment opened for search. Every view that holds the segment
+/// unchanged shares it, so a new segment in the set costs only its own open:
+/// Tantivy's reader reopens every segment of the index on each reload.
+struct OpenSegment {
+    /// The segment of the one-segment index it was opened from. A merge
+    /// reads its inputs from it, tombstones applied.
+    segment: tantivy::Segment,
+    reader: SegmentReader,
+    rowids: Column<i64>,
 }
 
 #[derive(Default)]
-struct SearcherCache {
-    /// Least recently used first.
-    entries: Vec<SearcherCacheEntry>,
+struct OpenSegmentCache {
+    /// Each entry with the tick of its last use.
+    entries: HashMap<OpenSegmentKey, (Arc<OpenSegment>, u64)>,
+    tick: u64,
 }
 
-impl SearcherCache {
-    fn get(&mut self, key: &SearcherKey) -> Option<&SearcherCacheEntry> {
-        let position = self.entries.iter().position(|entry| &entry.key == key)?;
-        let entry = self.entries.remove(position);
-        self.entries.push(entry);
-        self.entries.last()
+impl OpenSegmentCache {
+    fn get(&mut self, key: &OpenSegmentKey) -> Option<Arc<OpenSegment>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.entries.get_mut(key).map(|(open, used)| {
+            *used = tick;
+            Arc::clone(open)
+        })
     }
 
-    fn put(&mut self, entry: SearcherCacheEntry) {
-        self.entries.retain(|existing| existing.key != entry.key);
-        self.entries.push(entry);
-        while self.entries.len() > FTS_MAX_CACHED_SEARCHERS {
-            self.entries.remove(0);
+    /// Keeps the `keep` most recently used entries. Each view uses all its
+    /// segments, so twice a view's size keeps it and one other snapshot's,
+    /// and drops what merges replaced, whose bytes it would hold.
+    fn put(&mut self, key: OpenSegmentKey, open: Arc<OpenSegment>, keep: usize) {
+        self.tick += 1;
+        self.entries.insert(key, (open, self.tick));
+        if self.entries.len() > keep {
+            let mut ticks: Vec<u64> = self.entries.values().map(|(_, used)| *used).collect();
+            ticks.sort_unstable();
+            let floor = ticks[ticks.len() - keep];
+            self.entries.retain(|_, (_, used)| *used >= floor);
         }
     }
 
     fn purge_segments(&mut self, ids: &[SegmentId]) {
-        self.entries
-            .retain(|entry| !entry.key.iter().any(|(id, _, _)| ids.contains(id)));
+        self.entries.retain(|(id, _, _), _| !ids.contains(id));
+    }
+}
+
+/// The searcher over one snapshot's segments: each segment's reader from the
+/// shared cache, and Tantivy's statistics over all of them. `anchor` is an
+/// empty searcher of the same schema: a weight reads the schema from it and
+/// its statistics from the view.
+struct FtsView {
+    open: Vec<Arc<OpenSegment>>,
+    readers: Vec<SegmentReader>,
+    anchor: Searcher,
+}
+
+impl FtsView {
+    fn segment_readers(&self) -> &[SegmentReader] {
+        &self.readers
+    }
+
+    fn num_docs(&self) -> u64 {
+        self.readers
+            .iter()
+            .map(|reader| u64::from(reader.num_docs()))
+            .sum()
+    }
+
+    fn scoring(&self, enabled: bool) -> EnableScoring<'_> {
+        if enabled {
+            EnableScoring::enabled_from_statistics_provider(self, &self.anchor)
+        } else {
+            EnableScoring::disabled_from_searcher(&self.anchor)
+        }
+    }
+
+    /// `Searcher::search` over this view's segments.
+    fn search<C: Collector>(&self, query: &dyn Query, collector: &C) -> tantivy::Result<C::Fruit> {
+        let weight = query.weight(self.scoring(collector.requires_scoring()))?;
+        let mut fruits = Vec::with_capacity(self.readers.len());
+        for (segment_ord, reader) in self.readers.iter().enumerate() {
+            fruits.push(collector.collect_segment(weight.as_ref(), segment_ord as u32, reader)?);
+        }
+        collector.merge_fruits(fruits)
+    }
+}
+
+/// The statistics `Searcher` gives a weight, over the view's segments.
+impl Bm25StatisticsProvider for FtsView {
+    fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
+        let mut total = 0u64;
+        for reader in &self.readers {
+            total += reader.inverted_index(field)?.total_num_tokens();
+        }
+        Ok(total)
+    }
+
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        Ok(self
+            .readers
+            .iter()
+            .map(|reader| u64::from(reader.max_doc()))
+            .sum())
+    }
+
+    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
+        let mut total = 0u64;
+        for reader in &self.readers {
+            total += u64::from(reader.inverted_index(term.field())?.doc_freq(term)?);
+        }
+        Ok(total)
     }
 }
 
@@ -574,7 +652,12 @@ impl SearcherCache {
 #[derive(Default)]
 struct FtsShared {
     segment_bytes: Mutex<SegmentByteCache>,
-    searchers: Mutex<SearcherCache>,
+    open_segments: Mutex<OpenSegmentCache>,
+    /// The query parser with the index's boosts, and the one without them,
+    /// built once: they depend only on the attachment's configuration.
+    parsers: Mutex<Option<(Arc<QueryParser>, Arc<QueryParser>)>>,
+    /// An empty searcher of the attachment's schema, for `FtsView::anchor`.
+    anchor: Mutex<Option<Searcher>>,
     /// The one cursor currently allowed to flush this index per connection.
     writer_slot: Mutex<Option<FtsWriterSlot>>,
     /// Throwaway index used only to mint `SegmentMeta` values for
@@ -1314,10 +1397,8 @@ pub struct FtsCursor {
     probe_only: bool,
 
     // Assembled Tantivy view.
-    index: Option<Index>,
-    reader: Option<IndexReader>,
-    searcher: Option<Searcher>,
-    cached_parser: Option<Arc<tantivy::query::QueryParser>>,
+    view: Option<Arc<FtsView>>,
+    cached_parser: Option<Arc<QueryParser>>,
     rowid_readers: Arc<[Column<i64>]>,
 
     // Write buffers.
@@ -1395,9 +1476,7 @@ impl FtsCursor {
             scan_tombs: HashSet::default(),
             scan_data: HashMap::default(),
             probe_only: false,
-            index: None,
-            reader: None,
-            searcher: None,
+            view: None,
             cached_parser: None,
             rowid_readers: Arc::default(),
             doc_buffer: Vec::new(),
@@ -1518,99 +1597,134 @@ impl FtsCursor {
         );
     }
 
-    fn build_query_parser(&self, index: &Index) -> Arc<tantivy::query::QueryParser> {
-        let mut parser = tantivy::query::QueryParser::for_index(index, self.default_fields.clone());
-        for &(field, boost) in &self.field_boosts {
-            parser.set_field_boost(field, boost);
+    /// The query parser with the index's boosts and the one without them,
+    /// built once per attachment.
+    fn query_parsers(&self) -> (Arc<QueryParser>, Arc<QueryParser>) {
+        let mut parsers = self.shared.parsers.lock();
+        if let Some(parsers) = parsers.as_ref() {
+            return parsers.clone();
         }
-        Arc::new(parser)
+        let tokenizers = TokenizerManager::default();
+        register_tokenizers_into(&tokenizers, self.ngram_window, self.remove_diacritics);
+        let plain = QueryParser::new(self.schema.clone(), self.default_fields.clone(), tokenizers);
+        let mut boosted = plain.clone();
+        for &(field, boost) in &self.field_boosts {
+            boosted.set_field_boost(field, boost);
+        }
+        let built = (Arc::new(boosted), Arc::new(plain));
+        *parsers = Some(built.clone());
+        built
     }
 
-    /// Assemble the Tantivy view (index, reader, searcher, parser) over the
-    /// cursor's in-memory segment set, consulting the shared searcher cache
-    /// first. Pure CPU work — every byte is already resident.
+    /// An empty searcher of the attachment's schema (`FtsView::anchor`).
+    fn anchor_searcher(&self) -> Result<Searcher> {
+        let mut anchor = self.shared.anchor.lock();
+        if let Some(searcher) = anchor.as_ref() {
+            return Ok(searcher.clone());
+        }
+        let reader: tantivy::IndexReader = self
+            .shared
+            .scratch_index(&self.schema)?
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .map_err(|e: tantivy::TantivyError| LimboError::InternalError(e.to_string()))?;
+        let searcher = reader.searcher();
+        *anchor = Some(searcher.clone());
+        Ok(searcher)
+    }
+
+    /// Open one segment for search, alone: a one-segment index over its
+    /// files, with its tombstones as the segment's `.del` file so the alive
+    /// filter is enforced at the `SegmentReader` level and every query path
+    /// honors it. Pure CPU work — every byte is already resident.
+    fn open_segment(&self, segment: &LoadedSegment) -> Result<OpenSegment> {
+        self.shared
+            .stats
+            .segment_opens
+            .fetch_add(1, Ordering::Relaxed);
+        let mut files: HashMap<PathBuf, OwnedBytes> = HashMap::default();
+        for (name, data) in &segment.data.files {
+            files.insert(PathBuf::from(name), data.clone());
+        }
+        if !segment.deleted.is_empty() {
+            files.insert(
+                PathBuf::from(tombstone_del_file_name(&segment.id())),
+                OwnedBytes::new(with_tantivy_footer(alive_bitset_bytes(
+                    segment.descriptor.max_doc,
+                    &segment.deleted,
+                ))?),
+            );
+        }
+        let scratch = self.shared.scratch_index(&self.schema)?;
+        let meta_json = synthesize_meta_json(&scratch, &self.schema, &[segment.meta_spec()])?;
+        let index = Index::open(SnapshotDirectory::new(files, meta_json))
+            .map_err(|e| LimboError::InternalError(format!("FTS snapshot open: {e}")))?;
+        let meta = index
+            .searchable_segment_metas()
+            .map_err(|e| LimboError::InternalError(format!("FTS snapshot open: {e}")))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| LimboError::InternalError("FTS snapshot has no segment".into()))?;
+        let tantivy_segment = index.segment(meta);
+        let reader = SegmentReader::open(&tantivy_segment)
+            .map_err(|e| LimboError::InternalError(format!("FTS segment open: {e}")))?;
+        let rowids = reader
+            .fast_fields()
+            .i64(ROWID_FIELD)
+            .map_err(|e| LimboError::InternalError(format!("FTS fast field error: {e}")))?;
+        Ok(OpenSegment {
+            segment: tantivy_segment,
+            reader,
+            rowids,
+        })
+    }
+
+    /// Assemble the Tantivy view over the cursor's in-memory segment set.
+    /// Each segment comes from the shared cache of opened segments, and only
+    /// the segments it lacks are opened. With `publish_to_cache`, they enter
+    /// it. A view counts as a cache hit when it opened no segment.
     fn build_snapshot_view(&mut self, publish_to_cache: bool) -> Result<()> {
-        let key = searcher_key(&self.segments);
         self.shared
             .stats
             .read_cache_lookups
             .fetch_add(1, Ordering::Relaxed);
-        if let Some(entry) = self.shared.searchers.lock().get(&key) {
-            self.shared
-                .stats
-                .read_cache_hits
-                .fetch_add(1, Ordering::Relaxed);
-            self.searcher = Some(entry.reader.searcher());
-            self.index = Some(entry.index.clone());
-            self.reader = Some(entry.reader.clone());
-            self.cached_parser = Some(Arc::clone(&entry.parser));
-            self.rowid_readers = Arc::clone(&entry.rowid_readers);
-            return Ok(());
-        }
-        self.shared
-            .stats
-            .read_cache_misses
-            .fetch_add(1, Ordering::Relaxed);
-
-        let mut files: HashMap<PathBuf, OwnedBytes> = HashMap::default();
+        let mut open = Vec::with_capacity(self.segments.len());
+        let keep = 2 * self.segments.len() + FTS_SPARE_OPEN_SEGMENTS;
+        let mut opened_any = false;
         for segment in &self.segments {
-            for (name, data) in &segment.data.files {
-                files.insert(PathBuf::from(name), data.clone());
-            }
-            if !segment.deleted.is_empty() {
-                // Serve the tombstone set as the segment's `.del` file so
-                // the alive filter is enforced at the SegmentReader level
-                // and every query path honors it.
-                files.insert(
-                    PathBuf::from(tombstone_del_file_name(&segment.id())),
-                    OwnedBytes::new(with_tantivy_footer(alive_bitset_bytes(
-                        segment.descriptor.max_doc,
-                        &segment.deleted,
-                    ))?),
-                );
-            }
+            let key = open_segment_key(segment);
+            let cached = self.shared.open_segments.lock().get(&key);
+            let segment_open = match cached {
+                Some(segment_open) => segment_open,
+                None => {
+                    opened_any = true;
+                    let segment_open = Arc::new(self.open_segment(segment)?);
+                    if publish_to_cache {
+                        self.shared
+                            .open_segments
+                            .lock()
+                            .put(key, Arc::clone(&segment_open), keep);
+                    }
+                    segment_open
+                }
+            };
+            open.push(segment_open);
         }
-        let scratch = self.shared.scratch_index(&self.schema)?;
-        let specs: Vec<SegmentMetaSpec> =
-            self.segments.iter().map(LoadedSegment::meta_spec).collect();
-        let meta_json = synthesize_meta_json(&scratch, &self.schema, &specs)?;
-        let directory = SnapshotDirectory::new(files, meta_json);
-        let index = Index::open(directory)
-            .map_err(|e| LimboError::InternalError(format!("FTS snapshot open: {e}")))?;
-        self.register_tokenizers(&index);
-        let reader = index
-            .reader_builder()
-            // Manual reload policy: this directory's `watch` cannot deliver
-            // callbacks, so the default on-commit policy would never fire.
-            .reload_policy(tantivy::ReloadPolicy::Manual)
-            .try_into()
-            .map_err(|e: tantivy::TantivyError| LimboError::InternalError(e.to_string()))?;
-        let parser = self.build_query_parser(&index);
-        let searcher = reader.searcher();
-        let rowid_readers: Arc<[Column<i64>]> = searcher
-            .segment_readers()
-            .iter()
-            .map(|segment| {
-                segment
-                    .fast_fields()
-                    .i64(ROWID_FIELD)
-                    .map_err(|e| LimboError::InternalError(format!("FTS fast field error: {e}")))
-            })
-            .collect::<Result<_>>()?;
-        if publish_to_cache {
-            self.shared.searchers.lock().put(SearcherCacheEntry {
-                key,
-                index: index.clone(),
-                reader: IndexReader::clone(&reader),
-                parser: Arc::clone(&parser),
-                rowid_readers: Arc::clone(&rowid_readers),
-            });
-        }
-        self.searcher = Some(searcher);
-        self.index = Some(index);
-        self.reader = Some(reader);
-        self.cached_parser = Some(parser);
-        self.rowid_readers = rowid_readers;
+        let counter = if opened_any {
+            &self.shared.stats.read_cache_misses
+        } else {
+            &self.shared.stats.read_cache_hits
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let readers = open.iter().map(|segment| segment.reader.clone()).collect();
+        self.rowid_readers = open.iter().map(|segment| segment.rowids.clone()).collect();
+        self.view = Some(Arc::new(FtsView {
+            open,
+            readers,
+            anchor: self.anchor_searcher()?,
+        }));
+        self.cached_parser = Some(self.query_parsers().0);
         Ok(())
     }
 
@@ -1626,16 +1740,14 @@ impl FtsCursor {
 
     /// Invalidate the assembled view after the segment set changed.
     fn invalidate_snapshot_view(&mut self) {
-        self.index = None;
-        self.reader = None;
-        self.searcher = None;
+        self.view = None;
         self.cached_parser = None;
         self.rowid_readers = Arc::default();
     }
 
     /// Make sure `self.searcher` reflects the current in-memory segment set.
     fn ensure_searcher(&mut self) -> Result<()> {
-        if self.searcher.is_some() {
+        if self.view.is_some() {
             return Ok(());
         }
         let cacheable = self.view_is_cacheable();
@@ -2472,22 +2584,21 @@ impl FtsCursor {
     /// holds the writer slot, and drives the staged publication afterwards.
     fn stage_merge_of_segments(&mut self, candidate_ids: &HashSet<SegmentId>) -> Result<()> {
         self.ensure_searcher()?;
-        let index = self
-            .index
-            .as_ref()
-            .ok_or_else(|| LimboError::InternalError("FTS index not initialized".into()))?;
+        let view = Arc::clone(
+            self.view
+                .as_ref()
+                .ok_or_else(|| LimboError::InternalError("FTS index not initialized".into()))?,
+        );
         // Merge inputs come from the snapshot view, whose synthesized
         // `.del` files carry this snapshot's tombstones — the merge compacts
         // deletes away for free. The merger silently drops inputs whose
         // meta claims zero live docs, which is exactly what retiring a
         // fully-tombstoned segment needs.
-        let input_metas = index
-            .searchable_segment_metas()
-            .map_err(|e| LimboError::InternalError(format!("FTS optimize: {e}")))?;
-        let input_segments: Vec<tantivy::Segment> = input_metas
+        let input_segments: Vec<tantivy::Segment> = view
+            .open
             .iter()
-            .filter(|meta| candidate_ids.contains(&meta.id()))
-            .map(|meta| index.segment(meta.clone()))
+            .filter(|segment| candidate_ids.contains(&segment.segment.id()))
+            .map(|segment| segment.segment.clone())
             .collect();
         let build_dir = BuildDirectory::new(self.allocator.clone());
         let live_total: u64 = self
@@ -2870,10 +2981,7 @@ impl FtsCursor {
             return Ok(Vec::new());
         }
         self.ensure_searcher()?;
-        let searcher = self
-            .searcher
-            .as_ref()
-            .expect("searcher built by ensure_searcher");
+        let view = Arc::clone(self.view.as_ref().expect("view built by ensure_searcher"));
         let segments_by_id: HashMap<_, _> = self
             .segments
             .iter()
@@ -2881,7 +2989,7 @@ impl FtsCursor {
             .collect();
         let term = Term::from_field_i64(self.rowid_field, rowid);
         let mut hits = Vec::new();
-        for segment_reader in searcher.segment_readers() {
+        for segment_reader in view.segment_readers() {
             let segment_id = segment_reader.segment_id();
             let Some(segment) = segments_by_id.get(&segment_id) else {
                 continue;
@@ -2970,7 +3078,7 @@ impl FtsCursor {
             }
         }
         self.shared
-            .searchers
+            .open_segments
             .lock()
             .purge_segments(&self.own_published);
         self.own_published.clear();
@@ -3481,7 +3589,7 @@ impl IndexMethodCursor for FtsCursor {
         self.backing = None;
         self.control = None;
         *self.shared.segment_bytes.lock() = SegmentByteCache::default();
-        *self.shared.searchers.lock() = SearcherCache::default();
+        *self.shared.open_segments.lock() = OpenSegmentCache::default();
         if self.mapped_files {
             *self.shared.mapped.lock() = None;
             if let Some(folder) =
@@ -3676,10 +3784,11 @@ impl IndexMethodCursor for FtsCursor {
     /// Returns true if there are results, false otherwise.
     fn query_start(&mut self, values: &[Register]) -> IOResultOr<bool> {
         self.ensure_searcher()?;
-        let searcher = self
-            .searcher
-            .as_ref()
-            .expect("FTS searcher initialized immediately above");
+        let searcher = Arc::clone(
+            self.view
+                .as_ref()
+                .expect("FTS searcher initialized immediately above"),
+        );
         if values.len() < 2 {
             return Err(LimboError::InternalError(
                 "FTS query_start: expected pattern id and query string".into(),
@@ -3765,7 +3874,7 @@ impl IndexMethodCursor for FtsCursor {
                 .map(|segment| (segment.id(), &segment.deleted))
                 .collect();
             let mut hits = fts5_bm25::search(
-                searcher,
+                searcher.segment_readers(),
                 fts5,
                 &clauses,
                 &self.rowid_readers,
@@ -3825,14 +3934,11 @@ impl IndexMethodCursor for FtsCursor {
         }
         // `+(a:w b:w)` inside an AND seeks each field instead of buffering a window (sum_union.rs).
         // The query parsed again without field boosts shows which parts are bare terms.
-        let query = match self.index.as_ref() {
-            Some(index) if sum_union::has_candidate(query.as_ref()) => {
-                let plain =
-                    tantivy::query::QueryParser::for_index(index, self.default_fields.clone());
-                let (plain, _) = plain.parse_query_lenient(&query_str);
-                sum_union::rewrite(query, plain.as_ref())
-            }
-            _ => query,
+        let query = if sum_union::has_candidate(query.as_ref()) {
+            let (plain, _) = self.query_parsers().1.parse_query_lenient(&query_str);
+            sum_union::rewrite(query, plain.as_ref())
+        } else {
+            query
         };
 
         // TopDocs keeps a heap proportional to its limit. Cap that heap at the
@@ -3853,13 +3959,8 @@ impl IndexMethodCursor for FtsCursor {
             _ => None,
         };
         if let Some(scores_enabled) = streaming_scores {
-            let scoring = if scores_enabled {
-                EnableScoring::enabled_from_searcher(searcher)
-            } else {
-                EnableScoring::disabled_from_searcher(searcher)
-            };
             let weight = query
-                .weight(scoring)
+                .weight(searcher.scoring(scores_enabled))
                 .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
             let mut segments = Vec::with_capacity(searcher.segment_readers().len());
             for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
@@ -3890,7 +3991,7 @@ impl IndexMethodCursor for FtsCursor {
         // matched instead, so memory is proportional to the matches.
         if limit >= searcher.num_docs() as usize {
             let weight = query
-                .weight(EnableScoring::enabled_from_searcher(searcher))
+                .weight(searcher.scoring(true))
                 .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
             for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
                 let mut scorer = weight
@@ -3925,7 +4026,7 @@ impl IndexMethodCursor for FtsCursor {
 
         let top_docs = searcher
             .search(
-                &query,
+                query.as_ref(),
                 &tantivy::collector::TopDocs::with_limit(limit).order_by_score(),
             )
             .map_err(|e| LimboError::InternalError(format!("FTS search error: {e}")))?;
@@ -4310,7 +4411,7 @@ impl IndexMethodCursor for FtsCursor {
             manifest_file_count: self.snapshot_loaded.then_some(file_count),
             storage_file_count: file_count,
             segment_count: self.snapshot_loaded.then_some(self.segments.len()),
-            cached_connection_count: Some(self.shared.searchers.lock().entries.len()),
+            cached_connection_count: Some(self.shared.open_segments.lock().entries.len()),
             cached_bytes: Some(self.shared.segment_bytes.lock().total_bytes()),
             cache_admission_rejections: None,
             // Writers are transaction-private in format v2; there is no
@@ -4325,6 +4426,7 @@ impl IndexMethodCursor for FtsCursor {
             read_cache_lookups: Some(stats.read_cache_lookups.load(Ordering::Relaxed)),
             read_cache_hits: Some(stats.read_cache_hits.load(Ordering::Relaxed)),
             read_cache_misses: Some(stats.read_cache_misses.load(Ordering::Relaxed)),
+            segment_opens: Some(stats.segment_opens.load(Ordering::Relaxed)),
             // In format v2 the registry scan is cheap and runs per
             // snapshot; the expensive part is loading segment bytes, which
             // the shared byte cache avoids. Report byte loads here.
