@@ -3303,6 +3303,55 @@ fn test_bootstrap_recovers_committed_wal_without_log_file() {
     assert_eq!(rows[0][1].to_string(), "x");
 }
 
+/// A passive checkpoint writes its rows to the WAL, empties the logical log, and leaves in the
+/// WAL what readers keep it from copying into the database file. A process that stops after one
+/// leaves an empty log beside committed WAL frames that are the only copy of those rows. The
+/// store opens whatever options the next open passes: Brain's reindex opened a 2.1M-entry store
+/// left so without `experimental_mvcc_passive_checkpoint`, and every open failed with "WAL has
+/// committed frames but logical log header is missing".
+#[test]
+fn test_store_left_by_a_passive_checkpoint_opens_without_the_passive_option() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let db_path = db.path.as_ref().unwrap().clone();
+    {
+        let conn = db.connect();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        // A reader keeps the checkpoint from copying the WAL into the database file.
+        let reader = db.connect();
+        reader.execute("BEGIN CONCURRENT").unwrap();
+        reader.execute("SELECT count(*) FROM t").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        let pager = conn.pager.load().clone();
+        let wal = pager.wal.as_ref().unwrap();
+        assert!(
+            wal.backfill_frame() < wal.get_max_frame_in_wal(),
+            "the rows are in the WAL only"
+        );
+    }
+    // The process stops.
+    force_close_for_artifact_tamper(&mut db);
+    let log_path = std::path::Path::new(&db_path).with_extension("db-log");
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+    assert!(std::fs::metadata(wal_path_for_db(&db_path)).unwrap().len() > 0);
+
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open_file(io, &db_path, Arc::new(SqliteDialect))
+        .expect("open should recover the committed WAL");
+    let conn = db
+        .connect()
+        .expect("connect should recover the committed WAL");
+    let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(rows.len(), 2, "the WAL's rows survive recovery");
+    assert_eq!(rows[1][0].as_int().unwrap(), 2);
+    assert_eq!(rows[1][1].to_string(), "y");
+}
+
 /// MVCC supports only Passive and Truncate, so a requested FULL checkpoint maps to
 /// Truncate (resets the WAL). The reopen then recovers cleanly. Regression for whopper
 /// `--enable-mvcc` (no passive flag) hitting "WAL has committed frames but logical log
