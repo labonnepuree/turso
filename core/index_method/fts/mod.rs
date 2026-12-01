@@ -151,12 +151,17 @@ pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
 /// holds the writers for about the time these bytes take to reach the log.
 const FTS_STEP_WRITE_BYTES: u64 = 4 << 20;
 
-/// The rows one step of a background merge deletes: a delete reads its whole
-/// row, and under MVCC logs it, so it costs several times an insert's bytes.
-const FTS_STEP_DELETE_BYTES: u64 = 1 << 20;
+/// The rows one step of a background merge deletes, by their bytes: one chunk
+/// row. A delete reads its whole row, and under MVCC logs it whole, while the
+/// step holds the writer and saves wait.
+const FTS_STEP_DELETE_BYTES: u64 = DEFAULT_CHUNK_SIZE as u64;
 
-/// The rows one step of a background merge writes or deletes, whatever their
-/// size: small rows cost per row.
+/// The rows one step of a background merge deletes, however small: each costs
+/// a seek through the chunk rows' keys.
+const FTS_STEP_DELETE_ROWS: usize = 64;
+
+/// The rows one step of a background merge writes, whatever their size: small
+/// rows cost per row.
 const FTS_STEP_ROWS: usize = 256;
 
 /// The segments one background merge takes at most, smallest first: its swap
@@ -774,6 +779,22 @@ impl Bm25StatisticsProvider for FtsView {
 
 /// A chunk row and its size in bytes.
 type ChunkRow = (String, i64, u64);
+
+/// How many garbage rows, from the front, one step of a background merge
+/// deletes: the first, then more while they stay within
+/// `FTS_STEP_DELETE_BYTES` together, `FTS_STEP_DELETE_ROWS` at most.
+fn garbage_step_rows(garbage: &VecDeque<ChunkRow>) -> usize {
+    let mut bytes = 0;
+    garbage
+        .iter()
+        .take(FTS_STEP_DELETE_ROWS)
+        .enumerate()
+        .take_while(|(index, (_, _, size))| {
+            bytes += size;
+            *index == 0 || bytes <= FTS_STEP_DELETE_BYTES
+        })
+        .count()
+}
 
 /// A merged segment with its rows, the registry row last. None when no
 /// input document was live.
@@ -3130,7 +3151,7 @@ impl FtsCursor {
     }
 
     /// One step of the background merge (see `BackgroundMerge`), in this
-    /// order: delete up to `FTS_STEP_DELETE_BYTES` of garbage rows; or move
+    /// order: delete a few garbage rows (`garbage_step_rows`); or move
     /// the job on (write up to `FTS_STEP_WRITE_BYTES` of its chunk rows, or
     /// stage the swap); or start a build of `step_candidates(limit)`. One
     /// step per transaction: its progress applies when it commits.
@@ -3146,16 +3167,10 @@ impl FtsCursor {
             merge.garbage.extend(std::mem::take(&mut self.orphans));
         }
         if !merge.garbage.is_empty() {
-            let mut bytes = 0;
             let targets: Vec<PathTarget> = merge
                 .garbage
                 .iter()
-                .take(FTS_STEP_ROWS)
-                .take_while(|(_, _, size)| {
-                    let more = bytes < FTS_STEP_DELETE_BYTES;
-                    bytes += size;
-                    more
-                })
+                .take(garbage_step_rows(&merge.garbage))
                 .map(|(path, chunk_no, _)| PathTarget::Row(path.clone(), *chunk_no))
                 .collect();
             merge.pending.insert(

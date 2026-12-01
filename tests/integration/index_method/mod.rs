@@ -7138,6 +7138,145 @@ fn test_fts_optimize_limit_steps_a_merge_built_off_the_writer(tmp_db: TempDataba
     }
 }
 
+/// A step of a merge deletes one chunk row, or at most 64 smaller rows: each row it deletes costs a
+/// seek and a read of its whole record, and under MVCC the whole record goes to the log, while
+/// the step holds the writer. Steps until 0 still delete every row the merge replaced.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test(mvcc)]
+fn test_fts_merge_delete_steps_are_bounded(tmp_db: TempDatabase) {
+    const CHUNK: usize = 512 * 1024;
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    // A segment whose term dictionary spans several chunk rows: 1,000 documents (the write path
+    // makes a segment of each 1,000) of 120 tokens no other document has. Two `printf` keep the
+    // expression shallow: a chain of `||` this long overflows a test thread's stack.
+    let printf = |slots: std::ops::Range<u64>| {
+        let formats: Vec<String> = slots.clone().map(|slot| format!("%dk{slot}")).collect();
+        let tokens: Vec<String> = slots
+            .map(|slot| {
+                format!(
+                    "(value * {} + {slot}) % 4294967296",
+                    2_654_435_761u64 + 2 * slot
+                )
+            })
+            .collect();
+        format!("printf('{}', {})", formats.join(" "), tokens.join(", "))
+    };
+    conn.execute(format!(
+        "INSERT INTO docs SELECT value, {} || ' ' || {} FROM generate_series(1, 1000)",
+        printf(0..60),
+        printf(60..120)
+    ))
+    .unwrap();
+    // Twelve small segments.
+    for segment in 0..12 {
+        conn.execute(format!(
+            "INSERT INTO docs SELECT value, 'small row ' || value FROM generate_series({}, {})",
+            10_000 + segment * 5,
+            10_000 + segment * 5 + 4
+        ))
+        .unwrap();
+    }
+    let dump = || -> Vec<(String, i64, usize)> {
+        conn.execute("BEGIN").unwrap();
+        let _ = limbo_exec_rows(&conn, "SELECT count(*) FROM docs");
+        let mut dumper =
+            turso_core::index_method::fts::FtsBackingRowDumper::new(&conn, MAIN_DB_ID, "docs_fts")
+                .unwrap();
+        run(&tmp_db, || dumper.step()).unwrap();
+        let rows = std::mem::take(&mut dumper.rows);
+        drop(dumper);
+        conn.execute("ROLLBACK").unwrap();
+        rows.into_iter()
+            .map(|(path, chunk_no, len, _)| (path, chunk_no, len))
+            .collect()
+    };
+    let step = || -> i64 {
+        match limbo_exec_rows(&conn, "OPTIMIZE INDEX docs_fts LIMIT 1073741824").as_slice() {
+            [row] => match row.as_slice() {
+                [rusqlite::types::Value::Integer(bytes)] => *bytes,
+                other => panic!("unexpected answer {other:?}"),
+            },
+            other => panic!("unexpected answer {other:?}"),
+        }
+    };
+    let mut rows = dump();
+    let mut files: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (path, _, len) in &rows {
+        *files.entry(path.as_str()).or_default() += len;
+    }
+    assert!(
+        rows.iter()
+            .any(|(path, chunk_no, _)| path.starts_with("fts2/chunk/") && *chunk_no >= 2),
+        "a file of the large segment spans three chunk rows: {:?}",
+        files
+            .iter()
+            .filter(|(_, len)| **len > 65536)
+            .collect::<Vec<_>>()
+    );
+
+    // One delete in each segment: one merge rewrites all thirteen.
+    conn.execute("DELETE FROM docs WHERE id = 1 OR (id >= 10000 AND id % 5 = 0)")
+        .unwrap();
+    let mut whole_chunks = 0;
+    let mut steps = 0;
+    loop {
+        let left = step();
+        let next = dump();
+        let gone: Vec<&(String, i64, usize)> =
+            rows.iter().filter(|row| !next.contains(row)).collect();
+        assert!(gone.len() <= 64, "step {steps} deleted {} rows", gone.len());
+        let chunks: Vec<usize> = gone
+            .iter()
+            .filter(|(path, ..)| path.starts_with("fts2/chunk/"))
+            .map(|(_, _, len)| *len)
+            .collect();
+        assert!(
+            chunks.len() <= 1 || chunks.iter().sum::<usize>() <= CHUNK,
+            "step {steps} deleted chunk rows of {chunks:?} bytes"
+        );
+        whole_chunks += chunks.iter().filter(|len| **len == CHUNK).count();
+        rows = next;
+        if left == 0 {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 100_000, "the steps never ended");
+    }
+    assert!(
+        whole_chunks >= 2,
+        "the large segment's whole chunk rows went one a step"
+    );
+
+    // No row of a replaced segment is left, and searches see every live row.
+    let registered: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|(path, ..)| path.strip_prefix("fts2/seg/"))
+        .collect();
+    assert_eq!(registered.len(), 1);
+    for (path, ..) in &rows {
+        assert!(
+            !path.starts_with("fts2/tomb/") && !path.starts_with("fts2/gc/"),
+            "{path}"
+        );
+        if let Some(rest) = path.strip_prefix("fts2/chunk/") {
+            let segment = rest.split('/').next().unwrap();
+            assert!(registered.contains(segment), "{path} outlived its segment");
+        }
+    }
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT count(*) FROM docs WHERE fts_match(body, 'small')"
+        ),
+        vec![vec![rusqlite::types::Value::Integer(48)]]
+    );
+}
+
 /// A merge stopped by a crash leaves no row behind. Stopped after it staged its chunk rows and
 /// before its swap, the merged segment's rows have no registry row; stopped after the swap and
 /// before its deletes, the inputs' chunk rows stay, and the tombstone of the row it dropped names

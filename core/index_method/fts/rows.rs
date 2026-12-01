@@ -239,7 +239,8 @@ pub(super) enum PathTarget {
     /// Every row whose path starts with this string.
     Prefix(String),
     /// The one row of this path and chunk number: a bounded step deletes a
-    /// large file a few chunks at a time.
+    /// large file one chunk at a time. A file's chunk is written once, so no
+    /// other row has this path and chunk number.
     Row(String, i64),
 }
 
@@ -271,9 +272,12 @@ enum DeletePhase {
 
 /// Delete every row matching each target, one target at a time.
 ///
-/// After every deletion the machine re-seeks from the target's logical
-/// prefix: B-tree deletion may retreat, preserve, or advance the physical
-/// cursor depending on balancing, so `next()` could skip a sibling row.
+/// After deleting a row of an `Exact` or `Prefix` target the machine re-seeks
+/// from the target's logical prefix: B-tree deletion may retreat, preserve, or
+/// advance the physical cursor depending on balancing, so `next()` could skip
+/// a sibling row. A `Row` target is done once its row is gone: a re-seek would
+/// only read the next row's whole record, up to a chunk, to find it is not the
+/// target.
 /// The seek key is built once per target and kept until the target is
 /// done: the cursor's seek state machine is resumed with the same key
 /// after an I/O yield, and every re-seek after a deletion uses it again.
@@ -351,8 +355,13 @@ impl RowDeleter {
                     }
                 }
                 DeletePhase::Deleting => {
+                    let one_row = matches!(target, PathTarget::Row(..));
                     return_if_io!(cursor.delete());
-                    self.phase = DeletePhase::Seeking;
+                    if one_row {
+                        self.next_target();
+                    } else {
+                        self.phase = DeletePhase::Seeking;
+                    }
                 }
             }
         }
