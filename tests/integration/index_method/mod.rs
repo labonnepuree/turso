@@ -7620,6 +7620,8 @@ fn test_fts_top_k_of_an_and_is_the_top_of_every_match(tmp_db: TempDatabase) {
         r#""alpha" AND "beta" AND "gamma""#,
         r#""alpha" AND "pre"*"#,
         r#""alpha" AND ("zeta" OR "eta" OR "note")"#,
+        // A clause of one term drives when it is the rarest, whatever its bound.
+        r#""alpha" AND run:"note""#,
     ];
     let ranked = |query: &str, limit: &str| {
         limbo_exec_rows(
