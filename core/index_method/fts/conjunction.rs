@@ -15,6 +15,10 @@
 //! - A term without which that sum can't beat the threshold drives the region: only its
 //!   documents are candidates, the rarest such term's. Past the region it may not be needed, so
 //!   the search stops at the region's end.
+//! - A required clause of one term drives too, whatever its bound, when it is the rarest: every
+//!   match has it. Brain's filters are such terms, in a field that weighs almost nothing, so no
+//!   bound ever needs them, and a common word drove instead, through all its documents. Past such
+//!   a driver's region the search goes on at its next document, since none before can match.
 //! - A region no term drives goes to Tantivy's scorer, which scores every match there. After
 //!   several such regions in a row it goes further each time, since computing a region costs a
 //!   step of every term: a union of many common words, such as a prefix's, rarely has one.
@@ -224,6 +228,13 @@ impl PreparedConjunction {
             }
             clauses.push(start..leaves.len());
         }
+        // The leaves that are their clause's only term: every match has them.
+        let mut sole = vec![false; leaves.len()];
+        for clause in &clauses {
+            if clause.len() == 1 {
+                sole[clause.start] = true;
+            }
+        }
         let mut scorer = weight.scorer(reader, 1.0)?;
         let mut target: DocId = 0;
         // The documents from `target` to `end` score at most `bound`; none, to be computed.
@@ -258,7 +269,9 @@ impl PreparedConjunction {
                     driver = leaves
                         .iter()
                         .enumerate()
-                        .filter(|(_, leaf)| (bound - leaf.most) * (1.0 + MARGIN) <= threshold)
+                        .filter(|(index, leaf)| {
+                            sole[*index] || (bound - leaf.most) * (1.0 + MARGIN) <= threshold
+                        })
                         .min_by_key(|(_, leaf)| leaf.postings.doc_freq())
                         .map(|(index, _)| index);
                     order.clear();
@@ -300,12 +313,13 @@ impl PreparedConjunction {
             reach = 0;
             let leaf = &mut leaves[driver];
             let next = leaf.advance_to(target);
-            // Past the region, the term may no longer be needed.
+            // Past the region, the term may no longer be needed. A sole term is: no document before
+            // its next one matches.
             if next > end || next == TERMINATED {
-                if end == TERMINATED {
+                if end == TERMINATED || (sole[driver] && next == TERMINATED) {
                     return Ok(());
                 }
-                target = end + 1;
+                target = if sole[driver] { next } else { end + 1 };
                 continue;
             }
             target = next;
