@@ -479,6 +479,8 @@ struct WalCommitState {
     max_frame: u64,
     last_checksum: (u32, u32),
     transaction_count: u64,
+    /// The database size in pages the commit leaves (0: not known).
+    db_size: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +493,18 @@ enum CoordinationCheckpointGuardKind {
 trait WalCoordination: Debug + Send + Sync {
     /// Load the current authoritative WAL snapshot.
     fn load_snapshot(&self) -> WalSnapshot;
+
+    /// The current frame generation, and the pages written in frames `(after, upto]` when
+    /// `generation` is still the current one and the process-local frame cache maps every
+    /// frame. None otherwise: the caller then assumes every page may have changed.
+    fn pages_written_after(
+        &self,
+        _generation: Option<u64>,
+        _after: u64,
+        _upto: u64,
+    ) -> (u64, Option<Vec<u64>>) {
+        (0, None)
+    }
 
     /// Ensure any process-local fallback cache is complete for `snapshot`.
     fn ensure_local_frame_cache_covers(
@@ -634,6 +648,16 @@ trait WalCoordination: Debug + Send + Sync {
     }
 }
 
+/// What changed in the database since a connection's last snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalChange {
+    Unchanged,
+    /// Only these pages: those of the frames committed since, in the same WAL generation.
+    Pages(Vec<u64>),
+    /// Any page may have changed.
+    All,
+}
+
 /// Write-ahead log (WAL).
 #[aristo::intent("The WAL subsystem maintains LSN monotonicity, frame commitment ordering, recovery idempotency, checkpoint safety, and group commit atomicity.", id = "wal_protocol_correctness", verify = "neural")]
 pub trait Wal: Debug + Send + Sync {
@@ -642,6 +666,24 @@ pub trait Wal: Debug + Send + Sync {
     fn begin_read_tx(&self) -> Result<bool>;
     /// MVCC helper: check if WAL state changed without starting a read tx.
     fn mvcc_refresh_if_db_changed(&self) -> bool;
+
+    /// `begin_read_tx`, telling which pages changed since this connection's last snapshot.
+    fn begin_read_tx_with_changes(&self) -> Result<WalChange> {
+        Ok(if self.begin_read_tx()? {
+            WalChange::All
+        } else {
+            WalChange::Unchanged
+        })
+    }
+
+    /// `mvcc_refresh_if_db_changed`, telling which pages changed.
+    fn mvcc_refresh_changes(&self) -> WalChange {
+        if self.mvcc_refresh_if_db_changed() {
+            WalChange::All
+        } else {
+            WalChange::Unchanged
+        }
+    }
 
     /// Begin a write transaction.
     ///
@@ -959,8 +1001,57 @@ impl WalCoordination for InProcessWalCoordination {
         Self::snapshot_of(&self.shared.read())
     }
 
+    /// In one process the frame cache maps every frame of the generation, and a restart,
+    /// which starts a new one, waits for the shared lock this holds.
+    fn pages_written_after(
+        &self,
+        generation: Option<u64>,
+        after: u64,
+        upto: u64,
+    ) -> (u64, Option<Vec<u64>>) {
+        let shared = self.shared.read();
+        let current = shared.runtime.frame_generation.load(Ordering::Acquire);
+        if generation != Some(current) {
+            return (current, None);
+        }
+        let shrunk = shared
+            .runtime
+            .shrinking_commits
+            .lock()
+            .iter()
+            .any(|&frame| frame > after && frame <= upto);
+        if shrunk {
+            return (current, None);
+        }
+        let frame_cache = shared.runtime.frame_cache.lock();
+        let pages = frame_cache
+            .iter()
+            // Each page's frames are in ascending order.
+            .filter(|(_, frames)| {
+                frames
+                    .iter()
+                    .rev()
+                    .take_while(|&&frame| frame > after)
+                    .any(|&frame| frame <= upto)
+            })
+            .map(|(&page_id, _)| page_id)
+            .collect();
+        (current, Some(pages))
+    }
+
     fn publish_commit(&self, commit: WalCommitState) {
         let mut shared = self.shared.write();
+        let previous = shared
+            .runtime
+            .commit_db_size
+            .swap(commit.db_size, Ordering::AcqRel);
+        if commit.db_size == 0 || previous == 0 || commit.db_size < previous {
+            shared
+                .runtime
+                .shrinking_commits
+                .lock()
+                .push(commit.max_frame);
+        }
         shared
             .metadata
             .max_frame
@@ -2888,6 +2979,10 @@ pub struct WalFile {
     last_checksum: AtomicU64,
     checkpoint_seq: AtomicU32,
     transaction_count: AtomicU64,
+    /// The frame generation this connection's last read snapshot saw (`u64::MAX`: none).
+    read_generation: AtomicU64,
+    /// The database size in pages of the commit this connection is writing (0: none yet).
+    commit_db_size: AtomicU32,
 
     /// Manages locks needed for checkpointing
     checkpoint_guard: RwLock<Option<CheckpointLocks>>,
@@ -3020,6 +3115,16 @@ pub struct WalSharedRuntime {
     /// `find_frame` can return a frame slot that now holds a different page).
     /// Only read/written while holding the `frame_cache` lock.
     pub frame_cache_high_water: AtomicU64,
+    /// Changes whenever the frames `frame_cache` maps start over (a restart, an external
+    /// restore): a connection whose last snapshot saw the same generation can ask the cache
+    /// which pages the frames committed since wrote (`WalCoordination::pages_written_after`).
+    pub frame_generation: AtomicU64,
+    /// The database size in pages the last commit left (0: not known).
+    pub commit_db_size: AtomicU32,
+    /// This generation's commits that made the database smaller, or whose size was not known,
+    /// by their max frame. The pages past the new end have no frame, but other connections
+    /// may hold them.
+    pub shrinking_commits: SpinLock<Vec<u64>>,
     pub file: Option<Arc<dyn File>>,
     /// Read locks advertise the maximum WAL frame a reader may access.
     /// Slot 0 is special, when it is held (shared) the reader bypasses the WAL and uses the main DB file.
@@ -3269,8 +3374,8 @@ impl Drop for CheckpointLocks {
 
 /// Result of try_begin_read_tx - either success or a retriable condition.
 enum TryBeginReadResult {
-    /// Successfully started read transaction, returns whether DB changed
-    Ok(bool),
+    /// Successfully started read transaction, returns what changed in the DB
+    Ok(WalChange),
     /// Transient condition, caller should retry immediately (like SQLite's WAL_RETRY)
     Retry,
     /// Non-retriable failure while preparing the local WAL view.
@@ -3405,6 +3510,27 @@ impl WalFile {
         snapshot != local_state.snapshot
     }
 
+    /// What changed from `old`, this connection's last snapshot, to `new`, which it now
+    /// takes; records `new`'s frame generation. Only the pages of the frames committed in
+    /// between, when both are of one WAL generation; anything after a restart.
+    fn change_since(&self, old: WalSnapshot, new: WalSnapshot, changed: bool) -> WalChange {
+        let recorded = self.read_generation.load(Ordering::Acquire);
+        let same_generation = changed
+            && recorded != u64::MAX
+            && old.checkpoint_seq == new.checkpoint_seq
+            && new.max_frame >= old.max_frame;
+        let (current, pages) = self.coordination.pages_written_after(
+            same_generation.then_some(recorded),
+            old.max_frame,
+            new.max_frame,
+        );
+        self.read_generation.store(current, Ordering::Release);
+        if !changed {
+            return WalChange::Unchanged;
+        }
+        pages.map_or(WalChange::All, WalChange::Pages)
+    }
+
     fn has_vacuum_read_lock_guard(&self) -> bool {
         self.vacuum_lock_guard
             .read()
@@ -3510,8 +3636,9 @@ impl WalFile {
         }
 
         // Check if database changed since this connection's last read transaction.
-        // If it has, the connection will invalidate its page cache.
-        let db_changed = self.db_changed_against(shared_snapshot, self.connection_state());
+        // If it has, the connection will invalidate the changed pages in its page cache.
+        let local_state = self.connection_state();
+        let db_changed = self.db_changed_against(shared_snapshot, local_state);
 
         tracing::debug!("try_begin_read_tx: db_changed={}", db_changed);
 
@@ -3529,6 +3656,8 @@ impl WalFile {
             return TryBeginReadResult::Retry;
         };
         self.install_vacuum_lock_guard(vacuum_lock_guard);
+        // Under the read guard no restart can start a new generation.
+        let change = self.change_since(local_state.snapshot, shared_snapshot, db_changed);
         self.install_connection_state(WalConnectionState::new(shared_snapshot, read_guard));
         tracing::debug!(
             "begin_read_tx(min={}, max={}, slot={}, max_frame_in_wal={})",
@@ -3537,12 +3666,16 @@ impl WalFile {
             read_guard.lock_index(),
             shared_snapshot.max_frame
         );
-        TryBeginReadResult::Ok(db_changed)
+        TryBeginReadResult::Ok(change)
     }
 }
 
 impl Wal for WalFile {
     fn begin_read_tx(&self) -> Result<bool> {
+        Ok(self.begin_read_tx_with_changes()? != WalChange::Unchanged)
+    }
+
+    fn begin_read_tx_with_changes(&self) -> Result<WalChange> {
         // Implement progressive backoff because transient lock contention
         // should resolve quickly, but under heavy contention busy-spinning wastes
         // CPU. SQLite uses quadratic backoff after 5 retries, with total delay
@@ -3581,6 +3714,10 @@ impl Wal for WalFile {
 
     fn mvcc_refresh_if_db_changed(&self) -> bool {
         WalFile::mvcc_refresh_if_db_changed(self)
+    }
+
+    fn mvcc_refresh_changes(&self) -> WalChange {
+        WalFile::mvcc_refresh_changes(self)
     }
 
     /// End a read transaction.
@@ -4207,6 +4344,7 @@ impl Wal for WalFile {
         self.io.wait_for_completion(c)?;
         self.complete_append_frame(page_id, frame_id, checksums);
         if db_size > 0 {
+            self.commit_db_size.store(db_size, Ordering::Release);
             self.finish_append_frames_commit()?;
         }
         Ok(())
@@ -4373,6 +4511,7 @@ impl Wal for WalFile {
     )]
     fn rollback(&self, rollback_to: Option<RollbackTo>) {
         let is_savepoint = rollback_to.is_some();
+        self.commit_db_size.store(0, Ordering::Release);
         let snapshot = self.load_coordination_snapshot();
         if let Some(r) = &rollback_to {
             // Savepoint WAL positions are captured under the write lock
@@ -4524,6 +4663,7 @@ impl Wal for WalFile {
             max_frame,
             last_checksum,
             transaction_count,
+            db_size: self.commit_db_size.swap(0, Ordering::AcqRel),
         });
         Ok(())
     }
@@ -4718,6 +4858,9 @@ impl Wal for WalFile {
         let mut bufs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
         let mut metadata = Vec::with_capacity(pages.len());
         let page_transform = self.io_ctx.read().page_transform().clone();
+        if let Some(db_size) = db_size_on_commit.filter(|&db_size| db_size > 0) {
+            self.commit_db_size.store(db_size, Ordering::Release);
+        }
 
         for (idx, page) in pages.iter().enumerate() {
             let page_id = page.get().id();
@@ -4999,6 +5142,8 @@ impl WalFile {
             vacuum_lock_guard: RwLock::new(None),
             min_frame: AtomicU64::new(0),
             transaction_count: AtomicU64::new(0),
+            read_generation: AtomicU64::new(u64::MAX),
+            commit_db_size: AtomicU32::new(0),
             max_frame_read_lock_index: AtomicUsize::new(NO_LOCK_HELD),
             last_checksum: AtomicU64::new(pack_checksum(last_checksum)),
             checkpoint_guard: RwLock::new(None),
@@ -5665,16 +5810,24 @@ impl WalFile {
     /// The guard also keeps everything at-or-below the pinned view immutable, so the page
     /// cache stays valid and needs no invalidation.
     pub fn mvcc_refresh_if_db_changed(&self) -> bool {
+        self.mvcc_refresh_changes() != WalChange::Unchanged
+    }
+
+    /// `mvcc_refresh_if_db_changed`, telling which pages changed.
+    pub fn mvcc_refresh_changes(&self) -> WalChange {
         if self.max_frame_read_lock_index.load(Ordering::Acquire) != NO_LOCK_HELD {
-            return false;
+            return WalChange::Unchanged;
         }
         let snapshot = self.load_coordination_snapshot();
         let local_state = self.connection_state();
-        let changed = self.db_changed_against(snapshot, local_state);
-        if changed {
-            self.install_connection_state(local_state.with_snapshot(snapshot));
+        if !self.db_changed_against(snapshot, local_state) {
+            return WalChange::Unchanged;
         }
-        changed
+        // No read guard: a restart between the load and the frame cache's answer shows as a
+        // new generation, which the answer reports.
+        let change = self.change_since(local_state.snapshot, snapshot, true);
+        self.install_connection_state(local_state.with_snapshot(snapshot));
+        change
     }
 }
 
@@ -6069,6 +6222,9 @@ impl WalFileShared {
             runtime: WalSharedRuntime {
                 frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                 frame_cache_high_water: AtomicU64::new(0),
+                frame_generation: AtomicU64::new(0),
+                commit_db_size: AtomicU32::new(0),
+                shrinking_commits: SpinLock::new(Vec::new()),
                 file: Some(file),
                 read_locks,
                 vacuum_lock: TursoRwLock::new(),
@@ -6152,6 +6308,9 @@ impl WalFileShared {
             runtime: WalSharedRuntime {
                 frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                 frame_cache_high_water: AtomicU64::new(0),
+                frame_generation: AtomicU64::new(0),
+                commit_db_size: AtomicU32::new(0),
+                shrinking_commits: SpinLock::new(Vec::new()),
                 file: None,
                 read_locks,
                 vacuum_lock: TursoRwLock::new(),
@@ -6196,6 +6355,9 @@ impl WalFileShared {
             runtime: WalSharedRuntime {
                 frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                 frame_cache_high_water: AtomicU64::new(0),
+                frame_generation: AtomicU64::new(0),
+                commit_db_size: AtomicU32::new(0),
+                shrinking_commits: SpinLock::new(Vec::new()),
                 file: Some(file),
                 read_locks,
                 vacuum_lock: TursoRwLock::new(),
@@ -6252,6 +6414,9 @@ impl WalFileShared {
         self.runtime
             .frame_cache_high_water
             .store(0, Ordering::Release);
+        self.runtime.frame_generation.fetch_add(1, Ordering::AcqRel);
+        // Every frame was backfilled: the database file has the last commit's size.
+        self.runtime.shrinking_commits.lock().clear();
         // read-marks
         self.runtime.read_locks[0].set_value_exclusive(0);
         self.runtime.read_locks[1].set_value_exclusive(0);
@@ -6273,6 +6438,9 @@ impl WalFileShared {
     pub fn replace_after_external_restore(&mut self, restored: WalFileShared) {
         self.metadata = restored.metadata;
         self.runtime.frame_cache = restored.runtime.frame_cache;
+        self.runtime.frame_generation.fetch_add(1, Ordering::AcqRel);
+        self.runtime.commit_db_size.store(0, Ordering::Release);
+        self.runtime.shrinking_commits.lock().clear();
         self.runtime.file = restored.runtime.file;
         self.runtime.frame_cache_high_water.store(
             restored
@@ -7750,6 +7918,81 @@ pub mod test {
         );
     }
 
+    /// The pages a reader drops between two snapshots: those of the frames committed in between,
+    /// or every page (None) when the frames started over, or when a commit in between made the
+    /// database smaller, since the pages past its new end have no frame.
+    #[test]
+    fn test_in_process_coordination_names_the_pages_written_between_snapshots() {
+        let (shared, _wal) = make_test_wal();
+        let coordination = make_test_coordination(&shared);
+        shared.write().runtime.frame_cache.lock().extend([
+            (1, vec![1, 4, 9]),
+            (2, vec![2]),
+            (3, vec![3, 6]),
+            (5, vec![5]),
+        ]);
+        let commit = |max_frame: u64, db_size: u32| {
+            coordination.publish_commit(WalCommitState {
+                max_frame,
+                last_checksum: (0, 0),
+                transaction_count: max_frame,
+                db_size,
+            })
+        };
+        // Sizes 0 (unknown), 10, 12, 8 (smaller), 9.
+        commit(2, 0);
+        commit(4, 10);
+        commit(6, 12);
+        commit(8, 8);
+        commit(9, 9);
+        let generation = shared
+            .read()
+            .runtime
+            .frame_generation
+            .load(Ordering::Acquire);
+        // The generation a reader saw, its last and new max frames, the pages it drops.
+        type Case = (Option<u64>, u64, u64, Option<Vec<u64>>);
+        let cases: [Case; 7] = [
+            (Some(generation), 4, 6, Some(vec![3, 5])),
+            (Some(generation), 4, 4, Some(vec![])),
+            // The first commit's size was not known, so neither whether the next one shrank.
+            (Some(generation), 0, 2, None),
+            (Some(generation), 2, 4, None),
+            (Some(generation), 6, 8, None),
+            (Some(generation), 8, 9, Some(vec![1])),
+            (generation.checked_sub(1), 4, 6, None),
+        ];
+        for (seen, after, upto, pages) in cases {
+            let (current, written) = coordination.pages_written_after(seen, after, upto);
+            assert_eq!(current, generation);
+            let written = written.map(|mut written| {
+                written.sort_unstable();
+                written
+            });
+            assert_eq!(written, pages, "{seen:?} ({after}, {upto}]");
+        }
+        // A restart starts a new generation, whose commits start from the last size.
+        assert!(coordination.try_read_mark_exclusive(0));
+        coordination.begin_restart(&MemoryIO::new()).unwrap();
+        coordination.end_restart();
+        coordination.unlock_read_mark(0);
+        let restarted = shared
+            .read()
+            .runtime
+            .frame_generation
+            .load(Ordering::Acquire);
+        assert_eq!(restarted, generation + 1);
+        assert_eq!(
+            coordination.pages_written_after(Some(generation), 8, 9),
+            (restarted, None)
+        );
+        commit(1, 9);
+        assert_eq!(
+            coordination.pages_written_after(Some(restarted), 0, 1),
+            (restarted, Some(vec![]))
+        );
+    }
+
     #[test]
     fn latest_frame_in_range_returns_the_newest_frame_inside_the_range() {
         let shared = WalFileShared::new_noop();
@@ -7828,6 +8071,7 @@ pub mod test {
             max_frame: 12,
             last_checksum: (144, 233),
             transaction_count: 12,
+            db_size: 0,
         });
         let published = coordination.load_snapshot();
         assert_eq!(published.max_frame, 12);
@@ -8314,6 +8558,7 @@ pub mod test {
             max_frame: 21,
             last_checksum: (55, 89),
             transaction_count: 10,
+            db_size: 0,
         });
         assert_eq!(
             coordination_a.load_snapshot(),
@@ -8379,6 +8624,7 @@ pub mod test {
             max_frame: 4,
             last_checksum: (55, 89),
             transaction_count: 10,
+            db_size: 0,
         });
         coordination.end_write_tx();
 
@@ -8552,6 +8798,7 @@ pub mod test {
             max_frame: snapshot_b.max_frame,
             last_checksum: snapshot_b.last_checksum,
             transaction_count: snapshot_b.transaction_count,
+            db_size: 0,
         });
 
         let reader_b1 = ShmWalCoordination::new(shared.clone(), authority.clone());
@@ -8951,6 +9198,7 @@ pub mod test {
             max_frame: 1,
             last_checksum: (31, 37),
             transaction_count: 1,
+            db_size: 0,
         });
 
         authority.mark_frame_index_overflowed_for_tests();
@@ -8960,6 +9208,7 @@ pub mod test {
             max_frame: 3,
             last_checksum: (41, 43),
             transaction_count: 2,
+            db_size: 0,
         });
 
         let snapshot = coordination.load_snapshot();
