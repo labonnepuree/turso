@@ -3762,9 +3762,18 @@ fn test_fts_column_order_agnostic(tmp_db: TempDatabase) {
         &conn,
         "SELECT id, fts_score(body, title, 'database') as score FROM articles WHERE (body, title) MATCH 'database' ORDER BY score DESC",
     );
-    assert_that!(rows_score_reversed)
+    assert_that!(rows_score_reversed.clone())
         .named("fts_score rows for the reversed column order")
         .has_length(2);
+    // The index computes the score whatever the columns' order: it was 0 when the order differed.
+    let rows_score_standard = limbo_exec_rows(
+        &conn,
+        "SELECT id, fts_score(title, body, 'database') as score FROM articles WHERE (title, body) MATCH 'database' ORDER BY score DESC",
+    );
+    assert_eq!(rows_score_reversed, rows_score_standard);
+    assert!(rows_score_standard
+        .iter()
+        .all(|row| matches!(row[1], rusqlite::types::Value::Real(score) if score > 0.0)));
 }
 
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -7470,4 +7479,711 @@ fn fts_drop_index_fails_while_an_fts_query_is_reading(tmp_db: TempDatabase) {
     conn.execute("DROP INDEX fx").unwrap();
     let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
     assert_eq!(integrity, vec![("ok".to_string(),)]);
+}
+
+/// `+(prose:w run:w)` inside an AND runs as a seeking two-field union. A third clause that matches
+/// nothing keeps Tantivy's buffered union in place: both return the same documents with the same
+/// score bits, over enough documents that the AND seeks beyond the buffered window.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_two_field_union_scores_like_buffered_union(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE w(id INTEGER PRIMARY KEY, prose TEXT, run TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX w_fts ON w USING fts (prose, run) WITH (weights='prose=1.0,run=2.0')",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO w SELECT value,
+           trim(CASE WHEN value % 2 = 0 THEN 'alpha ' ELSE '' END
+             || CASE WHEN value % 3 = 0 THEN 'beta ' ELSE '' END
+             || CASE WHEN value % 5 = 0 THEN 'gamma gamma ' ELSE '' END
+             || CASE WHEN value % 7 = 0 THEN 'delta ' ELSE '' END
+             || CASE WHEN value % 17 = 0 THEN 'filler words here ' ELSE '' END),
+           trim(CASE WHEN value % 11 = 0 THEN 'alpha alpha ' ELSE '' END
+             || CASE WHEN value % 13 = 0 THEN 'beta ' ELSE '' END
+             || CASE WHEN value % 4 = 1 THEN 'gamma delta ' ELSE '' END
+             || CASE WHEN value % 9 = 0 THEN 'more filler ' ELSE '' END)
+         FROM generate_series(1, 20000)",
+    )
+    .unwrap();
+    let searches: [&[&str]; 5] = [
+        &["alpha", "beta"],
+        &["beta", "gamma", "delta"],
+        &["alpha", "gamma"],
+        &["delta", "filler"],
+        &["alpha", "beta", "gamma", "delta"],
+    ];
+    for words in searches {
+        let two: Vec<String> = words
+            .iter()
+            .map(|w| format!("+(prose:{w} run:{w})"))
+            .collect();
+        let three: Vec<String> = words
+            .iter()
+            .map(|w| format!("+(prose:{w} run:{w} prose:nosuchword)"))
+            .collect();
+        let sql = |m: String| {
+            format!(
+                "SELECT id, fts_score(prose, run, '{m}') AS score FROM w \
+                 WHERE fts_match(prose, run, '{m}') ORDER BY score DESC, id"
+            )
+        };
+        let seeking = limbo_exec_rows(&conn, &sql(two.join(" ")));
+        let buffered = limbo_exec_rows(&conn, &sql(three.join(" ")));
+        assert!(!seeking.is_empty(), "{words:?} matched nothing");
+        assert_eq!(seeking, buffered, "{words:?}");
+    }
+}
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+mod fts5_scoring;
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+mod fts_mapped_files;
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+mod fts_unicode61;
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+mod review_union;
+
+/// `OPTIMIZE INDEX name LIMIT bytes` (ADR 0337 rule 18) steps a merge built off the writer. A
+/// step starts building the segments that hold tombstones, smallest first while they fit in the
+/// limit (at least one), or else the small segments the write path's merge would choose. Later
+/// steps write the merged rows a few at a time, swap them in, then delete the rows they replaced.
+/// Each step answers the bytes left. Searches see every live row between steps, a delete made
+/// while a merge builds applies to the merged segment, and steps until 0 leave no deleted row and
+/// no row of a replaced segment.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test(mvcc)]
+fn test_fts_optimize_limit_steps_a_merge_built_off_the_writer(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    for segment in 0..6 {
+        conn.execute(format!(
+            "INSERT INTO docs SELECT value, 'common row ' || value FROM generate_series({}, {})",
+            segment * 20,
+            segment * 20 + 19
+        ))
+        .unwrap();
+    }
+    let segments = || {
+        fts_stats_in_txn(&tmp_db, &conn, "docs", "docs_fts")
+            .segment_count
+            .unwrap()
+    };
+    let step = |limit: i64| -> i64 {
+        let rows = limbo_exec_rows(&conn, &format!("OPTIMIZE INDEX docs_fts LIMIT {limit}"));
+        match rows.as_slice() {
+            [row] => match row.as_slice() {
+                [rusqlite::types::Value::Integer(bytes)] => *bytes,
+                other => panic!("unexpected answer {other:?}"),
+            },
+            other => panic!("unexpected answer {other:?}"),
+        }
+    };
+    let matches = || match limbo_exec_rows(
+        &conn,
+        "SELECT count(*) FROM docs WHERE fts_match(body, 'common')",
+    )
+    .as_slice()
+    {
+        [row] => match row.as_slice() {
+            [rusqlite::types::Value::Integer(count)] => *count,
+            other => panic!("unexpected count {other:?}"),
+        },
+        other => panic!("unexpected count {other:?}"),
+    };
+    // Steps until the answer is 0, the build running meanwhile on its own thread.
+    let drain = |limit: i64, live: i64| {
+        let mut steps = 0;
+        while step(limit) > 0 {
+            assert_eq!(matches(), live, "after step {steps}");
+            steps += 1;
+            assert!(steps < 1_000_000, "the steps never ended");
+        }
+    };
+    assert_eq!(segments(), 6);
+    assert_eq!(step(1), 0, "no tombstone, nothing to do");
+
+    // One delete in each of three segments: a 1-byte limit rewrites one segment a merge.
+    conn.execute("DELETE FROM docs WHERE id IN (25, 65, 85)")
+        .unwrap();
+    drain(1, 117);
+    assert_eq!(
+        segments(),
+        6,
+        "each merge rewrote one segment, the others stayed"
+    );
+
+    // A delete made after the build started applies to the merged segment.
+    conn.execute("DELETE FROM docs WHERE id = 5").unwrap();
+    assert!(step(1) > 0);
+    conn.execute("DELETE FROM docs WHERE id = 6").unwrap();
+    drain(1, 115);
+
+    // A limit above every segment merges them all, through as many merges as it takes.
+    conn.execute("DELETE FROM docs WHERE id = 105").unwrap();
+    drain(1 << 30, 114);
+    assert_eq!(segments(), 1);
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT id FROM docs WHERE fts_match(body, 'common') AND id IN (5, 6, 25, 65, 85, 105)"
+        ),
+        Vec::<Vec<rusqlite::types::Value>>::new()
+    );
+
+    // No tombstone is left, and every chunk row belongs to a registered segment.
+    conn.execute("BEGIN").unwrap();
+    let _ = limbo_exec_rows(&conn, "SELECT count(*) FROM docs");
+    let mut dumper =
+        turso_core::index_method::fts::FtsBackingRowDumper::new(&conn, MAIN_DB_ID, "docs_fts")
+            .unwrap();
+    run(&tmp_db, || dumper.step()).unwrap();
+    let rows = std::mem::take(&mut dumper.rows);
+    drop(dumper);
+    conn.execute("ROLLBACK").unwrap();
+    let registered: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|(path, ..)| path.strip_prefix("fts2/seg/"))
+        .collect();
+    assert_eq!(registered.len(), 1);
+    for (path, ..) in &rows {
+        assert!(!path.starts_with("fts2/tomb/"), "{path}");
+        if let Some(rest) = path.strip_prefix("fts2/chunk/") {
+            let segment = rest.split('/').next().unwrap();
+            assert!(registered.contains(segment), "{path} outlived its segment");
+        }
+    }
+}
+
+/// A step of a merge deletes one chunk row, or at most 64 smaller rows: each row it deletes costs a
+/// seek and a read of its whole record, and under MVCC the whole record goes to the log, while
+/// the step holds the writer. Steps until 0 still delete every row the merge replaced.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test(mvcc)]
+fn test_fts_merge_delete_steps_are_bounded(tmp_db: TempDatabase) {
+    const CHUNK: usize = 512 * 1024;
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    // A segment whose term dictionary spans several chunk rows: 1,000 documents (the write path
+    // makes a segment of each 1,000) of 120 tokens no other document has. Two `printf` keep the
+    // expression shallow: a chain of `||` this long overflows a test thread's stack.
+    let printf = |slots: std::ops::Range<u64>| {
+        let formats: Vec<String> = slots.clone().map(|slot| format!("%dk{slot}")).collect();
+        let tokens: Vec<String> = slots
+            .map(|slot| {
+                format!(
+                    "(value * {} + {slot}) % 4294967296",
+                    2_654_435_761u64 + 2 * slot
+                )
+            })
+            .collect();
+        format!("printf('{}', {})", formats.join(" "), tokens.join(", "))
+    };
+    conn.execute(format!(
+        "INSERT INTO docs SELECT value, {} || ' ' || {} FROM generate_series(1, 1000)",
+        printf(0..60),
+        printf(60..120)
+    ))
+    .unwrap();
+    // Twelve small segments.
+    for segment in 0..12 {
+        conn.execute(format!(
+            "INSERT INTO docs SELECT value, 'small row ' || value FROM generate_series({}, {})",
+            10_000 + segment * 5,
+            10_000 + segment * 5 + 4
+        ))
+        .unwrap();
+    }
+    let dump = || -> Vec<(String, i64, usize)> {
+        conn.execute("BEGIN").unwrap();
+        let _ = limbo_exec_rows(&conn, "SELECT count(*) FROM docs");
+        let mut dumper =
+            turso_core::index_method::fts::FtsBackingRowDumper::new(&conn, MAIN_DB_ID, "docs_fts")
+                .unwrap();
+        run(&tmp_db, || dumper.step()).unwrap();
+        let rows = std::mem::take(&mut dumper.rows);
+        drop(dumper);
+        conn.execute("ROLLBACK").unwrap();
+        rows.into_iter()
+            .map(|(path, chunk_no, len, _)| (path, chunk_no, len))
+            .collect()
+    };
+    let step = || -> i64 {
+        match limbo_exec_rows(&conn, "OPTIMIZE INDEX docs_fts LIMIT 1073741824").as_slice() {
+            [row] => match row.as_slice() {
+                [rusqlite::types::Value::Integer(bytes)] => *bytes,
+                other => panic!("unexpected answer {other:?}"),
+            },
+            other => panic!("unexpected answer {other:?}"),
+        }
+    };
+    let mut rows = dump();
+    let mut files: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (path, _, len) in &rows {
+        *files.entry(path.as_str()).or_default() += len;
+    }
+    assert!(
+        rows.iter()
+            .any(|(path, chunk_no, _)| path.starts_with("fts2/chunk/") && *chunk_no >= 2),
+        "a file of the large segment spans three chunk rows: {:?}",
+        files
+            .iter()
+            .filter(|(_, len)| **len > 65536)
+            .collect::<Vec<_>>()
+    );
+
+    // One delete in each segment: one merge rewrites all thirteen.
+    conn.execute("DELETE FROM docs WHERE id = 1 OR (id >= 10000 AND id % 5 = 0)")
+        .unwrap();
+    let mut whole_chunks = 0;
+    let mut steps = 0;
+    loop {
+        let left = step();
+        let next = dump();
+        let gone: Vec<&(String, i64, usize)> =
+            rows.iter().filter(|row| !next.contains(row)).collect();
+        assert!(gone.len() <= 64, "step {steps} deleted {} rows", gone.len());
+        let chunks: Vec<usize> = gone
+            .iter()
+            .filter(|(path, ..)| path.starts_with("fts2/chunk/"))
+            .map(|(_, _, len)| *len)
+            .collect();
+        assert!(
+            chunks.len() <= 1 || chunks.iter().sum::<usize>() <= CHUNK,
+            "step {steps} deleted chunk rows of {chunks:?} bytes"
+        );
+        whole_chunks += chunks.iter().filter(|len| **len == CHUNK).count();
+        rows = next;
+        if left == 0 {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 100_000, "the steps never ended");
+    }
+    assert!(
+        whole_chunks >= 2,
+        "the large segment's whole chunk rows went one a step"
+    );
+
+    // No row of a replaced segment is left, and searches see every live row.
+    let registered: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|(path, ..)| path.strip_prefix("fts2/seg/"))
+        .collect();
+    assert_eq!(registered.len(), 1);
+    for (path, ..) in &rows {
+        assert!(
+            !path.starts_with("fts2/tomb/") && !path.starts_with("fts2/gc/"),
+            "{path}"
+        );
+        if let Some(rest) = path.strip_prefix("fts2/chunk/") {
+            let segment = rest.split('/').next().unwrap();
+            assert!(registered.contains(segment), "{path} outlived its segment");
+        }
+    }
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT count(*) FROM docs WHERE fts_match(body, 'small')"
+        ),
+        vec![vec![rusqlite::types::Value::Integer(48)]]
+    );
+}
+
+/// A merge stopped by a crash leaves no row behind. Stopped after it staged its chunk rows and
+/// before its swap, the merged segment's rows have no registry row; stopped after the swap and
+/// before its deletes, the inputs' chunk rows stay, and the tombstone of the row it dropped names
+/// no document. The list of rows to delete lived in the stopped process: the next one's steps
+/// find them, by the `fts2/gc/` rows a merge writes and by the tombstones that name no document,
+/// and delete them before they answer 0.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test(mvcc)]
+fn test_fts_merge_stopped_by_a_crash_leaves_no_row_behind(tmp_db: TempDatabase) {
+    let path = tmp_db.path.clone();
+    let (opts, flags, mvcc) = (tmp_db.db_opts, tmp_db.db_flags, tmp_db.enable_mvcc);
+    let mut db = tmp_db;
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    for segment in 0..4 {
+        conn.execute(format!(
+            "INSERT INTO docs SELECT value, 'common row ' || value FROM generate_series({}, {})",
+            segment * 20,
+            segment * 20 + 19
+        ))
+        .unwrap();
+    }
+    drop(conn);
+    let step = |conn: &Arc<turso_core::Connection>| -> i64 {
+        match limbo_exec_rows(conn, "OPTIMIZE INDEX docs_fts LIMIT 1").as_slice() {
+            [row] => match row.as_slice() {
+                [rusqlite::types::Value::Integer(bytes)] => *bytes,
+                other => panic!("unexpected answer {other:?}"),
+            },
+            other => panic!("unexpected answer {other:?}"),
+        }
+    };
+    // The backing rows' paths: registered segments, and every other row.
+    let dump = |db: &TempDatabase, conn: &Arc<turso_core::Connection>| -> Vec<String> {
+        conn.execute("BEGIN").unwrap();
+        let _ = limbo_exec_rows(conn, "SELECT count(*) FROM docs");
+        let mut dumper =
+            turso_core::index_method::fts::FtsBackingRowDumper::new(conn, MAIN_DB_ID, "docs_fts")
+                .unwrap();
+        run(db, || dumper.step()).unwrap();
+        let rows = std::mem::take(&mut dumper.rows);
+        drop(dumper);
+        conn.execute("ROLLBACK").unwrap();
+        rows.into_iter().map(|(path, ..)| path).collect()
+    };
+    let registered = |paths: &[String]| -> std::collections::HashSet<String> {
+        paths
+            .iter()
+            .filter_map(|path| path.strip_prefix("fts2/seg/"))
+            .map(str::to_string)
+            .collect()
+    };
+    let stranded = |paths: &[String]| -> Vec<String> {
+        let registered = registered(paths);
+        paths
+            .iter()
+            .filter(|path| {
+                path.strip_prefix("fts2/chunk/")
+                    .is_some_and(|rest| !registered.contains(rest.split('/').next().unwrap()))
+            })
+            .cloned()
+            .collect()
+    };
+    let mut live = 80;
+    for (forgotten, stop_after_swap) in [(5, false), (25, true)] {
+        let conn = db.connect_limbo();
+        conn.execute(format!("DELETE FROM docs WHERE id = {forgotten}"))
+            .unwrap();
+        live -= 1;
+        let before = registered(&dump(&db, &conn));
+        // Step until the merge staged its rows (a segment no registry row names), or until it
+        // swapped them in (an input's registry row is gone, its chunk rows not yet).
+        let mut steps = 0;
+        loop {
+            assert!(step(&conn) > 0, "the merge ended before the stop");
+            let paths = dump(&db, &conn);
+            let swapped = !before.is_subset(&registered(&paths));
+            if !stranded(&paths).is_empty() && swapped == stop_after_swap {
+                break;
+            }
+            steps += 1;
+            assert!(steps < 100_000, "the merge never reached the stop");
+        }
+        // The crash: the process's memory goes, the rows stay.
+        drop(conn);
+        drop(db);
+        db = TempDatabase::builder()
+            .with_db_path(&path)
+            .with_opts(opts)
+            .with_flags(flags)
+            .with_mvcc(mvcc)
+            .build();
+        let conn = db.connect_limbo();
+        let mut steps = 0;
+        while step(&conn) > 0 {
+            steps += 1;
+            assert!(steps < 100_000, "the steps never ended");
+        }
+        let paths = dump(&db, &conn);
+        assert_eq!(
+            stranded(&paths),
+            Vec::<String>::new(),
+            "stop after swap: {stop_after_swap}"
+        );
+        for path in &paths {
+            assert!(!path.starts_with("fts2/gc/"), "{path}");
+            assert!(!path.starts_with("fts2/tomb/"), "{path}");
+        }
+        assert_eq!(
+            limbo_exec_rows(
+                &conn,
+                "SELECT count(*) FROM docs WHERE fts_match(body, 'common')"
+            ),
+            vec![vec![rusqlite::types::Value::Integer(live)]]
+        );
+    }
+}
+
+/// A view over the segment set reuses every segment another view opened unchanged: a new
+/// segment costs one open, not one per segment of the index. Tantivy's reader reopens all of
+/// them on each reload, which took 321 ms at 515 segments.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_new_segment_opens_only_itself(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    for id in 0..6 {
+        conn.execute(format!("INSERT INTO docs VALUES ({id}, 'common row {id}')"))
+            .unwrap();
+    }
+    let count = |conn: &Arc<turso_core::Connection>| {
+        limbo_exec_rows(
+            conn,
+            "SELECT count(*) FROM docs WHERE fts_match(body, 'common')",
+        )
+    };
+    let opens = || {
+        fts_attachment_test_stats(&tmp_db, &conn, "docs", "docs_fts")
+            .segment_opens
+            .unwrap()
+    };
+    assert_eq!(count(&conn), vec![vec![rusqlite::types::Value::Integer(6)]]);
+    let before = opens();
+    conn.execute("INSERT INTO docs VALUES (6, 'common row 6')")
+        .unwrap();
+    assert_eq!(count(&conn), vec![vec![rusqlite::types::Value::Integer(7)]]);
+    assert_eq!(opens() - before, 1, "only the new segment opens");
+    // Another connection's view reuses them all.
+    let other = tmp_db.connect_limbo();
+    let before = opens();
+    assert_eq!(
+        count(&other),
+        vec![vec![rusqlite::types::Value::Integer(7)]]
+    );
+    assert_eq!(opens(), before);
+}
+
+/// Under the default scoring, a one-token prefix, `"w"*` or `w*`, matches the index's terms that
+/// start with `w`: at most `max_expansions` of them, the most frequent first, ties in byte order.
+/// Tantivy's parser alone rejects `"w"*` and reads `w*` as the term `w`.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_one_token_prefix_is_its_most_frequent_terms(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX docs_fts ON docs USING fts(title, body) \
+         WITH (weights = 'title=2.0,body=1.0', max_expansions = 2)",
+    )
+    .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    // One segment per row. Starting with "frank": franklin in 3 rows, frank in 2, frankfurt in 1.
+    for (id, title, body) in [
+        (1, "franklin", "notes"),
+        (2, "minutes", "franklin road"),
+        (3, "report", "franklin"),
+        (4, "frank", "agenda"),
+        (5, "memo", "frank"),
+        (6, "frankfurt", "trip"),
+        (7, "francis", "visit"),
+    ] {
+        conn.execute(format!(
+            "INSERT INTO docs VALUES ({id}, '{title}', '{body}')"
+        ))
+        .unwrap();
+    }
+    let ids = |query: &str| {
+        let mut ids: Vec<String> = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM docs WHERE fts_match(title, body, '{query}')"),
+        )
+        .iter()
+        .map(|row| format!("{:?}", row[0]))
+        .collect();
+        ids.sort();
+        ids
+    };
+    let expected = |list: &[i64]| -> Vec<String> {
+        let mut ids: Vec<String> = list.iter().map(|id| format!("Integer({id})")).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids("\"frank\"*"), expected(&[1, 2, 3, 4, 5]));
+    assert_eq!(ids("frank*"), expected(&[1, 2, 3, 4, 5]));
+    // In the title alone, the three terms are in one row each: frank and frankfurt come first.
+    assert_eq!(ids("title:\"frank\"*"), expected(&[4, 6]));
+    assert_eq!(ids("\"memo\" AND \"frank\"*"), expected(&[5]));
+    assert_eq!(ids("\"zebra\"*"), expected(&[]));
+
+    let ranked = |limit: &str| {
+        limbo_exec_rows(
+            &conn,
+            &format!(
+                "SELECT id, fts_score(title, body, '\"frank\"*') AS score FROM docs \
+                 WHERE fts_match(title, body, '\"frank\"*') ORDER BY score DESC{limit}"
+            ),
+        )
+    };
+    let every = ranked("");
+    for k in [1, 3] {
+        let top = ranked(&format!(" LIMIT {k}"));
+        assert_eq!(top.len(), k);
+        for (rank, row) in top.iter().enumerate() {
+            assert_eq!(format!("{:?}", row[1]), format!("{:?}", every[rank][1]));
+        }
+    }
+}
+
+/// `ORDER BY score DESC LIMIT k` keeps one pruning threshold across segments, and skips the
+/// documents deleted since a segment was written: its rows are the first `k` of every match
+/// ordered by score, for one word (a union of two fields), a union of words and an intersection.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_top_k_across_segments_is_the_top_of_every_match(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX docs_fts ON docs USING fts(title, body) WITH (weights = 'title=2.0,body=1.0')",
+    )
+    .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    // One segment per statement, with the best matches spread over them.
+    for id in 0..40 {
+        let title = "alpha ".repeat(id % 3);
+        let mut body = "alpha ".repeat(id % 5 + 1);
+        if id % 2 == 0 {
+            body.push_str("beta ");
+        }
+        body.push_str(&"filler ".repeat(id % 7));
+        conn.execute(format!(
+            "INSERT INTO docs VALUES ({id}, '{title}', '{body}')"
+        ))
+        .unwrap();
+    }
+    // Deleted after their segments were written: tombstones, among the best matches.
+    conn.execute("DELETE FROM docs WHERE id IN (4, 14, 29)")
+        .unwrap();
+    for query in ["+(title:alpha body:alpha)", "alpha OR beta", "+alpha +beta"] {
+        let ranked = |limit: &str| {
+            limbo_exec_rows(
+                &conn,
+                &format!(
+                    "SELECT id, fts_score(title, body, '{query}') AS score FROM docs \
+                     WHERE fts_match(title, body, '{query}') ORDER BY score DESC{limit}"
+                ),
+            )
+        };
+        let every = ranked("");
+        let scores: HashMap<_, _> = every
+            .iter()
+            .map(|row| (format!("{:?}", row[0]), format!("{:?}", row[1])))
+            .collect();
+        for k in [1, 3, 7] {
+            let top = ranked(&format!(" LIMIT {k}"));
+            assert_eq!(top.len(), k, "{query} LIMIT {k}");
+            for (rank, row) in top.iter().enumerate() {
+                let score = format!("{:?}", row[1]);
+                assert_eq!(score, format!("{:?}", every[rank][1]), "{query} LIMIT {k}");
+                assert_eq!(
+                    scores.get(&format!("{:?}", row[0])),
+                    Some(&score),
+                    "{query}"
+                );
+            }
+        }
+    }
+}
+
+/// `ORDER BY score DESC LIMIT k` of an AND skips the blocks of postings that can't beat the
+/// `k`-th score: its rows are the first `k` of every match ordered by score, for two words, three
+/// words, a word with a one-token prefix, and a word with a group of two rare words and a common
+/// one, as Brain asks them (each word in two fields, one boosted), over segments of several full
+/// blocks, with deleted rows among the best. The best matches of the group hold one rare word or
+/// the other, never both.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_top_k_of_an_and_is_the_top_of_every_match(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, prose TEXT, run TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE INDEX docs_fts ON docs USING fts(prose, run) WITH (weights = 'prose=1.0,run=2.0')",
+    )
+    .unwrap();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    // `word` `times` times.
+    let repeat =
+        |word: &str, times: &str| format!("replace(hex(zeroblob({times})), '00', '{word} ')");
+    // One segment per statement, of 1,500 rows: more than ten full blocks for `alpha`.
+    for segment in 0..3 {
+        conn.execute(format!(
+            "INSERT INTO docs SELECT value, {} || {} || \
+               CASE WHEN value % 3 = 0 THEN 'gamma ' ELSE '' END || \
+               CASE WHEN value % 61 = 5 THEN {} WHEN value % 67 = 9 THEN {} ELSE '' END || \
+               'pre' || (value % 13) || ' ' || {}, \
+               CASE WHEN value % 97 = {segment} THEN 'alpha beta' \
+                    WHEN value % 31 = 0 THEN 'beta' ELSE 'note' END \
+             FROM generate_series({}, {})",
+            repeat("alpha", "1 + value % 4"),
+            repeat("beta", "value % 2 * (1 + value % 5)"),
+            repeat("zeta", "2 + value % 3"),
+            repeat("eta", "2 + value % 4"),
+            repeat("filler", "value % 17"),
+            segment * 1500,
+            segment * 1500 + 1499
+        ))
+        .unwrap();
+    }
+    let queries = [
+        r#""alpha" AND "beta""#,
+        r#""alpha" AND "beta" AND "gamma""#,
+        r#""alpha" AND "pre"*"#,
+        r#""alpha" AND ("zeta" OR "eta" OR "note")"#,
+        // A clause of one term drives when it is the rarest, whatever its bound.
+        r#""alpha" AND run:"note""#,
+    ];
+    let ranked = |query: &str, limit: &str| {
+        limbo_exec_rows(
+            &conn,
+            &format!(
+                "SELECT id, fts_score(prose, run, '{query}') AS score FROM docs \
+                 WHERE fts_match(prose, run, '{query}') ORDER BY score DESC{limit}"
+            ),
+        )
+    };
+    // Deleted after their segments were written: tombstones among the best matches.
+    for query in queries {
+        let best = ranked(query, " LIMIT 4");
+        let rusqlite::types::Value::Integer(id) = best[1][0] else {
+            panic!("{query}: {best:?}");
+        };
+        conn.execute(format!("DELETE FROM docs WHERE id = {id}"))
+            .unwrap();
+    }
+    for query in queries {
+        let every = ranked(query, "");
+        assert!(every.len() > 500, "{query}: {} matches", every.len());
+        let scores: HashMap<_, _> = every
+            .iter()
+            .map(|row| (format!("{:?}", row[0]), format!("{:?}", row[1])))
+            .collect();
+        for k in [1, 10, 50] {
+            let top = ranked(query, &format!(" LIMIT {k}"));
+            assert_eq!(top.len(), k, "{query} LIMIT {k}");
+            for (rank, row) in top.iter().enumerate() {
+                let score = format!("{:?}", row[1]);
+                assert_eq!(score, format!("{:?}", every[rank][1]), "{query} LIMIT {k}");
+                assert_eq!(
+                    scores.get(&format!("{:?}", row[0])),
+                    Some(&score),
+                    "{query} LIMIT {k}: {:?}",
+                    row[0]
+                );
+            }
+        }
+    }
 }

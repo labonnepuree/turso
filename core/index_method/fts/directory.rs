@@ -60,6 +60,10 @@ impl Deref for FileByteSlice {
 // remains at the same address while this holder exists, even if it is moved.
 unsafe impl StableDeref for FileByteSlice {}
 
+pub(super) fn owned_bytes(bytes: FileBytes) -> OwnedBytes {
+    OwnedBytes::new(FileByteSlice(bytes))
+}
+
 /// In-memory file handle over resident bytes.
 pub(super) struct InMemoryFileHandle {
     data: OwnedBytes,
@@ -109,19 +113,19 @@ fn noop_lock() -> DirectoryLock {
 /// from the visible registry rows; no stored file ever carries that name.
 #[derive(Clone)]
 pub(super) struct SnapshotDirectory {
-    files: Arc<HashMap<PathBuf, FileBytes>>,
-    meta_json: FileBytes,
+    files: Arc<HashMap<PathBuf, OwnedBytes>>,
+    meta_json: OwnedBytes,
 }
 
 impl SnapshotDirectory {
-    pub fn new(files: HashMap<PathBuf, FileBytes>, meta_json: DynVec<u8>) -> Self {
+    pub fn new(files: HashMap<PathBuf, OwnedBytes>, meta_json: DynVec<u8>) -> Self {
         Self {
             files: Arc::new(files),
-            meta_json: Arc::new(meta_json),
+            meta_json: owned_bytes(Arc::new(meta_json)),
         }
     }
 
-    fn lookup(&self, path: &Path) -> Option<&FileBytes> {
+    fn lookup(&self, path: &Path) -> Option<&OwnedBytes> {
         if path == Path::new(TANTIVY_META_FILE) {
             return Some(&self.meta_json);
         }
@@ -144,7 +148,7 @@ impl Directory for SnapshotDirectory {
         path: &Path,
     ) -> std::result::Result<Arc<dyn FileHandle>, OpenReadError> {
         let data = match self.lookup(path) {
-            Some(data) => OwnedBytes::new(FileByteSlice(Arc::clone(data))),
+            Some(data) => data.clone(),
             None => return Err(OpenReadError::FileDoesNotExist(path.to_path_buf())),
         };
         Ok(Arc::new(InMemoryFileHandle { data }))

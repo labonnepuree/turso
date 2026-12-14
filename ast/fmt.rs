@@ -581,11 +581,15 @@ impl WriteSql for Stmt {
                 }
                 Ok(())
             }
-            Self::Optimize { idx_name } => {
+            Self::Optimize { idx_name, limit } => {
                 s.keyword("OPTIMIZE")?;
                 s.keyword("INDEX")?;
                 if let Some(name) = idx_name {
                     name.write_sql(s, context)?;
+                }
+                if let Some(limit) = limit {
+                    s.keyword("LIMIT")?;
+                    limit.write_sql(s, context)?;
                 }
                 Ok(())
             }

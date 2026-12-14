@@ -24,7 +24,8 @@ fn field_weights_accept_finite_positive_boundaries() {
         ("+1", 1.0),
         ("3.4028235e38", f32::MAX),
     ] {
-        let weights = parse_field_weights(&format!("title={input},body=2"), &columns).unwrap();
+        let weights =
+            parse_field_weights(&format!("title={input},body=2"), &columns, false).unwrap();
         assert_eq!(weights["title"], expected, "{input}");
         assert_eq!(weights["body"], 2.0);
     }
@@ -236,7 +237,10 @@ fn snapshot_directory_reads_shared_file_bytes_without_copying() {
         <DynVec<u8> as TursoVecInExt<u8, DynAllocator>>::new_in(DynAllocator::default());
     bytes.try_extend([3, 5, 7, 11, 13]).unwrap();
     let data = Arc::new(bytes);
-    let files = HashMap::from_iter([(path.to_path_buf(), Arc::clone(&data))]);
+    let files = HashMap::from_iter([(
+        path.to_path_buf(),
+        directory::owned_bytes(Arc::clone(&data)),
+    )]);
     let mut meta_json =
         <DynVec<u8> as TursoVecInExt<u8, DynAllocator>>::new_in(DynAllocator::default());
     meta_json.try_extend(b"metadata".iter().copied()).unwrap();
@@ -303,6 +307,36 @@ fn build_and_load_segment(
 }
 
 #[test]
+fn limited_merge_spares_a_large_clean_segment_until_its_peers_grow() {
+    let attachment = test_attachment();
+    let text = (0..4096)
+        .map(|n| format!("token{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (large, _) = build_and_load_segment(&attachment, &[(1, &text)]);
+    let (small, _) = build_and_load_segment(&attachment, &[(2, "recent")]);
+    let (next, _) = build_and_load_segment(&attachment, &[(3, "new")]);
+    let (peer, _) = build_and_load_segment(&attachment, &[(4, &text)]);
+    let limit = large.bytes() + small.bytes() + next.bytes() + peer.bytes();
+    let mut cursor = FtsCursor::new(&attachment);
+    cursor.segments = vec![large.clone(), small.clone()];
+    assert_eq!(cursor.step_bytes_left(limit), 0);
+
+    cursor.segments.push(next.clone());
+    assert_eq!(
+        cursor.step_candidates(limit),
+        HashSet::from_iter([small.id(), next.id()])
+    );
+    cursor.segments = vec![large.clone(), peer.clone()];
+    assert_eq!(
+        cursor.step_candidates(limit),
+        HashSet::from_iter([large.id(), peer.id()])
+    );
+    cursor.segments[0].deleted.insert(0);
+    assert_eq!(cursor.step_candidates(1), HashSet::from_iter([large.id()]));
+}
+
+#[test]
 fn segment_build_round_trips_through_synthesized_snapshot() {
     let attachment = test_attachment();
     let (segment, rows) = build_and_load_segment(
@@ -325,7 +359,7 @@ fn segment_build_round_trips_through_synthesized_snapshot() {
     cursor.segments = vec![segment];
     cursor.snapshot_loaded = true;
     cursor.ensure_searcher().unwrap();
-    let searcher = cursor.searcher.as_ref().unwrap();
+    let searcher = cursor.view.as_deref().unwrap();
     assert_eq!(searcher.num_docs(), 3);
 
     let parser = cursor.cached_parser.as_ref().unwrap();
@@ -349,7 +383,12 @@ fn merged_segment_files_can_be_rekeyed_to_a_minted_id() {
         .data
         .files
         .iter()
-        .map(|(name, bytes)| (PathBuf::from(name), Arc::clone(bytes)))
+        .map(|(name, bytes)| {
+            let mut data =
+                DynVec::try_with_capacity_in(bytes.len(), DynAllocator::default()).unwrap();
+            data.try_extend(bytes.as_slice().iter().copied()).unwrap();
+            (PathBuf::from(name), Arc::new(data))
+        })
         .collect();
     let renamed = rename_segment_files(files.clone(), &segment.id(), &minted).unwrap();
     assert_eq!(renamed.len(), files.len());
@@ -372,7 +411,7 @@ fn merged_segment_files_can_be_rekeyed_to_a_minted_id() {
     cursor.segments = vec![rekeyed];
     cursor.snapshot_loaded = true;
     cursor.ensure_searcher().unwrap();
-    let searcher = cursor.searcher.as_ref().unwrap();
+    let searcher = cursor.view.as_deref().unwrap();
     let (query, _) = cursor
         .cached_parser
         .as_ref()
@@ -421,7 +460,7 @@ fn tombstoned_docs_are_invisible_at_the_reader_level() {
     cursor.segments = vec![segment];
     cursor.snapshot_loaded = true;
     cursor.ensure_searcher().unwrap();
-    let searcher = cursor.searcher.as_ref().unwrap();
+    let searcher = cursor.view.as_deref().unwrap();
     assert_eq!(searcher.num_docs(), 2);
     let parser = cursor.cached_parser.as_ref().unwrap();
     let (query, _) = parser.parse_query_lenient("hello");
@@ -456,6 +495,46 @@ fn rowid_lookup_uses_current_deletes_with_reordered_segments() {
     assert!(cursor.live_postings_for_rowid(99).unwrap().is_empty());
 }
 
+/// A segment's identities read in place from their encoding answer as the
+/// decoded ones: each position's identity, each identity's position, and the
+/// positions of a tombstone set smaller or larger than the segment. Bytes that
+/// are not an encoding of that many documents read as none.
+#[test]
+fn encoded_identities_answer_as_the_decoded_ones() {
+    let raw = [9u128, 3, u128::MAX, 7, 1 << 70, 5, 0];
+    let identities =
+        SegmentIdentities::new(raw.iter().map(|raw| DocumentIdentity::new(*raw)).collect());
+    let encoded = identities.encode();
+    let read = SegmentIdentities::from_encoded(OwnedBytes::new(encoded.clone()), 7).unwrap();
+    assert_eq!(read, identities);
+    assert_eq!(read.resident_bytes(), 0);
+    for (position, raw) in raw.iter().enumerate() {
+        let identity = DocumentIdentity::new(*raw);
+        assert_eq!(read.identity_of(position as u32), Some(identity));
+        assert_eq!(read.position_of(identity), Some(position as u32));
+    }
+    assert_eq!(read.identity_of(7), None);
+    assert_eq!(read.position_of(DocumentIdentity::new(4)), None);
+    for tombstones in [vec![7u128, 4, 0], (0..20).collect()] {
+        let tombstones: HashSet<DocumentIdentity> =
+            tombstones.into_iter().map(DocumentIdentity::new).collect();
+        assert_eq!(
+            read.tombstoned_positions(&tombstones),
+            identities.tombstoned_positions(&tombstones)
+        );
+    }
+    let mut wrong_magic = encoded.clone();
+    wrong_magic[0] ^= 1;
+    for (bytes, docs) in [
+        (encoded.clone(), 6),
+        (encoded[..encoded.len() - 1].to_vec(), 7),
+        (wrong_magic, 7),
+        (Vec::new(), 0),
+    ] {
+        assert!(SegmentIdentities::from_encoded(OwnedBytes::new(bytes), docs).is_none());
+    }
+}
+
 fn identities_of(segment: &LoadedSegment) -> Vec<DocumentIdentity> {
     (0..segment.descriptor.max_doc)
         .map(|position| segment.data.identities.identity_of(position).unwrap())
@@ -481,11 +560,11 @@ fn segment_load_reads_the_identities_the_build_wrote() {
 
     // A segment loaded from storage reads its identities from the fast
     // field. A merged segment and every cache miss do the same.
-    let files: HashMap<PathBuf, FileBytes> = segment
+    let files: HashMap<PathBuf, OwnedBytes> = segment
         .data
         .files
         .iter()
-        .map(|(name, bytes)| (PathBuf::from(name), Arc::clone(bytes)))
+        .map(|(name, bytes)| (PathBuf::from(name), bytes.clone()))
         .collect();
     let scratch = attachment.shared.scratch_index(&attachment.schema).unwrap();
     let read_back = read_segment_identities(
@@ -502,7 +581,7 @@ fn segment_load_reads_the_identities_the_build_wrote() {
     let mut cursor = FtsCursor::new(&attachment);
     cursor.segments = vec![segment];
     cursor.ensure_searcher().unwrap();
-    let reader = &cursor.searcher.as_ref().unwrap().segment_readers()[0];
+    let reader = &cursor.view.as_deref().unwrap().segment_readers()[0];
     let hi = reader.fast_fields().u64(IDENTITY_HI_FIELD).unwrap();
     let lo = reader.fast_fields().u64(IDENTITY_LO_FIELD).unwrap();
     for (position, identity) in written.iter().enumerate() {
@@ -554,7 +633,11 @@ fn segment_load_rejects_the_old_identity_field() {
         &attachment.schema,
         id,
         1,
-        directory.captured_files(),
+        directory
+            .captured_files()
+            .into_iter()
+            .map(|(name, data)| (name, directory::owned_bytes(data)))
+            .collect(),
         &DynAllocator::default(),
     )
     .unwrap_err();
@@ -703,29 +786,23 @@ fn merge_keeps_document_identities_and_retires_only_dropped_tombstones() {
 }
 
 #[test]
-fn snapshots_with_different_segment_sets_do_not_share_searchers() {
+fn segments_opened_with_other_tombstones_are_not_shared() {
     let attachment = test_attachment();
     let (segment_a, _) = build_and_load_segment(&attachment, &[(1, "alpha")]);
     let (segment_b, _) = build_and_load_segment(&attachment, &[(2, "beta")]);
-
-    let key_a = searcher_key(std::slice::from_ref(&segment_a));
-    let key_ab = searcher_key(&[segment_a.clone(), segment_b]);
-    assert_ne!(key_a, key_ab);
+    assert_ne!(open_segment_key(&segment_a), open_segment_key(&segment_b));
 
     // Tombstone state is part of the identity.
     let mut tombstoned = segment_a.clone();
     tombstoned.deleted.insert(0);
-    assert_ne!(
-        searcher_key(std::slice::from_ref(&segment_a)),
-        searcher_key(std::slice::from_ref(&tombstoned))
-    );
+    assert_ne!(open_segment_key(&segment_a), open_segment_key(&tombstoned));
 }
 
 #[test]
 fn segment_byte_cache_keeps_newest_and_respects_budget() {
     let mut cache = SegmentByteCache::default();
     let make_data = |bytes: usize| {
-        let mut files = HashMap::default();
+        let mut files = ResidentFiles::default();
         let mut data = DynVec::try_with_capacity_in(bytes, DynAllocator::default()).unwrap();
         data.try_extend(std::iter::repeat_n(0u8, bytes)).unwrap();
         files.insert("f".to_string(), Arc::new(data));
@@ -762,8 +839,8 @@ fn zero_cache_limit_removes_searchers_and_segment_bytes() {
     cursor.segments = vec![segment.clone()];
     cursor.snapshot_loaded = true;
     cursor.ensure_searcher().unwrap();
-    let key = searcher_key(&cursor.segments);
-    assert!(cursor.shared.searchers.lock().get(&key).is_some());
+    let key = open_segment_key(&segment);
+    assert!(cursor.shared.open_segments.lock().get(&key).is_some());
     cursor
         .shared
         .segment_bytes
@@ -771,25 +848,26 @@ fn zero_cache_limit_removes_searchers_and_segment_bytes() {
         .put(segment.id(), segment.data.clone(), usize::MAX);
 
     set_fts_retained_cache_bytes_for_test(Some(0));
-    let old_searcher_removed = cursor.shared.searchers.lock().get(&key).is_none();
+    let old_searcher_removed = cursor.shared.open_segments.lock().get(&key).is_none();
     let cached_segment_bytes = cursor.shared.segment_bytes.lock().get(&segment.id());
     cursor.invalidate_snapshot_view();
     let rebuild_result = cursor.ensure_searcher();
-    let new_searcher_not_cached = cursor.shared.searchers.lock().get(&key).is_none();
+    let new_searcher_not_cached = cursor.shared.open_segments.lock().get(&key).is_none();
     set_fts_retained_cache_bytes_for_test(None);
 
     assert!(old_searcher_removed);
     assert!(cached_segment_bytes.is_none());
     rebuild_result.unwrap();
     assert!(new_searcher_not_cached);
-    assert_eq!(cursor.searcher.as_ref().unwrap().num_docs(), 2);
+    assert_eq!(cursor.view.as_ref().unwrap().num_docs(), 2);
 }
 
 #[test]
 fn segment_byte_cache_counts_spare_file_capacity() {
     let mut bytes = DynVec::try_with_capacity_in(128, DynAllocator::default()).unwrap();
     bytes.try_extend([1, 2]).unwrap();
-    let files = HashMap::from_iter([("f".to_string(), Arc::new(bytes))]);
+    let mut files = ResidentFiles::default();
+    files.insert("f".to_string(), Arc::new(bytes));
     let segment = SegmentData::new(files, SegmentIdentities::new(Vec::new()));
 
     assert_eq!(segment.files["f"].len(), 2);
@@ -812,7 +890,15 @@ fn query_rowid_readers_follow_cached_searcher_order_and_snapshot() {
     let mut cached = FtsCursor::new(&attachment);
     cached.segments = vec![second, first];
     cached.ensure_searcher().unwrap();
-    assert!(Arc::ptr_eq(&original.rowid_readers, &cached.rowid_readers));
+    // The same segments in another order share each opened segment.
+    let shared = |a: &FtsCursor, b: &FtsCursor| {
+        let (a, b) = (a.view.as_deref().unwrap(), b.view.as_deref().unwrap());
+        b.open
+            .iter()
+            .filter(|open| a.open.iter().any(|other| Arc::ptr_eq(open, other)))
+            .count()
+    };
+    assert_eq!(shared(&original, &cached), 2);
 
     for cursor in [&mut original, &mut cached] {
         for pattern in [FTS_PATTERN_MATCH, FTS_PATTERN_COMBINED] {
@@ -854,7 +940,7 @@ fn query_rowid_readers_follow_cached_searcher_order_and_snapshot() {
     assert!(cached.rowid_readers.is_empty());
     let deleted = query_hits(&mut cached, FTS_PATTERN_COMBINED_ORDERED_LIMIT, "alpha", 1);
     assert_eq!(deleted[0].0, 400);
-    assert!(!Arc::ptr_eq(&original.rowid_readers, &cached.rowid_readers));
+    assert_eq!(shared(&original, &cached), 1);
     assert_eq!(
         query_hits(&mut original, FTS_PATTERN_COMBINED_ORDERED, "alpha", -1),
         ranked

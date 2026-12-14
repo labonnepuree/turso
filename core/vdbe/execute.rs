@@ -13878,7 +13878,7 @@ pub fn op_index_method_run(
 ) -> InsnResult {
     let (Insn::IndexMethodCreate { db, cursor_id }
     | Insn::IndexMethodDestroy { db, cursor_id }
-    | Insn::IndexMethodOptimize { db, cursor_id }) = insn
+    | Insn::IndexMethodOptimize { db, cursor_id, .. }) = insn
     else {
         unreachable!("op_index_method_run called for {insn:?}");
     };
@@ -13906,6 +13906,25 @@ pub fn op_index_method_run(
     match insn {
         Insn::IndexMethodCreate { .. } => return_if_io!(state, cursor.create(&context)),
         Insn::IndexMethodDestroy { .. } => return_if_io!(state, cursor.destroy(&context)),
+        Insn::IndexMethodOptimize {
+            limit_reg: Some(limit_reg),
+            remaining_reg: Some(remaining_reg),
+            ..
+        } => {
+            let limit = match state.registers[*limit_reg].get_value() {
+                Value::Numeric(Numeric::Integer(bytes)) if *bytes >= 0 => *bytes as u64,
+                _ => {
+                    return Err(LimboError::InvalidArgument(
+                        "OPTIMIZE INDEX ... LIMIT takes a number of bytes, 0 or more".to_string(),
+                    )
+                    .into())
+                }
+            };
+            let remaining = return_if_io!(state, cursor.optimize_step(&context, limit));
+            state
+                .registers
+                .set_int(*remaining_reg, i64::try_from(remaining).unwrap_or(i64::MAX));
+        }
         _ => return_if_io!(state, cursor.optimize(&context)),
     }
 

@@ -105,6 +105,60 @@ pub trait IndexMethodAttachment: std::fmt::Debug + Send + Sync {
     }
 }
 
+/// An index whose definition its method cannot attach, such as one a
+/// build without the method opens, or one an older build let a rename
+/// break. The database still opens: the index's table and every other
+/// table read as usual, and anything that needs the index fails with the
+/// reason, writes to its table included, so the index never falls behind.
+#[derive(Debug)]
+pub(crate) struct UnavailableIndexMethod {
+    method_name: String,
+    table_name: String,
+    index_name: String,
+    reason: String,
+}
+
+impl UnavailableIndexMethod {
+    pub(crate) fn new(
+        method_name: &str,
+        table_name: &str,
+        index_name: &str,
+        reason: impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            method_name: method_name.to_string(),
+            table_name: table_name.to_string(),
+            index_name: index_name.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+}
+
+impl IndexMethodAttachment for UnavailableIndexMethod {
+    fn definition<'a>(&'a self) -> IndexMethodDefinition<'a> {
+        IndexMethodDefinition {
+            method_name: &self.method_name,
+            table_name: &self.table_name,
+            index_name: &self.index_name,
+            patterns: &[],
+            backing_btree: false,
+            results_materialized: true,
+            mvcc_support: IndexMethodMvccSupport::TransactionalBackingStore,
+        }
+    }
+
+    fn backing_schema(&self) -> BackingSchema {
+        BackingSchema::default()
+    }
+
+    fn init(&self) -> Result<Box<dyn IndexMethodCursor>> {
+        Err(crate::LimboError::ParseError(format!(
+            "index {} cannot be used: {}",
+            self.index_name, self.reason
+        )))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexMethodMvccSupport {
     /// The method cannot be opened while MVCC is active.
@@ -553,6 +607,8 @@ pub struct IndexMethodTestStats {
     pub read_cache_hits: Option<usize>,
     /// Read-snapshot cache lookups that required a full snapshot load.
     pub read_cache_misses: Option<usize>,
+    /// Segments opened for search: a view reopens none it shares with another.
+    pub segment_opens: Option<usize>,
     /// Complete backing-directory snapshots loaded by the async scan.
     pub full_snapshot_loads: Option<usize>,
     /// Cross-snapshot control-record validations that reused a cached manifest.
@@ -677,6 +733,18 @@ pub trait IndexMethodCursor: Send {
     /// Optimize the index by merging segments or performing other maintenance.
     fn optimize(&mut self, _context: &IndexMethodContext) -> IOResultOr<()> {
         Ok(IOResult::Done(()))
+    }
+
+    /// One bounded step of maintenance, for `OPTIMIZE INDEX name LIMIT bytes`:
+    /// rewrite at most about `limit_bytes` of the index, and answer how many
+    /// bytes are still to do. A method without steps optimizes in full and
+    /// answers 0.
+    fn optimize_step(&mut self, context: &IndexMethodContext, limit_bytes: u64) -> IOResultOr<u64> {
+        let _ = limit_bytes;
+        match self.optimize(context)? {
+            IOResult::Done(()) => Ok(IOResult::Done(0)),
+            IOResult::IO(io) => Ok(IOResult::IO(io)),
+        }
     }
 
     /// Estimate the cost of executing a query with the given pattern.
