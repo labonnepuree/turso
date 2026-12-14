@@ -3114,12 +3114,6 @@ impl FtsCursor {
         }
     }
 
-    /// The small segments a step merges when none holds tombstones: the clean
-    /// segments of the smallest size layer that holds two or more, as the
-    /// write path's merge chooses them, smallest first while their bytes stay
-    /// within `limit`. Two at least, or none: a step never rewrites one clean
-    /// segment alone. An indexer that turns the write path's merge off
-    /// (`PRAGMA fts_merge_threshold = 0`) merges in such steps instead.
     fn small_candidates(&self, limit: u64) -> HashSet<SegmentId> {
         for ceiling in FTS_MERGE_LAYER_BYTES {
             let mut layer: Vec<&LoadedSegment> = self
@@ -3131,20 +3125,24 @@ impl FtsCursor {
                 continue;
             }
             layer.sort_by_key(|segment| segment.bytes());
-            let mut chosen = HashSet::default();
             let mut total = 0u64;
-            for segment in layer {
+            let mut balanced = 0;
+            for (index, segment) in layer.iter().take(FTS_MAX_MERGE_INPUTS).enumerate() {
                 let bytes = segment.bytes();
                 if total.saturating_add(bytes) > limit {
                     break;
                 }
-                chosen.insert(segment.id());
+                if index > 0 && bytes <= total.saturating_mul(2) {
+                    balanced = index + 1;
+                }
                 total = total.saturating_add(bytes);
             }
-            if chosen.len() < 2 {
-                chosen.clear();
+            if balanced > 0 {
+                return layer[..balanced]
+                    .iter()
+                    .map(|segment| segment.id())
+                    .collect();
             }
-            return chosen;
         }
         HashSet::default()
     }
