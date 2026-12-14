@@ -14357,3 +14357,202 @@ fn statements_of_a_connection_wait_for_the_auto_checkpoint_of_its_commit() {
         }
     }
 }
+
+/// A passive checkpoint during which another connection commits keeps that
+/// commit in the logical log, and only it: the frames the checkpoint made
+/// durable leave the log, so the log stays bounded while commits keep coming.
+/// Every row survives a reopen.
+#[test]
+fn test_passive_checkpoint_drops_the_frames_it_made_durable() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn = db.connect();
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    for id in 1..=20 {
+        conn.execute(format!("INSERT INTO t VALUES ({id}, 'collected')"))
+            .unwrap();
+    }
+
+    let mvcc_store = db.get_mvcc_store();
+    let pager = conn.get_pager();
+    let mut checkpoint_sm = CheckpointStateMachine::new(
+        pager.clone(),
+        mvcc_store.clone(),
+        conn.clone(),
+        true,
+        conn.get_sync_mode(),
+        turso_core::MAIN_DB_ID,
+        CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        },
+    );
+    while checkpoint_sm.state() != CheckpointState::BeginPagerTxn {
+        match checkpoint_sm.step(&()).unwrap() {
+            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
+            TransitionResult::Continue => {}
+            TransitionResult::Done(_) => panic!("checkpoint finished before collecting rows"),
+        }
+    }
+
+    let sibling = db.connect();
+    let before = mvcc_store.logical_log_offset();
+    sibling
+        .execute("INSERT INTO t VALUES (100, 'after-snapshot')")
+        .unwrap();
+    let frame = mvcc_store.logical_log_offset() - before;
+
+    loop {
+        match checkpoint_sm.step(&()).unwrap() {
+            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
+            TransitionResult::Continue => {}
+            TransitionResult::Done(_) => break,
+        }
+    }
+    assert_eq!(
+        mvcc_store.get_logical_log_file().size().unwrap(),
+        LOG_HDR_SIZE as u64 + frame,
+        "the log must keep only the commit that landed after the snapshot"
+    );
+
+    sibling
+        .execute("INSERT INTO t VALUES (101, 'after-checkpoint')")
+        .unwrap();
+    drop(sibling);
+    drop(checkpoint_sm);
+    drop(mvcc_store);
+    drop(pager);
+    drop(conn);
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT id FROM t ORDER BY id");
+    let ids: Vec<i64> = rows.iter().map(|row| row[0].as_int().unwrap()).collect();
+    let expected: Vec<i64> = (1..=20).chain([100, 101]).collect();
+    assert_eq!(ids, expected);
+}
+
+/// A passive checkpoint writes its rows to the WAL, empties the logical log, and leaves in the
+/// WAL what readers keep it from copying into the database file. A process that stops after one
+/// leaves an empty log beside committed WAL frames that are the only copy of those rows. The
+/// store opens whatever options the next open passes: Brain's reindex opened a 2.1M-entry store
+/// left so without `experimental_mvcc_passive_checkpoint`, and every open failed with "WAL has
+/// committed frames but logical log header is missing".
+#[test]
+fn test_store_left_by_a_passive_checkpoint_opens_without_the_passive_option() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let db_path = db.path().to_owned();
+    {
+        let conn = db.connect();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        // A reader keeps the checkpoint from copying the WAL into the database file.
+        let reader = db.connect();
+        reader.execute("BEGIN CONCURRENT").unwrap();
+        reader.execute("SELECT count(*) FROM t").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        let pager = conn.get_pager();
+        assert!(
+            pager.wal_backfill_frame().unwrap() < pager.wal_max_frame().unwrap(),
+            "the rows are in the WAL only"
+        );
+    }
+    // The process stops.
+    force_close_for_artifact_tamper(&mut db);
+    let log_path = std::path::Path::new(&db_path).with_extension("db-log");
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+    assert!(std::fs::metadata(wal_path_for_db(&db_path)).unwrap().len() > 0);
+
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open_file(io, &db_path, Arc::new(SqliteDialect))
+        .expect("open should recover the committed WAL");
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .expect("connect should recover the committed WAL");
+    let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(rows.len(), 2, "the WAL's rows survive recovery");
+    assert_eq!(rows[1][0].as_int().unwrap(), 2);
+    assert_eq!(rows[1][1].to_string(), "y");
+}
+
+#[test]
+fn mvcc_passive_gc_reclaims_rows_inserted_and_deleted_between_checkpoints() -> Result<()> {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let store = db.get_mvcc_store();
+    let writer = db.connect();
+    writer.execute("PRAGMA mvcc_checkpoint_threshold = -1")?;
+    writer.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, data BLOB)")?;
+    writer.execute("CREATE INDEX by_k ON t(k)")?;
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    writer.execute("INSERT INTO t VALUES (1, 42, zeroblob(524288))")?;
+    let reader = db.connect();
+    reader.execute("BEGIN CONCURRENT")?;
+    let query = "SELECT length(data) FROM t WHERE k = 42";
+    let expected = vec![vec![Value::from_i64(524288)]];
+    assert_eq!(get_rows(&reader, query), expected);
+
+    writer.execute("DELETE FROM t")?;
+    writer.execute("PRAGMA wal_checkpoint(PASSIVE)")?;
+    assert_eq!(get_rows(&reader, query), expected);
+    assert!(get_rows(&writer, query).is_empty());
+    reader.execute("COMMIT")?;
+
+    writer.execute("PRAGMA wal_checkpoint(PASSIVE)")?;
+    let after = store.debug_gc_snapshot();
+    assert_eq!(
+        (after.rows_versions, after.index_versions),
+        (0, 0),
+        "{after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mvcc_passive_gc_keeps_reinsertion_after_collecting_transient_deletes() -> Result<()> {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let io = db.get_db().io.clone();
+    let writer = db.connect();
+    writer.execute("PRAGMA mvcc_checkpoint_threshold = -1")?;
+    writer.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, data TEXT)")?;
+    writer.execute("CREATE INDEX by_k ON t(k)")?;
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    writer.execute("INSERT INTO t VALUES (1, 42, 'old')")?;
+    writer.execute("DELETE FROM t")?;
+
+    let checkpointer = db.connect();
+    checkpointer.execute("PRAGMA mvcc_checkpoint_threshold = 0")?;
+    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforeAcquireLock.point()]);
+    checkpointer.set_yield_injector(Some(injector.clone()));
+    let mut trigger = checkpointer.prepare("INSERT INTO t VALUES (2, 77, 'other')")?;
+    assert!(matches!(
+        step_until_yield_or_done_pumping_io(&mut trigger, io.as_ref()),
+        StepResult::Yield
+    ));
+    assert!(injector.is_empty());
+    checkpointer.set_yield_injector(None);
+    writer.execute("INSERT INTO t VALUES (1, 42, 'new')")?;
+    assert!(matches!(
+        step_until_yield_or_done_pumping_io(&mut trigger, io.as_ref()),
+        StepResult::Done
+    ));
+    drop(trigger);
+
+    let query = "SELECT data FROM t WHERE k = 42";
+    let expected = vec![vec![Value::from_text("new")]];
+    assert_eq!(get_rows(&writer, query), expected);
+    let after = db.get_mvcc_store().debug_gc_snapshot();
+    assert_eq!(
+        (after.rows_versions, after.index_versions),
+        (1, 1),
+        "{after:?}"
+    );
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    assert_eq!(get_rows(&writer, query), expected);
+    Ok(())
+}

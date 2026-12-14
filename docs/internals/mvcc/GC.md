@@ -13,9 +13,8 @@ GC is driven by:
   transactions, or `u64::MAX` if none.
 - **ckpt_max** (`durable_txid_max`): highest commit timestamp whose data was
   written through a finished pager commit for that checkpoint.
-- **materialized_at**: WAL position stamped on a version only after the pager
-  write for that key finished and the pager transaction committed. `ORIGIN`
-  means "not stamped yet."
+- **materialized_at**: WAL position at which the committed B-tree reflects a
+  key's state, including its absence. `ORIGIN` means "not stamped yet."
 - **min_reader_mark**: lowest reader mark among MVCC txs, pager-pinned WAL
   readers not yet in `txs`, and `backfill_floor`.
 
@@ -62,11 +61,17 @@ out open MVCC txs, so LWM is `MAX` for that pass.
 
 ## Materialization stamps
 
-Stamps are **not** applied when a row is handed to the pager. They run in
-`GcTableRows` / `GcIndexRows` after `CommitPagerTxn`, and only for keys whose
-pager write or delete finished (`written_table_rowids` /
-`written_index_slots`). Skip-writes stay `ORIGIN`, so a high `ckpt_max` alone
-never means "this leaf was written."
+Stamps run in `GcTableRows` / `GcIndexRows` after `CommitPagerTxn`. A key
+that needs a pager write or delete gets a stamp only when that operation
+finished (`written_table_rowids` / `written_index_slots`).
+
+The B-tree already reflects the absence of a row inserted and deleted
+between checkpoints. This also applies to rows of tables the checkpoint
+drops. The checkpoint records these table and index keys in
+`unwritten_table_rows` and `unwritten_index_rows`. After the pager commits,
+`stamp_chain_materialized` stamps only versions whose last change is in
+the checkpoint snapshot. A later reinsertion keeps its own stamp.
+Rule 2 still protects readers that can see the deleted version.
 
 ## Lock order
 
@@ -79,7 +84,7 @@ clock while holding a chain lock. Passive publish takes the clock then
 
 1. **Incremental** (`gc_incremental` on commit): bounded table + index sweeps.
 2. **Checkpoint write-set** (`gc_checkpointed_*`): stamp then GC keys this
-   checkpoint wrote.
+   checkpoint wrote or recorded as already absent.
 3. **Finalize**: `drop_unused_row_versions_unlink_empty_at`. Truncate passes
    `WalPos::STAGED`; Passive passes `gc_floor_reader_mark()`.
 

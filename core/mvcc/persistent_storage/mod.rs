@@ -95,6 +95,19 @@ pub trait DurableStorage: Send + Sync + Debug {
     /// keeps its frames and offset.
     fn finish_truncate(&self);
 
+    /// After a checkpoint made the frames with `commit_ts <=
+    /// checkpointed_through_ts` durable and `truncate` kept the log for later
+    /// frames, drop the covered frames from the log's front
+    /// (`LogicalLog::compact`). `sync_type` is None when syncs are off. Returns
+    /// whether the log shrank.
+    fn compact(
+        &self,
+        _checkpointed_through_ts: u64,
+        _sync_type: Option<FileSyncType>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Reset the logical log to a fresh header-only file.
     ///
     /// Used after an external database restore so future MVCC recovery starts
@@ -239,6 +252,14 @@ impl DurableStorage for Storage {
         self.with_log(|log| log.publish_finished_header_change());
     }
 
+    fn compact(
+        &self,
+        checkpointed_through_ts: u64,
+        sync_type: Option<FileSyncType>,
+    ) -> Result<bool> {
+        self.with_log(|log| log.compact(checkpointed_through_ts, sync_type))
+    }
+
     fn reset_to_fresh_header(&self) -> Result<Completion> {
         self.with_log(|log| log.reset_to_fresh_header())
     }
@@ -284,10 +305,7 @@ impl DurableStorage for Storage {
     }
 
     fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
-        self.with_log(|log| {
-            log.offset = offset;
-            log.running_crc = running_crc;
-        });
+        self.with_log(|log| log.restore_after_recovery(offset, running_crc));
     }
 
     fn set_header(&self, header: logical_log::LogHeader) {
