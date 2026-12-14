@@ -434,6 +434,47 @@ fn listed_phrase(segment: &SegmentReader, field: Field, phrase: &Phrase) -> Resu
     Ok(Docs::Listed { docs, at: 0 })
 }
 
+/// The documents of every token a prefix expands to, in one column, with the
+/// instances of all of them in each: one list, as FTS5 reads a prefix as one
+/// doclist. A search then follows one list per column, not one per expanded
+/// token, which it stepped through for every document.
+fn merged_postings(postings: Vec<SegmentPostings>, max_doc: u32) -> Docs {
+    let total: usize = postings.iter().map(|p| p.size_hint() as usize).sum();
+    let docs = if total >= max_doc as usize / 16 {
+        let mut counts = vec![0u32; max_doc as usize];
+        for mut list in postings {
+            while list.doc() != TERMINATED {
+                counts[list.doc() as usize] += list.term_freq();
+                list.advance();
+            }
+        }
+        counts
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, n)| n > 0)
+            .map(|(doc, n)| (doc as DocId, n))
+            .collect()
+    } else {
+        let mut pairs = Vec::with_capacity(total);
+        for mut list in postings {
+            while list.doc() != TERMINATED {
+                pairs.push((list.doc(), list.term_freq()));
+                list.advance();
+            }
+        }
+        pairs.sort_unstable_by_key(|&(doc, _)| doc);
+        let mut docs: Vec<(DocId, u32)> = Vec::with_capacity(pairs.len());
+        for (doc, n) in pairs {
+            match docs.last_mut() {
+                Some(last) if last.0 == doc => last.1 += n,
+                _ => docs.push((doc, n)),
+            }
+        }
+        docs
+    };
+    Docs::Listed { docs, at: 0 }
+}
+
 /// A phrase's documents in one segment, each list with its column.
 fn phrase_docs(
     segment: &SegmentReader,
@@ -443,13 +484,16 @@ fn phrase_docs(
     let mut out = Vec::new();
     for (column, &(field, _)) in scoring.fields.iter().enumerate() {
         if phrase.tokens.len() == 1 {
-            for postings in token_postings(
+            let mut postings = token_postings(
                 segment,
                 field,
                 &phrase.tokens[0],
                 phrase.prefix,
                 IndexRecordOption::WithFreqs,
-            )? {
+            )?;
+            if postings.len() > 1 {
+                out.push((column, merged_postings(postings, segment.max_doc())));
+            } else if let Some(postings) = postings.pop() {
                 out.push((column, Docs::Postings(Box::new(postings))));
             }
         } else {
@@ -706,4 +750,69 @@ pub(super) fn token_count<'a>(
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tantivy::schema::{Schema, TextFieldIndexing, TextOptions, FAST, INDEXED};
+    use tantivy::{doc, Index};
+
+    /// A prefix that expands to many tokens is one list per column, holding every row with any of
+    /// them and the instances of all of them. A search used to follow one list per expanded token
+    /// and step through all of them at every document: the third review's `"w1"*`, 1,111 tokens
+    /// over 50,000 rows, took 1.2 s where FTS5 took 0.3 s.
+    #[test]
+    fn prefix_expansions_are_one_list_per_column() {
+        let mut builder = Schema::builder();
+        let text = TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer("default")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+        );
+        let prose = builder.add_text_field("prose", text.clone());
+        let run = builder.add_text_field("run", text);
+        let length = builder.add_u64_field(LENGTH_FIELD, FAST | INDEXED);
+        let index = Index::create_in_ram(builder.build());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        // Prose holds one of 10 tokens twice, run one of 40 tokens once, all starting with w1.
+        for i in 0..40u64 {
+            writer
+                .add_document(doc!(
+                    prose => format!("w1{0} w1{0} other", i % 10),
+                    run => format!("w1{i} x"),
+                    length => 5u64,
+                ))
+                .unwrap();
+        }
+        writer
+            .add_document(doc!(prose => "nothing", run => "here", length => 2u64))
+            .unwrap();
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let scoring = Fts5Scoring {
+            fields: vec![(prose, 1.0), (run, 2.0)],
+            length_field: length,
+            extra_tokens_column: false,
+        };
+        let phrase = Phrase {
+            tokens: vec!["w1".to_string()],
+            prefix: true,
+        };
+        let lists = phrase_docs(&searcher.segment_readers()[0], &scoring, &phrase).unwrap();
+        assert_eq!(
+            lists.iter().map(|(column, _)| *column).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        for (column, mut docs) in lists {
+            let mut seen = Vec::new();
+            while docs.doc() != TERMINATED {
+                seen.push((docs.doc(), docs.instances()));
+                docs.advance();
+            }
+            let instances = if column == 0 { 2 } else { 1 };
+            let expected: Vec<(DocId, u32)> = (0..40).map(|doc| (doc, instances)).collect();
+            assert_eq!(seen, expected, "column {column}");
+        }
+    }
 }

@@ -436,10 +436,11 @@ fn try_bound_rows(
 
 /// The statements Brain asks (ADR 0337), bound as Brain binds them, its query once as `?1`,
 /// against SQLite's FTS5 on the same rows: a search, which asks every match by score; a search
-/// with filters, which asks the filtered ids in a subquery; and whether a query matches anything.
-/// The filter columns are indexed and analyzed, as in Brain's store. A join would then read the
-/// filtered table first, where no FTS index computes the score: that form is an error, never
-/// another answer.
+/// with filters, which checks each match's row with `EXISTS`; and whether a query matches
+/// anything. The filter columns are indexed and analyzed, as in Brain's store. A join would then
+/// read the filtered table first, where no FTS index computes the score: that form is an error,
+/// never another answer. `w.id IN (SELECT …)` lists every filtered row before the first match,
+/// 0.5 s at the median over 50,000 rows: the plan shows Brain's form reads one row a match.
 #[turso_macros::test]
 fn test_fts5_scoring_answers_the_statements_brain_asks(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
@@ -490,6 +491,33 @@ fn test_fts5_scoring_answers_the_statements_brain_asks(tmp_db: TempDatabase) {
     }
     conn.execute("ANALYZE").unwrap();
     sqlite.execute_batch("ANALYZE").unwrap();
+    let filtered = |filters: &str| {
+        format!(
+            "select w.id, fts_score(w.prose, w.run, ?1) as score from words as w \
+             where fts_match(w.prose, w.run, ?1) \
+             and exists (select 1 from entries as e where e.id = w.id and {filters})"
+        )
+    };
+    // The index answers the match and the score; each match's row is read by its id.
+    let plan: Vec<String> = limbo_exec_rows(
+        &conn,
+        &format!("EXPLAIN QUERY PLAN {}", filtered("e.project = ?2")),
+    )
+    .into_iter()
+    .map(|row| match row.last() {
+        Some(Value::Text(detail)) => detail.clone(),
+        other => panic!("unexpected plan row {other:?}"),
+    })
+    .collect();
+    assert!(
+        plan.iter()
+            .any(|detail| detail.starts_with("QUERY INDEX METHOD"))
+            && plan
+                .iter()
+                .any(|detail| detail.starts_with("SEARCH e USING INTEGER PRIMARY KEY"))
+            && !plan.iter().any(|detail| detail.contains("LIST SUBQUERY")),
+        "{plan:?}"
+    );
     let text = |value: &str| turso_core::Value::build_text(value.to_string());
     let integer = |value: i64| turso_core::Value::Numeric(turso_core::Numeric::Integer(value));
     for query in [
@@ -557,15 +585,7 @@ fn test_fts5_scoring_answers_the_statements_brain_asks(tmp_db: TempDatabase) {
                     .map(Result::unwrap)
                     .collect(),
             );
-            let got = by_id(bound_rows(
-                &conn,
-                &format!(
-                    "select w.id, fts_score(w.prose, w.run, ?1) as score from words as w \
-                     where fts_match(w.prose, w.run, ?1) \
-                     and w.id in (select e.id from entries as e where {filters})"
-                ),
-                &parameters,
-            ));
+            let got = by_id(bound_rows(&conn, &filtered(filters), &parameters));
             assert_eq!(got, expected, "{query}, a search with filters {filters}");
 
             // The join form Brain does not send: an error or SQLite's answer, never another.
