@@ -8322,27 +8322,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         frame: WalPos,
         snapshot_ts: u64,
     ) {
-        let resolve = |t: Option<TxTimestampOrID>| -> Option<u64> {
-            match t {
-                Some(TxTimestampOrID::Timestamp(ts)) => Some(ts),
-                Some(TxTimestampOrID::TxID(id)) => {
-                    match lookup_tx_state(&self.txs, &self.finalized_tx_states, id) {
-                        Some(TransactionState::Committed(ts)) => Some(ts),
-                        _ => None,
-                    }
-                }
-                None => None,
-            }
-        };
         for v in versions.iter_mut() {
             let terminal = if v.end().is_some() {
-                resolve(v.end())
+                self.committed_timestamp(v.end())
             } else {
-                resolve(v.begin())
+                self.committed_timestamp(v.begin())
             };
             if terminal.is_some_and(|t| t <= snapshot_ts) {
                 v.set_materialized_at(frame);
             }
+        }
+    }
+
+    fn committed_timestamp(&self, t: Option<TxTimestampOrID>) -> Option<u64> {
+        match t {
+            Some(TxTimestampOrID::Timestamp(ts)) => Some(ts),
+            Some(TxTimestampOrID::TxID(id)) => {
+                match lookup_tx_state(&self.txs, &self.finalized_tx_states, id) {
+                    Some(TransactionState::Committed(ts)) => Some(ts),
+                    _ => None,
+                }
+            }
+            None => None,
         }
     }
 

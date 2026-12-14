@@ -4,9 +4,9 @@ use crate::alloc::{
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, MVTableId, MvStore, Row, RowID, RowKey, RowVersion, SortableIndexKey,
-    TxTimestampOrID, WalPos, WriteRowStateMachine, MVCC_META_KEY_PERSISTENT_TX_TS_MAX,
-    MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
+    DeleteRowStateMachine, MVTableId, MvStore, Row, RowID, RowKey, RowVersion, RowVersions,
+    SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
+    MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -36,7 +36,6 @@ use std::ops::Bound;
 #[cfg(any(test, injected_yields))]
 use strum::EnumCount;
 
-use super::lookup_tx_state;
 const COLLECT_PREEMPTION_THRESHOLD: usize = 1024;
 
 macro_rules! with_mvcc_checkpoint_allocation_site {
@@ -290,6 +289,7 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     /// `index_write_set` slots whose pager write or delete finished. Slots, not
     /// keys: `SortableIndexKey` is not `Hash`.
     written_index_slots: HashSet<usize>,
+    transient_deletes: Vec<RowVersions<A>>,
 }
 
 /// One pending compaction job in the per-checkpoint sequence sweep.
@@ -874,6 +874,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             freed_root_pages: HashSet::default(),
             written_table_rowids: HashSet::default(),
             written_index_slots: HashSet::default(),
+            transient_deletes: crate::alloc::vec![],
         }
     }
 
@@ -963,26 +964,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             // Resolve in-flight TxID begin/end markers to the owning tx's true state
             // (concurrent collection may not have rewritten the chain to a Timestamp yet).
             // Only a Committed tx contributes a timestamp; others resolve to None.
-            let begin_ts = match version.begin() {
-                Some(TxTimestampOrID::Timestamp(e)) => Some(e),
-                Some(TxTimestampOrID::TxID(t)) => {
-                    match lookup_tx_state(&self.mvstore.txs, &self.mvstore.finalized_tx_states, t) {
-                        Some(crate::mvcc::database::TransactionState::Committed(ts)) => Some(ts),
-                        _ => None,
-                    }
-                }
-                None => None,
-            };
-            let mut end_ts = match version.end() {
-                Some(TxTimestampOrID::Timestamp(e)) => Some(e),
-                Some(TxTimestampOrID::TxID(t)) => {
-                    match lookup_tx_state(&self.mvstore.txs, &self.mvstore.finalized_tx_states, t) {
-                        Some(crate::mvcc::database::TransactionState::Committed(ts)) => Some(ts),
-                        _ => None,
-                    }
-                }
-                None => None,
-            };
+            let begin_ts = self.mvstore.committed_timestamp(version.begin());
+            let mut end_ts = self.mvstore.committed_timestamp(version.end());
             // Insert not visible at our snapshot (committed during the collection
             // phase): defer to the next pass and don't let it affect DB-file existence now.
             if begin_ts.is_some_and(|b| b > self.snapshot_ts) {
@@ -1180,7 +1163,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
                 let row_versions = entry.value().read();
 
-                for version in self.maybe_get_checkpointable_versions(&row_versions, key.table_id) {
+                let writes = self.maybe_get_checkpointable_versions(&row_versions, key.table_id);
+                if writes.is_empty() && self.has_transient_delete(&row_versions) {
+                    self.transient_deletes.try_push(entry.value().clone())?;
+                }
+                for version in writes {
                     let is_delete = version.end().is_some();
 
                     let mut special_write = None;
@@ -1406,7 +1393,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 self.collect_index_tableid_cursor = Some(index_id);
                 self.collect_index_key_cursor = Some(entry.key().clone());
 
-                for version in self.maybe_get_checkpointable_versions(&versions, index_id) {
+                let writes = self.maybe_get_checkpointable_versions(&versions, index_id);
+                if writes.is_empty() && self.has_transient_delete(&versions) {
+                    self.transient_deletes.try_push(entry.value().clone())?;
+                }
+                for version in writes {
                     let is_delete = version.end().is_some();
                     if is_delete && !self.table_exists_for_snapshot(index_id) {
                         continue;
@@ -1428,6 +1419,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             self.collect_index_key_cursor = None;
         }
         Ok(None)
+    }
+
+    fn has_transient_delete(&self, versions: &[RowVersion]) -> bool {
+        self.mvstore.uses_passive_checkpoint()
+            && versions.iter().any(|v| self.is_transient_delete(v))
+    }
+
+    fn is_transient_delete(&self, version: &RowVersion) -> bool {
+        !version.btree_resident
+            && version.row.id.table_id != SQLITE_SCHEMA_MVCC_TABLE_ID
+            && self
+                .mvstore
+                .committed_timestamp(version.end())
+                .is_some_and(|end| end <= self.snapshot_ts)
+            && self
+                .mvstore
+                .committed_timestamp(version.begin())
+                .is_some_and(|begin| {
+                    self.durable_txid_max_old
+                        .is_none_or(|old| begin > old.get())
+                })
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -1872,6 +1884,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         let mut index = next_index;
         let mut processed = 0;
         let drop_current_if_in_btree = true;
+        while let Some(chain) = self.transient_deletes.pop() {
+            for version in chain.write().iter_mut() {
+                if self.is_transient_delete(version) {
+                    version.set_materialized_at(materialized_frame);
+                }
+            }
+            processed += 1;
+            if processed >= COLLECT_PREEMPTION_THRESHOLD {
+                return Some(IOCompletions(Completion::new_yield()));
+            }
+        }
         while index < self.write_set.len() {
             let current = index;
             index += 1;

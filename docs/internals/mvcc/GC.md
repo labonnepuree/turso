@@ -13,9 +13,8 @@ GC is driven by:
   transactions, or `u64::MAX` if none.
 - **ckpt_max** (`durable_txid_max`): highest commit timestamp whose data was
   written through a finished pager commit for that checkpoint.
-- **materialized_at**: WAL position stamped on a version only after the pager
-  write for that key finished and the pager transaction committed. `ORIGIN`
-  means "not stamped yet."
+- **materialized_at**: WAL position at which the committed B-tree reflects a
+  key's state, including its absence. `ORIGIN` means "not stamped yet."
 - **min_reader_mark**: lowest reader mark among MVCC txs, pager-pinned WAL
   readers not yet in `txs`, and `backfill_floor`.
 
@@ -63,11 +62,16 @@ out open MVCC txs, so LWM is `MAX` for that pass.
 
 ## Materialization stamps
 
-Stamps are **not** applied when a row is handed to the pager. They run in
-`GcTableRows` / `GcIndexRows` after `CommitPagerTxn`, and only for keys whose
-pager write or delete finished (`written_table_rowids` /
-`written_index_slots`). Skip-writes stay `ORIGIN`, so a high `ckpt_max` alone
-never means "this leaf was written."
+Stamps run in `GcTableRows` / `GcIndexRows` after `CommitPagerTxn`. A key
+that needs a pager write or delete gets a stamp only when that operation
+finished (`written_table_rowids` / `written_index_slots`).
+
+A passive checkpoint also records chains with no write where a non-resident
+row or index entry was both created and deleted since the previous durable
+boundary. Its absence is already reflected in the B-tree. After commit the
+checkpoint rechecks both timestamps against the same snapshot before stamping
+the ended version. A later reinsertion keeps its own stamp. Rule 2 still
+protects readers that can see the deleted version.
 
 ## Lock order
 
