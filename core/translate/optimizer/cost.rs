@@ -1,10 +1,10 @@
+use crate::ast;
 use crate::schema::Index;
 use crate::stats::AnalyzeStats;
 use crate::sync::Arc;
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::optimizer::constraints::RangeConstraintRef;
 use crate::translate::plan::JoinedTable;
-use turso_parser::ast;
 
 use super::constraints::Constraint;
 use super::cost_params::CostModelParams;
@@ -28,12 +28,23 @@ pub fn where_expr_steps(expr: &ast::Expr) -> usize {
 
 pub fn where_node_steps(expr: &ast::Expr) -> usize {
     match expr {
-        ast::Expr::Between { .. } => 2,
-        ast::Expr::InList { rhs, .. } => rhs.len().max(1),
+        ast::Expr::Between {
+            lhs: _lhs,
+            not: _not,
+            start: _start,
+            end: _end,
+        } => 2,
+        ast::Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => rhs.len().max(1),
         ast::Expr::Case {
-            when_then_pairs, ..
+            when_then_pairs,
+            base: _base,
+            else_expr: _else_expr,
         } => when_then_pairs.len().max(1),
-        ast::Expr::Register(_)
+        ast::Expr::Register { .. }
         | ast::Expr::Collate(..)
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Id(_)
@@ -43,7 +54,7 @@ pub fn where_node_steps(expr: &ast::Expr) -> usize {
         | ast::Expr::Name(_)
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Qualified(..)
-        | ast::Expr::Variable(_)
+        | ast::Expr::Parameter(_)
         | ast::Expr::Default => 0,
         _ => 1,
     }
@@ -366,6 +377,15 @@ pub(crate) fn estimate_rows_per_seek(
         }
     }
 
+    if let Some(rows) = default_rows_for_first_column_of_unique_key(
+        index_info,
+        constraints,
+        usable_constraint_refs,
+        base_row_count,
+    ) {
+        return rows * join_probe_constant_selectivity;
+    }
+
     let selectivity_multiplier: f64 = usable_constraint_refs
         .iter()
         .map(|cref| {
@@ -384,6 +404,58 @@ pub(crate) fn estimate_rows_per_seek(
         .product();
 
     (selectivity_multiplier * *base_row_count).max(1.0) * join_probe_constant_selectivity
+}
+
+/// Default number of rows that match `=` on the first column of an index
+/// without ANALYZE stats. This is the value SQLite's sqlite3DefaultRowEst()
+/// uses for a one-column prefix.
+const DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX: f64 = 10.0;
+
+/// Rows per seek with `=` on only the first column of a unique index with
+/// several columns, such as a composite primary key, when ANALYZE has no
+/// stats. Returns `None` for any other seek.
+///
+/// The per-column estimate for that column is a fixed fraction of the table,
+/// so `l_orderkey = ?` on TPC-H's PRIMARY KEY (l_orderkey, l_linenumber)
+/// estimates thousands of rows of a 6M-row lineitem table, where the first
+/// key column usually matches a few rows. Like SQLite, the estimate is 10
+/// rows, times the selectivity of any range constraint on the next column.
+/// Longer prefixes keep the product of the per-column estimates, which
+/// includes the factor of every column that leads no index.
+fn default_rows_for_first_column_of_unique_key(
+    index_info: IndexInfo,
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+    base_row_count: RowCountEstimate,
+) -> Option<f64> {
+    if !index_info.unique || index_info.column_count < 2 {
+        return None;
+    }
+    let eq_prefix_len = usable_constraint_refs
+        .iter()
+        .take_while(|cref| cref.eq.is_some())
+        .count();
+    if eq_prefix_len != 1 {
+        return None;
+    }
+    let range_selectivity: f64 = usable_constraint_refs[1..]
+        .iter()
+        .map(|cref| {
+            let mut selectivity = 1.0;
+            if let Some(lower_bound) = cref.lower_bound {
+                selectivity *= constraints[lower_bound].selectivity;
+            }
+            if let Some(upper_bound) = cref.upper_bound {
+                selectivity *= constraints[upper_bound].selectivity;
+            }
+            selectivity
+        })
+        .product();
+    Some(
+        (DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX * range_selectivity)
+            .min(*base_row_count)
+            .max(1.0),
+    )
 }
 
 fn join_probe_constant_selectivity(
@@ -442,10 +514,10 @@ fn estimate_rows_from_analyze_stats(
         return None;
     }
 
-    let table_name = ctx.rhs_table.table.get_name();
-
-    let table_stats = ctx.stats.table_stats(table_name)?;
-    let idx_stats = table_stats.index_stats.get(&index.name)?;
+    let table_stats = ctx
+        .stats
+        .table_stats(ctx.rhs_table.namespace.id, ctx.rhs_table.table.name())?;
+    let idx_stats = table_stats.index_stat(index.name.as_str())?;
 
     if eq_prefix_len <= idx_stats.avg_rows_per_distinct_prefix.len() {
         Some(idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64)
@@ -453,6 +525,30 @@ fn estimate_rows_from_analyze_stats(
         // Stats exist for this index but don't cover the equality prefix length.
         // Return None to fall through to selectivity-based estimation.
         None
+    }
+}
+
+/// The row count estimate of a table, with the costs that depend only on it.
+///
+/// The join order search costs each table once for each set of tables that
+/// can come before it. The B-tree depth takes two logarithms and the sort cost
+/// one, so the search computes them once for each table.
+#[derive(Debug, Clone, Copy)]
+pub struct TableRows {
+    pub rows: RowCountEstimate,
+    /// [estimate_btree_depth] of `rows` and `rows_per_table_page`.
+    pub btree_depth: f64,
+    /// [estimate_sort_cpu_cost] of `rows`.
+    pub sort_cpu_cost: Cost,
+}
+
+impl TableRows {
+    pub fn new(rows: RowCountEstimate, params: &CostModelParams) -> Self {
+        Self {
+            rows,
+            btree_depth: estimate_btree_depth(*rows, params.rows_per_table_page),
+            sort_cpu_cost: estimate_sort_cpu_cost(*rows, params),
+        }
     }
 }
 
@@ -468,14 +564,42 @@ pub fn estimate_cost_for_scan_or_seek(
     params: &CostModelParams,
     analyze_ctx: Option<&AnalyzeCtx>,
 ) -> Cost {
-    let base_row_count = *base_row_count;
-
-    let tree_depth = estimate_btree_depth(base_row_count, params.rows_per_table_page);
-
     let Some(index_info) = index_info else {
         // Full table scan (no index)
-        return estimate_scan_cost(base_row_count, input_cardinality, params);
+        return estimate_scan_cost(*base_row_count, input_cardinality, params);
     };
+    let tree_depth = estimate_btree_depth(*base_row_count, params.rows_per_table_page);
+    estimate_seek_cost(
+        index_info,
+        constraints,
+        usable_constraint_refs,
+        input_cardinality,
+        base_row_count,
+        tree_depth,
+        is_index_ordered,
+        params,
+        analyze_ctx,
+    )
+}
+
+/// [estimate_cost_for_scan_or_seek] with an index, where `tree_depth` is the
+/// [estimate_btree_depth] of `base_row_count` and `rows_per_table_page`.
+#[expect(clippy::too_many_arguments)]
+#[turso_macros::spec(
+    requires: tree_depth == estimate_btree_depth(*base_row_count, params.rows_per_table_page)
+)]
+pub(super) fn estimate_seek_cost(
+    index_info: IndexInfo,
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+    input_cardinality: f64,
+    base_row_count: RowCountEstimate,
+    tree_depth: f64,
+    is_index_ordered: bool,
+    params: &CostModelParams,
+    analyze_ctx: Option<&AnalyzeCtx>,
+) -> Cost {
+    let base_row_count = *base_row_count;
 
     if is_unique_point_lookup(index_info, usable_constraint_refs) {
         // Unique point lookup: 1 seek per input row, 1 row returned per seek

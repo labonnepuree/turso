@@ -53,12 +53,12 @@ cfg_block! {
 }
 
 mod memory;
-#[cfg(feature = "io_memory_yield")]
+#[cfg(any(test, feature = "io_memory_yield"))]
 mod memory_yield;
 #[cfg(feature = "fs")]
 mod vfs;
 pub use memory::MemoryIO;
-#[cfg(feature = "io_memory_yield")]
+#[cfg(any(test, feature = "io_memory_yield"))]
 pub use memory_yield::MemoryYieldIO;
 pub mod clock;
 mod common;
@@ -150,6 +150,13 @@ pub trait SharedWalMappedRegion: Send + Sync {
     }
 }
 
+/// A file that IO is done on.
+///
+/// The IO methods take a completion and return it once the IO has started.
+/// When one returns `Err`, the IO did not start and the implementation may
+/// leave the completion unfinished; the caller owns it and must finish it if
+/// anything else can wait on it. [`start_in_group`] does this for
+/// completions in a [`CompletionGroup`].
 pub trait File: Send + Sync {
     fn lock_file(&self, exclusive: bool) -> Result<()>;
     fn unlock_file(&self) -> Result<()>;
@@ -170,6 +177,7 @@ pub trait File: Send + Sync {
         let mut pos = pos;
         let outstanding = Arc::new(AtomicUsize::new(buffers.len()));
         let total_written = Arc::new(AtomicUsize::new(0));
+        let first_error = Arc::new(crate::sync::OnceLock::new());
 
         for buf in buffers {
             let len = buf.len();
@@ -177,13 +185,24 @@ pub trait File: Send + Sync {
                 let c_main = c.clone();
                 let outstanding = outstanding.clone();
                 let total_written = total_written.clone();
+                let first_error = first_error.clone();
                 Completion::new_write(move |n| {
-                    if let Ok(n) = n {
+                    match n {
                         // accumulate bytes actually reported by the backend
-                        total_written.fetch_add(n as usize, Ordering::SeqCst);
-                        if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            // last one finished
-                            c_main.complete(total_written.load(Ordering::Acquire) as i32);
+                        Ok(n) => {
+                            total_written.fetch_add(n as usize, Ordering::SeqCst);
+                        }
+                        Err(e) => {
+                            let _ = first_error.set(e);
+                        }
+                    }
+                    // Resolve the parent only after the last child: the caller may
+                    // reuse the file range once the parent finishes, so no child
+                    // write may still be in flight then.
+                    if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        match first_error.get() {
+                            Some(e) => c_main.error(*e),
+                            None => c_main.complete(total_written.load(Ordering::Acquire) as i32),
                         }
                     }
                 })
@@ -206,13 +225,17 @@ pub trait File: Send + Sync {
     /// If there is a single byte which is allocated within a given range - method must return false in this case
     // todo: need to add custom completion type?
     fn has_hole(&self, _pos: usize, _len: usize) -> Result<bool> {
-        panic!("has_hole is not supported for the given IO implementation")
+        Err(crate::LimboError::InternalError(
+            "has_hole is not supported for the given IO implementation".into(),
+        ))
     }
     /// Optional method implemented by the IO which supports "partial" files (e.g. file with "holes")
     /// This method is used in sync engine only for now (in partial sync mode) and never used in the core database code
     // todo: need to add custom completion type?
     fn punch_hole(&self, _pos: usize, _len: usize) -> Result<()> {
-        panic!("punch_hole is not supported for the given IO implementation")
+        Err(crate::LimboError::InternalError(
+            "punch_hole is not supported for the given IO implementation".into(),
+        ))
     }
 
     fn shared_wal_lock_byte(
@@ -291,26 +314,14 @@ pub trait File: Send + Sync {
 
 pub struct TempFile {
     pub(crate) file: Arc<dyn File>,
-    /// When temp_dir is dropped the folder is deleted
-    /// set to None if tempfile allocated in memory (for example, in case of WASM target)
-    /// Declared after `file` so the file closes before Windows removes its directory.
-    #[allow(dead_code, reason = "held for its Drop side effect")]
-    temp_dir: Option<tempfile::TempDir>,
 }
 
 impl TempFile {
     pub fn new(io: &Arc<dyn IO>) -> Result<Self> {
         #[cfg(not(target_family = "wasm"))]
         {
-            let temp_dir = tempfile::tempdir().map_err(|e| crate::error::io_error(e, "tempdir"))?;
-            let chunk_file_path = temp_dir.as_ref().join("tursodb_temp_file");
-            let chunk_file_path_str = chunk_file_path.to_str().ok_or_else(|| {
-                crate::LimboError::InternalError("temp file path is not valid UTF-8".to_string())
-            })?;
-            let chunk_file = io.open_file(chunk_file_path_str, OpenFlags::Create, false)?;
             Ok(TempFile {
-                temp_dir: Some(temp_dir),
-                file: chunk_file.clone(),
+                file: Arc::new(DiskTempFile::new(io.clone())),
             })
         }
         // on WASM in browser we do not support temp files (as we pre-register db files in advance and can't easily create a new one)
@@ -321,10 +332,7 @@ impl TempFile {
 
             let memory_io = Arc::new(MemoryIO::new());
             let memory_file = memory_io.open_file("tursodb_temp_file", OpenFlags::Create, false)?;
-            Ok(TempFile {
-                temp_dir: None,
-                file: memory_file,
-            })
+            Ok(TempFile { file: memory_file })
         }
     }
 
@@ -341,10 +349,7 @@ impl TempFile {
                 let memory_io = Arc::new(MemoryIO::new());
                 let memory_file =
                     memory_io.open_file("tursodb_temp_file", OpenFlags::Create, false)?;
-                Ok(TempFile {
-                    temp_dir: None,
-                    file: memory_file,
-                })
+                Ok(TempFile { file: memory_file })
             }
             #[cfg(feature = "fs")]
             {
@@ -352,10 +357,7 @@ impl TempFile {
                     let memory_io = Arc::new(MemoryIO::new());
                     let memory_file =
                         memory_io.open_file("tursodb_temp_file", OpenFlags::Create, false)?;
-                    return Ok(TempFile {
-                        temp_dir: None,
-                        file: memory_file,
-                    });
+                    return Ok(TempFile { file: memory_file });
                 }
                 // Fall through to file-based for Default and File modes
                 Self::new(io)
@@ -370,32 +372,126 @@ impl TempFile {
     }
 }
 
-#[cfg(all(test, target_os = "windows", feature = "fs"))]
-mod temp_file_tests {
-    use super::*;
-
-    #[test]
-    fn closes_file_before_removing_temp_directory() {
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().expect("platform IO must initialize"));
-        let temp_file = TempFile::new(&io).expect("temporary file must open");
-        let temp_dir = temp_file
-            .temp_dir
-            .as_ref()
-            .expect("filesystem temporary file must retain its directory")
-            .path()
-            .to_owned();
-
-        assert!(temp_dir.exists());
-        drop(temp_file);
-        assert!(!temp_dir.exists());
-    }
-}
-
 impl core::ops::Deref for TempFile {
     type Target = Arc<dyn File>;
 
     fn deref(&self) -> &Self::Target {
         &self.file
+    }
+}
+
+/// A temp file on disk that is created on its first write, as SQLite opens
+/// a temp database's file only when the pager first writes a page
+/// (`pager_write_pagelist`). Most ephemeral tables, sorters and hash tables
+/// fit in memory and never write, so they never touch the file system.
+#[cfg(not(target_family = "wasm"))]
+struct DiskTempFile {
+    io: Arc<dyn IO>,
+    created: crate::sync::OnceLock<CreatedTempFile>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct CreatedTempFile {
+    file: Arc<dyn File>,
+    /// Removes the directory when dropped. Declared after `file` so the file
+    /// closes before Windows removes its directory.
+    #[cfg_attr(not(test), allow(dead_code, reason = "held for its Drop side effect"))]
+    dir: tempfile::TempDir,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl DiskTempFile {
+    fn new(io: Arc<dyn IO>) -> Self {
+        Self {
+            io,
+            created: crate::sync::OnceLock::new(),
+        }
+    }
+
+    fn file(&self) -> Result<&Arc<dyn File>> {
+        if let Some(created) = self.created.get() {
+            return Ok(&created.file);
+        }
+        let dir = tempfile::tempdir().map_err(|e| crate::error::io_error(e, "tempdir"))?;
+        let path = dir.path().join("tursodb_temp_file");
+        let path = path.to_str().ok_or_else(|| {
+            crate::LimboError::InternalError("temp file path is not valid UTF-8".to_string())
+        })?;
+        let file = self.io.open_file(path, OpenFlags::Create, false)?;
+        Ok(&self
+            .created
+            .get_or_init(|| CreatedTempFile { file, dir })
+            .file)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl File for DiskTempFile {
+    fn lock_file(&self, exclusive: bool) -> Result<()> {
+        self.file()?.lock_file(exclusive)
+    }
+
+    fn unlock_file(&self) -> Result<()> {
+        self.file()?.unlock_file()
+    }
+
+    fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+        self.file()?.pread(pos, c)
+    }
+
+    fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+        self.file()?.pwrite(pos, buffer, c)
+    }
+
+    fn pwritev(&self, pos: u64, buffers: Vec<Arc<Buffer>>, c: Completion) -> Result<Completion> {
+        self.file()?.pwritev(pos, buffers, c)
+    }
+
+    fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
+        match self.created.get() {
+            Some(created) => created.file.sync(c, sync_type),
+            None => {
+                c.complete(0);
+                Ok(c)
+            }
+        }
+    }
+
+    fn size(&self) -> Result<u64> {
+        match self.created.get() {
+            Some(created) => created.file.size(),
+            None => Ok(0),
+        }
+    }
+
+    fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+        self.file()?.truncate(len, c)
+    }
+}
+
+#[cfg(all(test, feature = "fs", not(target_family = "wasm")))]
+mod temp_file_tests {
+    use super::*;
+
+    #[test]
+    fn creates_the_file_on_first_write_and_removes_it_on_drop() {
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().expect("platform IO must initialize"));
+        let temp_file = DiskTempFile::new(io.clone());
+        assert!(temp_file.created.get().is_none());
+        assert_eq!(temp_file.size().unwrap(), 0);
+        let c = temp_file.sync(Completion::new_sync(|_| {}), FileSyncType::Fsync);
+        io.wait_for_completion(c.unwrap()).unwrap();
+        assert!(temp_file.created.get().is_none());
+
+        let buffer = Arc::new(Buffer::new(vec![7; 512]));
+        let c = temp_file.pwrite(0, buffer, Completion::new_write(|_| {}));
+        io.wait_for_completion(c.unwrap()).unwrap();
+        assert_eq!(temp_file.size().unwrap(), 512);
+        let temp_dir = temp_file.created.get().unwrap().dir.path().to_owned();
+        assert!(temp_dir.exists());
+
+        drop(temp_file);
+        assert!(!temp_dir.exists());
     }
 }
 
@@ -433,6 +529,11 @@ pub trait IO: Clock + Send + Sync {
 
     /// Whether this IO backend can back host-filesystem shared WAL coordination.
     fn supports_shared_wal_coordination(&self) -> bool {
+        false
+    }
+
+    /// Whether this backend keeps its files in process memory, so nothing reaches the filesystem.
+    fn is_memory(&self) -> bool {
         false
     }
 
@@ -570,10 +671,9 @@ impl<'a> WriteBatch<'a> {
                     "pwritev wrote {bytes_written} bytes, expected {total_len}"
                 );
             });
-            if let Some(group) = group.as_deref_mut() {
-                group.add(&c);
-            }
-            completions.push(self.file.pwritev(pos, bufs.to_vec(), c)?);
+            completions.push(start_in_group(group.as_deref_mut(), c, |c| {
+                self.file.pwritev(pos, bufs.to_vec(), c)
+            })?);
         }
         Ok(completions)
     }
@@ -763,6 +863,42 @@ impl Buffer {
         })
     }
 
+    /// Makes a temporary buffer of `size` bytes that are all zero. A buffer
+    /// from the cache keeps the bytes of its last use, so it is set to zero.
+    /// A new buffer is zero when it is allocated, so it is not set to zero
+    /// a second time.
+    pub fn new_temporary_zeroed(size: usize) -> Self {
+        TEMP_BUFFER_CACHE.with(|cache| {
+            if let Some(mut buffer) = cache.borrow_mut().get_buffer(size) {
+                buffer.fill(0);
+                Self::Heap(buffer)
+            } else {
+                Self::Heap(Pin::new(vec![0; size].into_boxed_slice()))
+            }
+        })
+    }
+
+    /// Makes a temporary buffer that holds `head` and then `tail`, as
+    /// [`Buffer::new_temporary`] and two copies do. When the cache has no
+    /// buffer of this size, the new buffer is built from the two slices, so
+    /// its bytes are written once and are not set to zero first.
+    pub fn new_temporary_from(head: &[u8], tail: &[u8]) -> Self {
+        let size = head.len() + tail.len();
+        TEMP_BUFFER_CACHE.with(|cache| {
+            if let Some(mut buffer) = cache.borrow_mut().get_buffer(size) {
+                let (head_bytes, tail_bytes) = buffer.split_at_mut(head.len());
+                head_bytes.copy_from_slice(head);
+                tail_bytes.copy_from_slice(tail);
+                Self::Heap(buffer)
+            } else {
+                let mut data = Vec::with_capacity(size);
+                data.extend_from_slice(head);
+                data.extend_from_slice(tail);
+                Self::Heap(Pin::new(data.into_boxed_slice()))
+            }
+        })
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Heap(buf) => buf.len(),
@@ -849,6 +985,22 @@ mod buffer_tests {
     }
 
     #[test]
+    fn new_temporary_zeroed_sets_a_reused_buffer_to_zero() {
+        let size = BufferPool::DEFAULT_PAGE_SIZE;
+        {
+            let buffer = Buffer::new_temporary(size);
+            buffer.as_mut_slice().fill(0xAB);
+            // The drop puts the buffer in the cache of this thread.
+        }
+        let buffer = Buffer::new_temporary_zeroed(size);
+        assert_eq!(buffer.len(), size);
+        assert!(buffer.as_slice().iter().all(|&byte| byte == 0));
+        // A new buffer, not from the cache, is zero too.
+        let other = Buffer::new_temporary_zeroed(size);
+        assert!(other.as_slice().iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
     fn shared_buffer_exposes_arc_bytes() {
         let data = shared_bytes(&[1, 2, 3, 4]);
         let buffer = Buffer::new_shared(data.clone());
@@ -872,6 +1024,27 @@ mod buffer_tests {
         assert_eq!(buffer.len(), 3);
         assert_eq!(buffer.as_slice(), &[2, 3, 4]);
         assert_eq!(buffer.as_ptr(), shared.as_ptr());
+    }
+
+    /// A temporary buffer made from two parts holds the parts, both when it
+    /// is new and when it comes from the cache with the bytes of its last use.
+    #[test]
+    fn temporary_buffer_from_parts_holds_the_parts() {
+        let size = BufferPool::DEFAULT_PAGE_SIZE + WAL_FRAME_HEADER_SIZE;
+        let head: Vec<u8> = (0..WAL_FRAME_HEADER_SIZE as u8).collect();
+        let tail: Vec<u8> = (0..size - head.len()).map(|i| (i % 251) as u8).collect();
+        let expected = [head.as_slice(), tail.as_slice()].concat();
+
+        let new = Buffer::new_temporary_from(&head, &tail);
+        assert_eq!(new.as_slice(), expected.as_slice());
+
+        // A dropped temporary buffer of this size goes into the cache.
+        let used = Buffer::new(vec![0xff; size]);
+        let used_ptr = used.as_ptr();
+        drop(used);
+        let cached = Buffer::new_temporary_from(&head, &tail);
+        assert_eq!(cached.as_ptr(), used_ptr);
+        assert_eq!(cached.as_slice(), expected.as_slice());
     }
 }
 
@@ -939,7 +1112,7 @@ const BUILTIN_VFS_NAMES: &[&str] = &["memory", "syscall", "io_uring", "experimen
 
 /// Register a named Rust IO backend.
 ///
-/// Once registered, it can be used via [`Database::io_for_vfs`] or through
+/// Once registered, it can be used via [`crate::Database::io_for_vfs`] or through
 /// any language binding's `vfs=` parameter (Go DSN, Python kwarg, etc.).
 ///
 /// Re-registering the same name replaces the previous backend. Registered
@@ -949,7 +1122,7 @@ const BUILTIN_VFS_NAMES: &[&str] = &["memory", "syscall", "io_uring", "experimen
 ///
 /// # Errors
 ///
-/// Returns [`LimboError::InvalidArgument`] if `name` is empty.
+/// Returns [`crate::LimboError::InvalidArgument`] if `name` is empty.
 pub fn register_io(name: &str, io: Arc<dyn IO>) -> crate::Result<()> {
     if name.is_empty() {
         return Err(crate::LimboError::InvalidArgument(
@@ -2051,4 +2224,81 @@ mod shuttle_tests {
         concurrent_overlapping_writes,
         test_concurrent_overlapping_writes_impl
     );
+
+    /// Runs threads that wait as the async bindings do. Each thread queues a
+    /// write, calls `step()` one time, and then sleeps until the waker of the
+    /// write is called. If a `step()` returns while such a write stays in the
+    /// backend, the thread of that write sleeps for ever, and shuttle reports
+    /// a deadlock.
+    fn test_step_once_then_sleep_impl<F: IOFactory>(factory: F) {
+        let io = factory.create();
+        let path = factory.temp_dir().join("test.db");
+        let file = io
+            .open_file(path.to_str().unwrap(), OpenFlags::Create, false)
+            .unwrap();
+
+        let mut handles = vec![];
+        const NUM_THREADS: usize = 3;
+        const WRITES_PER_THREAD: usize = 2;
+
+        for i in 0..NUM_THREADS {
+            let file = file.clone();
+            let io = io.clone();
+            handles.push(thread::spawn(move || {
+                for j in 0..WRITES_PER_THREAD {
+                    let buf = Arc::new(Buffer::new(vec![i as u8; 100]));
+                    let pos = ((i * WRITES_PER_THREAD + j) * 100) as u64;
+                    let c = file
+                        .pwrite(pos, buf, Completion::new_write(|_| {}))
+                        .unwrap();
+                    step_once_then_sleep(io.as_ref(), &c);
+                    assert!(c.succeeded(), "write failed: {:?}", c.get_error());
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    shuttle_io_test!(step_once_then_sleep, test_step_once_then_sleep_impl);
+
+    /// Calls `step()` one time, then sleeps until the waker of `c` is called.
+    /// The async bindings wait in the same way: after one `step()` they return
+    /// `Poll::Pending`, and only the waker makes them poll again.
+    fn step_once_then_sleep(io: &dyn IO, c: &Completion) {
+        io.step().unwrap();
+        // Under shuttle, `Context::set_waker` yields. A yield between the
+        // write and `step()` makes the schedules that lose a wakeup rare, so
+        // this function sets the waker after `step()`.
+        let parker = std::sync::Arc::new(Parker {
+            woken: shuttle::sync::Mutex::new(false),
+            cv: shuttle::sync::Condvar::new(),
+        });
+        c.set_waker(&std::task::Waker::from(parker.clone()));
+        let mut woken = parker.woken.lock().unwrap();
+        while !*woken {
+            woken = parker.cv.wait(woken).unwrap();
+        }
+    }
+
+    /// A waker that a shuttle thread sleeps on. Shuttle sees the thread as
+    /// blocked while it sleeps, so a waker that nobody calls gives a deadlock
+    /// report. `shuttle::future::block_on` gives no such report: the yield in
+    /// `Context::set_waker` wakes its task, so it polls until the step limit.
+    struct Parker {
+        woken: shuttle::sync::Mutex<bool>,
+        cv: shuttle::sync::Condvar,
+    }
+
+    impl std::task::Wake for Parker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            *self.woken.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+    }
 }

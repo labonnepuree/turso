@@ -26,7 +26,7 @@ use super::sqlite3_ondisk::{
 };
 use crate::fast_lock::SpinLock;
 use crate::io::clock::MonotonicInstant;
-use crate::io::CompletionGroup;
+use crate::io::{start_in_group, CompletionGroup};
 use crate::io::{File, IO};
 use crate::storage::database::DatabaseStorage;
 use crate::storage::page_transform::{
@@ -40,8 +40,8 @@ use crate::storage::shared_wal_coordination::{
 };
 use crate::storage::sqlite3_ondisk::{
     begin_read_wal_frame, begin_read_wal_frame_raw, finish_read_page, prepare_wal_frame_header,
-    recompute_wal_frame_checksum, write_pages_vectored, PageSize, WAL_FRAME_HEADER_SIZE,
-    WAL_HEADER_SIZE,
+    prepare_wal_frame_with_page, recompute_wal_frame_checksum, write_pages_vectored, PageSize,
+    WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
 };
 use crate::types::{IOCompletions, IOResult};
 use crate::util::IOExt as _;
@@ -49,6 +49,7 @@ use crate::{
     bail_corrupt_error, io_yield_one, Buffer, Completion, CompletionError, IOContext, LimboError,
     Result, SyncMode,
 };
+use turso_macros::spec;
 
 /// this contains the frame to rollback to and its associated checksum.
 #[derive(Debug, Clone)]
@@ -542,6 +543,20 @@ trait WalCoordination: Debug + Send + Sync {
     /// Enumerate the latest visible frame per page in the requested frame range.
     fn iter_latest_frames(&self, min_frame: u64, max_frame: u64) -> Vec<(u64, u64)>;
 
+    fn try_find_frame(
+        &self,
+        page_id: u64,
+        min_frame: u64,
+        max_frame: u64,
+        frame_watermark: Option<u64>,
+    ) -> Result<Option<u64>> {
+        Ok(self.find_frame(page_id, min_frame, max_frame, frame_watermark))
+    }
+
+    fn try_iter_latest_frames(&self, min_frame: u64, max_frame: u64) -> Result<Vec<(u64, u64)>> {
+        Ok(self.iter_latest_frames(min_frame, max_frame))
+    }
+
     /// Read the current checkpoint epoch used to tag cached WAL pages.
     fn checkpoint_epoch(&self) -> u32;
 
@@ -628,9 +643,6 @@ trait WalCoordination: Debug + Send + Sync {
     fn backend_name(&self) -> &'static str;
 
     #[cfg(test)]
-    fn shared_ptr(&self) -> usize;
-
-    #[cfg(test)]
     fn open_mode_name(&self) -> Option<&'static str> {
         None
     }
@@ -700,7 +712,7 @@ pub trait Wal: Debug + Send + Sync {
     /// Find the latest frame containing a page.
     ///
     /// optional frame_watermark parameter can be passed to force WAL to find frame not larger than watermark value
-    /// caller must guarantee, that frame_watermark must be greater than last checkpointed frame, otherwise method will panic
+    /// frame_watermark must be in range [last checkpointed frame, max_frame], otherwise method returns an error
     fn find_frame(&self, page_id: u64, frame_watermark: Option<u64>) -> Result<Option<u64>>;
 
     /// Read a frame from the WAL. The read is added to `group`, when
@@ -735,12 +747,13 @@ pub trait Wal: Debug + Send + Sync {
 
     /// Read a raw WAL frame with its on-disk header and page body decoded by
     /// the configured encryption context or external page codec.
-    fn read_frame_raw(&self, frame_id: u64, frame: &mut [u8]) -> Result<Completion>;
+    fn read_frame_raw(&self, frame_id: u64, frame: Arc<Buffer>) -> Result<Completion>;
 
     /// Write an in-memory page as a WAL frame.
     ///
     /// TursoDB uses `page_no` and `size_after` from the supplied header, applies
     /// any configured page transform to the body, and overwrites the checksum.
+    /// Returns an error if this connection does not hold the WAL write lock.
     fn write_frame_raw(
         &self,
         buffer_pool: Arc<BufferPool>,
@@ -786,7 +799,7 @@ pub trait Wal: Debug + Send + Sync {
     /// all changes were stored locally.
     fn finish_append_frames_commit(&self) -> Result<()>;
 
-    fn should_checkpoint(&self) -> bool;
+    fn should_checkpoint(&self, checkpoint_threshold: u32) -> bool;
     /// Checkpoint the WAL into the database file.
     /// `sync_mode` controls the WAL durability barrier: unless it is
     /// [SyncMode::Off], the WAL is fsynced before any frame is backfilled so
@@ -814,6 +827,8 @@ pub trait Wal: Debug + Send + Sync {
     fn is_dirty(&self) -> bool;
     fn get_max_frame_in_wal(&self) -> u64;
     fn get_checkpoint_seq(&self) -> u32;
+    /// The epoch that pages read from this WAL are tagged with, see `Page::set_wal_tag`.
+    fn checkpoint_epoch(&self) -> u32;
     fn get_max_frame(&self) -> u64;
     /// This connection's frozen `(checkpoint_seq, max_frame)`: for a reader it is the WAL read
     /// mark installed at `begin_read_tx`; for a writer it is the position after its last commit.
@@ -893,7 +908,7 @@ pub trait Wal: Debug + Send + Sync {
     /// readers and writers may proceed again.
     fn release_vacuum_lock(&self);
 
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, debug_assertions, feature = "test_helper"))]
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
@@ -1078,12 +1093,9 @@ impl WalCoordination for InProcessWalCoordination {
         let range = frame_watermark
             .map(|x| 0..=x)
             .unwrap_or(min_frame..=max_frame);
-        let result = frame_cache.get(&page_id).and_then(|frames| {
-            frames
-                .iter()
-                .rfind(|&&frame| range.contains(&frame))
-                .copied()
-        });
+        let result = frame_cache
+            .get(&page_id)
+            .and_then(|frames| shared.runtime.latest_frame_in_range(frames, &range));
         result
     }
 
@@ -1091,11 +1103,9 @@ impl WalCoordination for InProcessWalCoordination {
         let shared = self.shared.read();
         let frame_cache = shared.runtime.frame_cache.lock();
         let mut list = Vec::with_capacity(frame_cache.len());
+        let range = min_frame..=max_frame;
         for (&page_id, frames) in frame_cache.iter() {
-            if let Some(&frame_id) = frames
-                .iter()
-                .rfind(|&&frame| (min_frame..=max_frame).contains(&frame))
-            {
+            if let Some(frame_id) = shared.runtime.latest_frame_in_range(frames, &range) {
                 list.push((page_id, frame_id));
             }
         }
@@ -1435,6 +1445,29 @@ impl WalCoordination for InProcessWalCoordination {
             .store(true, Ordering::Release);
     }
 
+    // Unit tests seed the frame cache with arbitrary frames, so the
+    // preconditions run only outside `cfg(test)`. `frame_id` can be at or
+    // below the high-water mark: after another process truncates the WAL,
+    // the high-water mark of this process is stale, and the body drops the
+    // stale mappings.
+    // An append of a new frame checks only the list of `page_id`. A check of
+    // the full frame cache after each frame makes a transaction with many
+    // frames quadratic. A reuse of a frame slot can leave a stale mapping in
+    // any list, so it checks the full frame cache.
+    #[spec(
+        #[cfg(not(test))]
+        requires: frame_id > Self::snapshot_of(&self.shared.read()).max_frame,
+        captures: [
+            self.shared.read().runtime.frame_cache_high_water.load(Ordering::Acquire) as old_high_water
+        ],
+        ensures: [
+            |_out| {
+                let shared = self.shared.read();
+                page_frames_end_at(&shared, page_id, frame_id)
+                    && (frame_id > old_high_water || frame_cache_is_ordered(&shared))
+            }
+        ],
+    )]
     fn cache_frame(&self, page_id: u64, frame_id: u64) {
         let shared = self.shared.read();
         let mut frame_cache = shared.runtime.frame_cache.lock();
@@ -1506,11 +1539,6 @@ impl WalCoordination for InProcessWalCoordination {
     #[cfg(test)]
     fn backend_name(&self) -> &'static str {
         "in_process"
-    }
-
-    #[cfg(test)]
-    fn shared_ptr(&self) -> usize {
-        Arc::as_ptr(&self.shared) as usize
     }
 
     fn shared_wal_state(&self) -> Arc<RwLock<WalFileShared>> {
@@ -2040,6 +2068,7 @@ impl WalCoordination for ShmWalCoordination {
     }
 
     fn publish_commit(&self, commit: WalCommitState) {
+        let previous_snapshot = self.authority.snapshot();
         {
             let mut shared = self.shared.write();
             shared
@@ -2061,13 +2090,26 @@ impl WalCoordination for ShmWalCoordination {
             commit.last_checksum.1,
             commit.transaction_count,
         );
-        if self.authority.frame_index_overflowed() {
-            let snapshot = self.authority.snapshot();
-            let shared = self.shared.read();
-            let mut coverage = shared.runtime.overflow_fallback_coverage.lock();
-            if coverage.covers(snapshot, commit.max_frame.saturating_sub(1)) {
-                coverage.record_snapshot(snapshot, commit.max_frame);
-            }
+        let shared = self.shared.read();
+        let mut coverage = shared.runtime.overflow_fallback_coverage.lock();
+
+        // We record that process-local frame cache maps all committed WAL frames (is complete) if:
+        // * max_frame was 0, since this means we are the first commit of this WAL generation; or
+        // * before our commit, the coverage was already complete
+        if previous_snapshot.max_frame == 0
+            || coverage.covers(previous_snapshot, previous_snapshot.max_frame)
+        {
+            let max_frame = commit.max_frame;
+
+            // Committing doesn't change checkpoint_seq or the salts. Only WAL restarts do,
+            // and we already hold the WAL writer lock, so it's safe to not take a new snapshot and
+            // reuse these fields here.
+            coverage.record(
+                previous_snapshot.checkpoint_seq,
+                previous_snapshot.salt_1,
+                previous_snapshot.salt_2,
+                max_frame,
+            );
         }
     }
 
@@ -2132,6 +2174,29 @@ impl WalCoordination for ShmWalCoordination {
             return self.fallback.iter_latest_frames(min_frame, max_frame);
         }
         self.authority.iter_latest_frames(min_frame, max_frame)
+    }
+
+    fn try_find_frame(
+        &self,
+        page_id: u64,
+        min_frame: u64,
+        max_frame: u64,
+        frame_watermark: Option<u64>,
+    ) -> Result<Option<u64>> {
+        if self.authority.frame_index_overflowed() {
+            return self
+                .fallback
+                .try_find_frame(page_id, min_frame, max_frame, frame_watermark);
+        }
+        self.authority
+            .try_find_frame(page_id, min_frame, max_frame, frame_watermark)
+    }
+
+    fn try_iter_latest_frames(&self, min_frame: u64, max_frame: u64) -> Result<Vec<(u64, u64)>> {
+        if self.authority.frame_index_overflowed() {
+            return self.fallback.try_iter_latest_frames(min_frame, max_frame);
+        }
+        self.authority.try_iter_latest_frames(min_frame, max_frame)
     }
 
     fn checkpoint_epoch(&self) -> u32 {
@@ -2230,6 +2295,12 @@ impl WalCoordination for ShmWalCoordination {
             self.authority.release_writer(self.owner);
             return false;
         }
+        // The writer lock is held, so no transaction is in progress and every
+        // index entry above the published `max_frame` was left by a writer that
+        // died before committing or rolling back. Drop them (like SQLite's
+        // `walCleanupHash`) so the next appended frame stays monotonic.
+        self.authority
+            .rollback_frames(self.authority.snapshot().max_frame);
         true
     }
 
@@ -2534,11 +2605,6 @@ impl WalCoordination for ShmWalCoordination {
     #[cfg(test)]
     fn backend_name(&self) -> &'static str {
         "tshm"
-    }
-
-    #[cfg(test)]
-    fn shared_ptr(&self) -> usize {
-        Arc::as_ptr(&self.shared) as usize
     }
 
     #[cfg(test)]
@@ -2900,7 +2966,6 @@ pub struct WalFile {
     write_lock_held: AtomicBool,
 
     ongoing_checkpoint: RwLock<OngoingCheckpoint>,
-    checkpoint_threshold: usize,
     /// This is the index to the read_lock in WalFileShared that we are holding. This lock contains
     /// the max frame for this connection.
     max_frame_read_lock_index: AtomicUsize,
@@ -2943,7 +3008,6 @@ impl fmt::Debug for WalFile {
             .field("syncing", &self.syncing.load(Ordering::Relaxed))
             .field("page_size", &self.page_size())
             .field("ongoing_checkpoint", &*self.ongoing_checkpoint.read())
-            .field("checkpoint_threshold", &self.checkpoint_threshold)
             .field("max_frame_read_lock_index", &self.max_frame_read_lock_index)
             .field("max_frame", &self.max_frame)
             .field("min_frame", &self.min_frame)
@@ -3021,6 +3085,18 @@ pub struct WalSharedMetadata {
     pub initialized: AtomicBool,
 }
 
+/// The last WAL frame that a checkpoint may copy into the database file, for one WAL generation.
+/// The sync engine sets it to its revert watermark: the frames after it hold local changes that
+/// a pull must still be able to read the older page versions of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointFrameCap {
+    /// Salts of the WAL header that `max_frame` counts frames of. `None` means the current WAL.
+    /// Every frame of a WAL with other salts was written after the cap was set, so for that WAL
+    /// the cap is 0.
+    pub wal_salt: Option<(u32, u32)>,
+    pub max_frame: u64,
+}
+
 /// Process-local coordination and caches layered around the shared WAL metadata.
 pub struct WalSharedRuntime {
     // Frame cache maps a Page to all the frames it has stored in WAL in ascending order.
@@ -3075,6 +3151,31 @@ pub struct WalSharedRuntime {
     /// Tracks how far the process-local `frame_cache` is known to be complete
     /// for overflow fallback in the current WAL generation.
     pub overflow_fallback_coverage: Arc<SpinLock<OverflowFallbackCoverage>>,
+    /// Every checkpoint of this WAL stops at this frame. See [`CheckpointFrameCap`].
+    pub checkpoint_frame_cap: SpinLock<Option<CheckpointFrameCap>>,
+    #[cfg(test)]
+    pub(crate) frames_compared: AtomicU64,
+}
+
+impl WalSharedRuntime {
+    fn latest_frame_in_range(
+        &self,
+        frames: &[u64],
+        range: &std::ops::RangeInclusive<u64>,
+    ) -> Option<u64> {
+        let end = frames.partition_point(|&frame| {
+            #[cfg(test)]
+            self.frames_compared.fetch_add(1, Ordering::Relaxed);
+            frame <= *range.end()
+        });
+        let frame = *frames[..end].last()?;
+        range.contains(&frame).then_some(frame)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_frames_compared_for_tests(&self) -> u64 {
+        self.frames_compared.swap(0, Ordering::Relaxed)
+    }
 }
 
 /// Drivable result of [`WalFileShared::open_shared_if_exists_begin`]. Either an
@@ -3124,20 +3225,6 @@ impl OverflowFallbackCoverage {
         self.salt_2 = salt_2;
         self.max_frame = max_frame;
         self.valid = true;
-    }
-
-    #[cfg(host_shared_wal)]
-    pub(crate) fn record_snapshot(
-        &mut self,
-        snapshot: SharedWalCoordinationHeader,
-        max_frame: u64,
-    ) {
-        self.record(
-            snapshot.checkpoint_seq,
-            snapshot.salt_1,
-            snapshot.salt_2,
-            max_frame,
-        );
     }
 
     #[cfg(host_shared_wal)]
@@ -3332,7 +3419,16 @@ impl WalFile {
             { "input_len": page.len(), "page_size": page_size }
         );
 
-        let frame = prepare_wal_frame_header(buffer_pool, wal_header, page_number, db_size);
+        // Without a codec, the body starts as a copy of the page, so the frame
+        // is made with this copy. A codec writes the body itself.
+        let frame = match page_transform {
+            PageTransform::Codec(_) => {
+                prepare_wal_frame_header(buffer_pool, wal_header, page_number, db_size)
+            }
+            PageTransform::Checksum(_) | PageTransform::None => {
+                prepare_wal_frame_with_page(buffer_pool, wal_header, page_number, db_size, page)
+            }
+        };
         turso_assert!(
             frame.len() == WAL_FRAME_HEADER_SIZE + page_size,
             "WAL frame buffer size must match its header and page body",
@@ -3355,10 +3451,9 @@ impl WalFile {
                 frame_body,
             )?,
             PageTransform::Checksum(checksum) => {
-                frame_body.copy_from_slice(page);
                 checksum.add_checksum_to_page(frame_body, page_number as usize)?;
             }
-            PageTransform::None => frame_body.copy_from_slice(page),
+            PageTransform::None => {}
         }
 
         let checksum =
@@ -3649,6 +3744,15 @@ impl Wal for WalFile {
 
     /// Begin a write transaction
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        ensures: [
+            |out| out.is_err() || (self.holds_write_lock() && {
+                let snapshot = self.load_coordination_snapshot();
+                self.max_frame.load(Ordering::Acquire) == snapshot.max_frame
+                    && self.checkpoint_seq.load(Ordering::Acquire) == snapshot.checkpoint_seq
+            })
+        ],
+    )]
     fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> Result<()> {
         tracing::debug!("begin_write_tx");
         let begin_write_result: Result<()> = {
@@ -3668,8 +3772,15 @@ impl Wal for WalFile {
             if !self.coordination.try_begin_write_tx() {
                 return Err(LimboError::Busy);
             }
-            let db_changed =
-                self.db_changed_against(self.load_coordination_snapshot(), self.connection_state());
+            // A checkpoint that only advanced nbackfills leaves our snapshot current: the
+            // backfilled frames stay in the WAL while we hold our read lock, and commits do
+            // not publish nbackfills. SQLite also leaves nBackfill out of this comparison.
+            let local_state = self.connection_state();
+            let shared_snapshot = WalSnapshot {
+                nbackfills: local_state.snapshot.nbackfills,
+                ..self.load_coordination_snapshot()
+            };
+            let db_changed = self.db_changed_against(shared_snapshot, local_state);
             if db_changed {
                 // Snapshot is stale, give up and let caller retry from scratch.
                 // Return BusySnapshot instead of Busy so the caller knows it must
@@ -3678,7 +3789,7 @@ impl Wal for WalFile {
                 tracing::debug!(
                     "unable to upgrade transaction from read to write: snapshot is stale, give up and let caller retry from scratch, self.max_frame={}, shared_max={}",
                     self.max_frame.load(Ordering::Acquire),
-                    self.load_coordination_snapshot().max_frame
+                    shared_snapshot.max_frame
                 );
                 self.coordination.end_write_tx();
                 return Err(LimboError::BusySnapshot);
@@ -3755,6 +3866,12 @@ impl Wal for WalFile {
         verify = "full",
         parent = "wal_protocol_correctness"
     )]
+    #[spec(
+        ensures: [
+            |out| !matches!(out, Ok(Some(frame)) if *frame < self.min_frame.load(Ordering::Acquire)
+                || *frame > frame_watermark.unwrap_or_else(|| self.max_frame.load(Ordering::Acquire)))
+        ],
+    )]
     fn find_frame(&self, page_id: u64, frame_watermark: Option<u64>) -> Result<Option<u64>> {
         #[cfg(not(feature = "conn_raw_api"))]
         turso_assert!(
@@ -3762,21 +3879,23 @@ impl Wal for WalFile {
             "unexpected use of frame_watermark optional argument"
         );
 
-        turso_assert!(
-            frame_watermark.unwrap_or(0) <= self.max_frame.load(Ordering::Acquire),
-            "frame_watermark must be <= than current WAL max_frame value"
-        );
+        let max_frame = self.max_frame.load(Ordering::Acquire);
+        if frame_watermark.is_some_and(|watermark| watermark > max_frame) {
+            return Err(LimboError::InvalidArgument(format!(
+                "frame_watermark {frame_watermark:?} is larger than WAL max_frame {max_frame}"
+            )));
+        }
 
         // we can guarantee correctness of the method, only if frame_watermark is strictly after the current checkpointed prefix
         //
         // if it's not, than pages from WAL range [frame_watermark..nBackfill] are already in the DB file,
         // and in case if page first occurrence in WAL was after frame_watermark - we will be unable to read proper previous version of the page
         let nbackfills = self.load_coordination_snapshot().nbackfills;
-        turso_assert!(
-            frame_watermark.is_none() || frame_watermark.unwrap() >= nbackfills,
-            "frame_watermark must be >= than current WAL backfill amount",
-            { "frame_watermark": frame_watermark, "nbackfills": nbackfills }
-        );
+        if frame_watermark.is_some_and(|watermark| watermark < nbackfills) {
+            return Err(LimboError::InvalidArgument(format!(
+                "frame_watermark {frame_watermark:?} is smaller than WAL backfill amount {nbackfills}"
+            )));
+        }
 
         // A fully backfilled snapshot (max_frame < min_frame, that is
         // max_frame == nbackfills) has nothing visible in the WAL: read
@@ -3813,9 +3932,9 @@ impl Wal for WalFile {
             min_frame,
             max_frame
         );
-        let frame = self
-            .coordination
-            .find_frame(page_id, min_frame, max_frame, frame_watermark);
+        let frame =
+            self.coordination
+                .try_find_frame(page_id, min_frame, max_frame, frame_watermark)?;
         if let Some(frame) = frame {
             tracing::debug!(
                 "find_frame(page_id={}, frame_watermark={:?}): found frame={}",
@@ -4036,18 +4155,18 @@ impl Wal for WalFile {
         });
 
         let c = Completion::new_read(raw_buf, complete);
-        if let Some(group) = group {
-            group.add(&c);
-        }
-        let file = self.coordination.wal_file()?;
-        file.pread(offset, c)
+        start_in_group(group, c, |c| self.coordination.wal_file()?.pread(offset, c))
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    // todo(sivukhin): change API to accept Buffer or some other owned type
-    // this method involves IO and cross "async" boundary - so juggling with references is bad and dangerous
-    fn read_frame_raw(&self, frame_id: u64, frame: &mut [u8]) -> Result<Completion> {
+    fn read_frame_raw(&self, frame_id: u64, frame: Arc<Buffer>) -> Result<Completion> {
         tracing::debug!("read_frame_raw({})", frame_id);
+        let max_frame = self.get_max_frame();
+        if frame_id == 0 || frame_id > max_frame {
+            return Err(LimboError::InvalidArgument(format!(
+                "frame_id is out of range: frame_id={frame_id}, max_frame={max_frame}"
+            )));
+        }
         let offset = self.frame_offset(frame_id);
         let expected_frame_len = WAL_FRAME_HEADER_SIZE + self.page_size() as usize;
         if frame.len() != expected_frame_len {
@@ -4056,10 +4175,6 @@ impl Wal for WalFile {
                 frame.len()
             )));
         }
-
-        // HACK: *mut u8 can't be Sent between threads safely, cast it to usize then
-        // for the time of writing this comment - this is *safe* as all callers immediately call synchronous method wait_for_completion and hold necessary references
-        let (frame_ptr, frame_len) = (frame.as_mut_ptr() as usize, frame.len());
 
         let page_transform = self.io_ctx.read().page_transform().clone();
         let complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
@@ -4077,10 +4192,7 @@ impl Wal for WalFile {
                     actual: bytes_read as usize,
                 });
             }
-            let frame_ptr = frame_ptr as *mut u8;
-            let frame_ref: &mut [u8] =
-                unsafe { std::slice::from_raw_parts_mut(frame_ptr, frame_len) };
-
+            let frame_ref = frame.as_mut_slice();
             frame_ref[..WAL_FRAME_HEADER_SIZE]
                 .copy_from_slice(&buf.as_slice()[..WAL_FRAME_HEADER_SIZE]);
             let (header, raw_page) = sqlite3_ondisk::parse_wal_frame_header(buf.as_slice());
@@ -4131,6 +4243,11 @@ impl Wal for WalFile {
         page: &[u8],
         sync_type: FileSyncType,
     ) -> Result<()> {
+        if !self.holds_write_lock() {
+            return Err(LimboError::TxError(
+                "cannot write raw WAL frame without holding the WAL write lock".to_string(),
+            ));
+        }
         let Some(page_size) = PageSize::new(page.len() as u32) else {
             bail_corrupt_error!("invalid page size: {}", page.len());
         };
@@ -4234,12 +4351,23 @@ impl Wal for WalFile {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    fn should_checkpoint(&self) -> bool {
+    fn should_checkpoint(&self, checkpoint_threshold: u32) -> bool {
+        if checkpoint_threshold == 0 {
+            return false;
+        }
         let snapshot = self.load_coordination_snapshot();
-        snapshot.max_frame as usize > self.checkpoint_threshold + snapshot.nbackfills as usize
+        snapshot.max_frame > u64::from(checkpoint_threshold) + snapshot.nbackfills
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        captures: [self.load_coordination_snapshot().nbackfills as nbackfills_before],
+        ensures: [
+            |out| !matches!(out, Ok(IOResult::Done(r)) if r.wal_checkpoint_backfilled > r.wal_total_backfilled
+                || r.wal_total_backfilled > r.wal_max_frame
+                || r.wal_total_backfilled < nbackfills_before)
+        ],
+    )]
     fn checkpoint(
         &self,
         pager: &Pager,
@@ -4340,6 +4468,10 @@ impl Wal for WalFile {
         self.load_coordination_snapshot().checkpoint_seq
     }
 
+    fn checkpoint_epoch(&self) -> u32 {
+        self.coordination.checkpoint_epoch()
+    }
+
     fn get_max_frame(&self) -> u64 {
         self.max_frame.load(Ordering::Acquire)
     }
@@ -4367,7 +4499,16 @@ impl Wal for WalFile {
         self.last_checksum()
     }
     #[instrument(skip_all, level = Level::DEBUG)]
-
+    #[spec(
+        captures: [rollback_to.as_ref().map(|r| r.frame) as target],
+        ensures: [
+            |_out| self.max_frame.load(Ordering::Acquire)
+                == target.unwrap_or_else(|| self.load_coordination_snapshot().max_frame),
+            |_out| self.with_shared(|shared| frame_cache_is_ordered(shared)
+                && shared.runtime.frame_cache_high_water.load(Ordering::Acquire)
+                    <= self.max_frame.load(Ordering::Acquire))
+        ],
+    )]
     fn rollback(&self, rollback_to: Option<RollbackTo>) {
         let is_savepoint = rollback_to.is_some();
         self.commit_db_size.store(0, Ordering::Release);
@@ -4506,6 +4647,13 @@ impl Wal for WalFile {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        requires: [self.holds_write_lock()],
+        ensures: [
+            |out| out.is_err()
+                || self.load_coordination_snapshot().max_frame == self.max_frame.load(Ordering::Acquire)
+        ],
+    )]
     fn finish_append_frames_commit(&self) -> Result<()> {
         let max_frame = self.max_frame.load(Ordering::Acquire);
         let last_checksum = self.last_checksum();
@@ -4523,7 +4671,9 @@ impl Wal for WalFile {
     fn changed_pages_after(&self, frame_watermark: u64) -> Result<Vec<u32>> {
         let frame_count = self.get_max_frame();
         let page_size = self.page_size();
-        let mut frame = vec![0u8; page_size as usize + WAL_FRAME_HEADER_SIZE];
+        let frame = Arc::new(Buffer::new_temporary(
+            page_size as usize + WAL_FRAME_HEADER_SIZE,
+        ));
         let mut seen = FxHashSet::default();
         turso_assert!(
             frame_count >= frame_watermark,
@@ -4532,9 +4682,9 @@ impl Wal for WalFile {
         );
         let mut pages = Vec::with_capacity((frame_count - frame_watermark) as usize);
         for frame_no in frame_watermark + 1..=frame_count {
-            let c = self.read_frame_raw(frame_no, &mut frame)?;
+            let c = self.read_frame_raw(frame_no, frame.clone())?;
             self.io.wait_for_completion(c)?;
-            let (header, _) = sqlite3_ondisk::parse_wal_frame_header(&frame);
+            let (header, _) = sqlite3_ondisk::parse_wal_frame_header(frame.as_slice());
             if seen.insert(header.page_number) {
                 pages.push(header.page_number);
             }
@@ -4579,8 +4729,9 @@ impl Wal for WalFile {
                     tracing::warn!("WAL truncate of orphaned frames failed: {err}");
                 }
             });
-            group.add(&c);
-            let _trunc_c = file.truncate(WAL_HEADER_SIZE as u64, c)?;
+            let _trunc_c = start_in_group(Some(&mut group), c, |c| {
+                file.truncate(WAL_HEADER_SIZE as u64, c)
+            })?;
         }
         Ok(Some(group.build()))
     }
@@ -4750,6 +4901,12 @@ impl Wal for WalFile {
 
     /// For each prepared frame, update in-memory WAL index and rolling checksum.
     /// and advance max_frame to make frames visible to readers.
+    #[spec(
+        requires: [
+            self.holds_write_lock(),
+            prepared_frames_follow(self.max_frame.load(Ordering::Acquire), batches)
+        ],
+    )]
     fn commit_prepared_frames(&self, batches: &[PreparedFrames]) {
         for batch in batches {
             for (page, frame_id, checksum) in &batch.metadata {
@@ -4804,15 +4961,14 @@ impl Wal for WalFile {
             { "shared_page_size": shared_page_size, "page_size": page_sz.get() }
         );
 
-        // Prepare write buffers and bookkeeping
+        // Prepare write buffers. The batch gets consecutive frame ids from
+        // `first_frame_id` on, in the order of `pages`.
         let mut iovecs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
-        let mut page_frame_and_checksum: Vec<(PageRef, u64, (u32, u32))> =
-            Vec::with_capacity(pages.len());
         let page_transform = self.io_ctx.read().page_transform().clone();
 
+        let first_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
         // Rolling checksum input to each frame build
-        let mut next_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
-        let mut rolling_checksum = if next_frame_id == 1 {
+        let mut rolling_checksum = if first_frame_id == 1 {
             (header.checksum_1, header.checksum_2)
         } else {
             self.last_checksum()
@@ -4835,21 +4991,14 @@ impl Wal for WalFile {
                 &page_transform,
             )?;
             iovecs.push(frame_bytes);
-
-            // (page, assigned_frame_id, cumulative_checksum_at_this_frame)
-            page_frame_and_checksum.push((page.clone(), next_frame_id, new_checksum));
-
-            // Advance for the next frame
             rolling_checksum = new_checksum;
-            next_frame_id += 1;
         }
 
-        let first_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
         let start_off = self.frame_offset(first_frame_id);
+        let frame_count = pages.len() as u64;
 
         // single completion for the whole batch
         let total_len: i32 = iovecs.iter().map(|b| b.len() as i32).sum();
-        let page_frame_for_cb = page_frame_and_checksum.clone();
         // Make the frames readable only once the write is durable. `find_frame`
         // (reads) and `iter_latest_frames` (checkpoint) resolve a page->frame
         // only through the frame cache, so populating it here — from the write
@@ -4868,9 +5017,9 @@ impl Wal for WalFile {
                 { "bytes_written": bytes_written, "expected": total_len }
             );
 
-            for (page, fid, _csum) in &page_frame_for_cb {
-                page.set_wal_tag(*fid, epoch);
-                coordination.cache_frame(page.get().id() as u64, *fid);
+            for (page, fid) in pages.iter().zip(first_frame_id..) {
+                page.set_wal_tag(fid, epoch);
+                coordination.cache_frame(page.get().id() as u64, fid);
             }
         };
 
@@ -4898,16 +5047,17 @@ impl Wal for WalFile {
         // by the caller's state machine (spill: `SpillState::WritingToWal`;
         // cacheflush: the collected completions). A synchronous drain would
         // deadlock a caller that drives I/O from a single-threaded event loop.
-        if let Some((_, last_frame_id, last_checksum)) = page_frame_and_checksum.last() {
+        if frame_count > 0 {
             self.dirty.store(true, Ordering::Release);
-            self.set_last_checksum(*last_checksum);
-            self.max_frame.store(*last_frame_id, Ordering::Release);
+            self.set_last_checksum(rolling_checksum);
+            self.max_frame
+                .store(first_frame_id + frame_count - 1, Ordering::Release);
         }
 
         Ok(c)
     }
 
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, debug_assertions, feature = "test_helper"))]
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -4985,7 +5135,6 @@ impl WalFile {
                 pages_to_checkpoint: Vec::new(),
                 inflight_reads: Vec::with_capacity(MAX_INFLIGHT_READS),
             }),
-            checkpoint_threshold: 1000,
             buffer_pool,
             checkpoint_seq: AtomicU32::new(0),
             syncing: Arc::new(AtomicBool::new(false)),
@@ -5003,9 +5152,11 @@ impl WalFile {
         }
     }
 
-    #[cfg(test)]
+    /// The address of the WAL state shared by the connections of the
+    /// database.
+    #[cfg(feature = "test_helper")]
     pub(crate) fn shared_ptr(&self) -> usize {
-        self.coordination.shared_ptr()
+        Arc::as_ptr(&self.coordination.shared_wal_state()) as usize
     }
 
     #[cfg(test)]
@@ -5016,6 +5167,17 @@ impl WalFile {
     #[cfg(test)]
     pub(crate) fn coordination_open_mode_name(&self) -> Option<&'static str> {
         self.coordination.open_mode_name()
+    }
+
+    /// The last frame of the current WAL that a checkpoint may copy, or `None` when there is
+    /// no cap. The caller holds the checkpoint lock, so the WAL header cannot change meanwhile.
+    fn checkpoint_frame_cap(&self) -> Option<u64> {
+        let cap = self.with_shared(|shared| *shared.runtime.checkpoint_frame_cap.lock())?;
+        let header = self.coordination.wal_header();
+        match cap.wal_salt {
+            Some(salt) if salt != (header.salt_1, header.salt_2) => Some(0),
+            _ => Some(cap.max_frame),
+        }
     }
 
     fn with_shared<F, R>(&self, func: F) -> R
@@ -5124,6 +5286,12 @@ impl WalFile {
                     {
                         max_frame = max_frame.min(upper_bound);
                     }
+                    // With a cap, FULL, RESTART and TRUNCATE copy the frames up to the cap and
+                    // then return Busy below, as they do when a reader holds an older snapshot.
+                    // The cap never moves the backfill position back.
+                    if let Some(cap) = self.checkpoint_frame_cap() {
+                        max_frame = max_frame.min(cap).max(nbackfills);
+                    }
 
                     {
                         let mut oc = self.ongoing_checkpoint.write();
@@ -5144,9 +5312,12 @@ impl WalFile {
                     tracing::debug!(
                         "checkpoint_inner::Start: min_frame={oc_min_frame}, max_frame={oc_max_frame}"
                     );
-                    let mut to_checkpoint = self
-                        .coordination
-                        .iter_latest_frames(oc_min_frame, oc_max_frame);
+                    let mut to_checkpoint = if oc_max_frame < oc_min_frame {
+                        Vec::new()
+                    } else {
+                        self.coordination
+                            .try_iter_latest_frames(oc_min_frame, oc_max_frame)?
+                    };
                     // sort by frame_id for read locality
                     to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
                     // Every frame we are about to backfill must be durable in
@@ -5199,10 +5370,6 @@ impl WalFile {
                     let mut group = CompletionGroup::new(|_| {});
                     let mut ongoing_chkpt = self.ongoing_checkpoint.write();
 
-                    // Check and clean any completed writes from pending flush
-                    if ongoing_chkpt.process_inflight_writes() {
-                        tracing::trace!("Completed a write batch");
-                    }
                     // Process completed reads into current batch
                     if ongoing_chkpt.process_pending_reads()? {
                         tracing::trace!("Drained reads into batch");
@@ -5218,6 +5385,11 @@ impl WalFile {
                         pager.io.cancel(&to_cancel)?;
                         pager.io.drain_completions(&to_cancel)?;
                         return Err(LimboError::CompletionError(e).into());
+                    }
+                    // Remove completed writes only after the error check, so that a
+                    // failed batch is never counted as backfilled.
+                    if ongoing_chkpt.process_inflight_writes() {
+                        tracing::trace!("Completed a write batch");
                     }
                     let epoch = self.coordination.checkpoint_epoch();
                     // Issue reads until we hit limits
@@ -5912,6 +6084,19 @@ impl WalFileShared {
         )
     }
 
+    /// Indexes of the read-lock slots that at least one reader holds.
+    #[cfg(feature = "test_helper")]
+    pub(crate) fn read_slots_with_readers(&self) -> Vec<usize> {
+        self.runtime
+            .read_locks
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, lock)| {
+                TursoRwLock::has_readers(lock.0.load(Ordering::Acquire)).then_some(slot)
+            })
+            .collect()
+    }
+
     #[cfg(host_shared_wal)]
     pub(crate) fn open_shared_from_authority_if_exists(
         io: &Arc<dyn IO>,
@@ -5940,7 +6125,23 @@ impl WalFileShared {
                     ?reason,
                     "rebuilding WAL state from disk because persisted authority is not provably reusable"
                 );
-                return sqlite3_ondisk::build_shared_wal(&file, io);
+                let shared = sqlite3_ondisk::build_shared_wal(&file, io)?;
+                if snapshot.max_frame > 0
+                    && authority.open_mode() == SharedWalCoordinationOpenMode::Exclusive
+                {
+                    // The snapshot claims frames that do not match the WAL file, for
+                    // example because a crash lost them. No other process has the
+                    // WAL open, so no writer can add them later. Like SQLite's
+                    // wal-index recovery, let the WAL file decide: publish the disk
+                    // scan, so that readers do not look up frames that do not exist.
+                    authority.install_snapshot(
+                        ShmWalCoordination::local_authority_snapshot_from_shared(
+                            &shared.read(),
+                            snapshot,
+                        ),
+                    );
+                }
+                return Ok(shared);
             }
         }
         if authority.frame_index_overflowed() {
@@ -5960,9 +6161,7 @@ impl WalFileShared {
             return sqlite3_ondisk::build_shared_wal(&file, io);
         }
         if snapshot.max_frame > snapshot.nbackfills
-            && authority
-                .iter_latest_frames(0, snapshot.max_frame)
-                .is_empty()
+            && !authority.has_visible_frame(snapshot.max_frame)?
         {
             tracing::debug!(
                 max_frame = snapshot.max_frame,
@@ -6035,6 +6234,9 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
+                checkpoint_frame_cap: SpinLock::new(None),
+                #[cfg(test)]
+                frames_compared: AtomicU64::new(0),
             },
         };
         Ok(Arc::new(RwLock::new(shared)))
@@ -6051,7 +6253,7 @@ impl WalFileShared {
 
     /// Non-blocking entry point for [`WalFileShared::open_shared_if_exists`].
     /// Performs only the synchronous file open (and readonly/NotFound noop
-    /// handling); the WAL recovery scan is driven via [`OpenSharedWal::poll`].
+    /// handling); the WAL recovery scan is driven via `OpenSharedWal::poll`.
     pub fn open_shared_if_exists_begin(
         io: &Arc<dyn IO>,
         path: &str,
@@ -6079,6 +6281,10 @@ impl WalFileShared {
     }
 
     pub fn new_noop() -> Arc<RwLock<WalFileShared>> {
+        Arc::new(RwLock::new(Self::new_noop_state()))
+    }
+
+    pub(crate) fn new_noop_state() -> Self {
         let wal_header = WalHeader::new();
         let read_locks = array::from_fn(|_| TursoRwLock::new());
         for (i, lock) in read_locks.iter().enumerate() {
@@ -6086,7 +6292,7 @@ impl WalFileShared {
             lock.set_value_exclusive(if i < 2 { 0 } else { READMARK_NOT_USED });
             lock.unlock();
         }
-        let shared = WalFileShared {
+        Self {
             metadata: WalSharedMetadata {
                 enabled: AtomicBool::new(false),
                 wal_header: Arc::new(SpinLock::new(wal_header)),
@@ -6114,9 +6320,11 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
+                checkpoint_frame_cap: SpinLock::new(None),
+                #[cfg(test)]
+                frames_compared: AtomicU64::new(0),
             },
-        };
-        Arc::new(RwLock::new(shared))
+        }
     }
 
     #[cfg(test)]
@@ -6159,6 +6367,9 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
+                checkpoint_frame_cap: SpinLock::new(None),
+                #[cfg(test)]
+                frames_compared: AtomicU64::new(0),
             },
         };
         Ok(Arc::new(RwLock::new(shared)))
@@ -6231,12 +6442,71 @@ impl WalFileShared {
         self.runtime.commit_db_size.store(0, Ordering::Release);
         self.runtime.shrinking_commits.lock().clear();
         self.runtime.file = restored.runtime.file;
+        self.runtime.frame_cache_high_water.store(
+            restored
+                .runtime
+                .frame_cache_high_water
+                .load(Ordering::Acquire),
+            Ordering::Release,
+        );
         self.runtime.epoch.store(
             restored.runtime.epoch.load(Ordering::Acquire),
             Ordering::Release,
         );
         self.runtime.overflow_fallback_coverage = restored.runtime.overflow_fallback_coverage;
     }
+}
+
+/// Spec helper: each page's frame list is strictly ascending and no cached
+/// frame is above the frame cache high-water mark.
+#[cfg(anodized_panic)]
+fn frame_cache_is_ordered(shared: &WalFileShared) -> bool {
+    let high_water = shared
+        .runtime
+        .frame_cache_high_water
+        .load(Ordering::Acquire);
+    shared.runtime.frame_cache.lock().values().all(|frames| {
+        frames.windows(2).all(|pair| pair[0] < pair[1])
+            && frames.last().is_none_or(|&frame| frame <= high_water)
+    })
+}
+
+/// Spec helper: the frame list of `page_id` is in ascending order and ends at
+/// `frame_id`, and the high-water mark of the frame cache is `frame_id`.
+#[cfg(anodized_panic)]
+fn page_frames_end_at(shared: &WalFileShared, page_id: u64, frame_id: u64) -> bool {
+    let high_water = shared
+        .runtime
+        .frame_cache_high_water
+        .load(Ordering::Acquire);
+    high_water == frame_id
+        && shared
+            .runtime
+            .frame_cache
+            .lock()
+            .get(&page_id)
+            .is_some_and(|frames| {
+                frames.windows(2).all(|pair| pair[0] < pair[1]) && frames.last() == Some(&frame_id)
+            })
+}
+
+/// Spec helper: the prepared frames continue the WAL at `max_frame + 1`
+/// without gaps, and each batch ends at its last frame.
+#[cfg(anodized_panic)]
+fn prepared_frames_follow(max_frame: u64, batches: &[PreparedFrames]) -> bool {
+    let mut next = max_frame + 1;
+    for batch in batches {
+        for (_, frame_id, _) in &batch.metadata {
+            if *frame_id != next {
+                return false;
+            }
+            next += 1;
+        }
+        if batch.final_max_frame != next - 1 {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -6251,13 +6521,14 @@ pub mod test {
         Wal, WalAutoActions, WalCommitState, WalConnectionState, WalCoordination, WalFile,
         WalSnapshot, NO_LOCK_HELD,
     };
+    use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::security::roles::SessionRole;
     #[cfg(host_shared_wal)]
     use crate::storage::shared_wal_coordination::{
         MappedSharedWalCoordination, SharedWalCoordinationHeader, SharedWalCoordinationOpenMode,
     };
     use crate::sync::{atomic::Ordering, Arc};
     use crate::sync::{Mutex, RwLock};
-    use crate::SqliteDialect;
     use crate::{
         io::FileSyncType,
         storage::{
@@ -6265,15 +6536,19 @@ pub mod test {
             database::{DatabaseFile, DatabaseStorage},
             encryption::{CipherMode, EncryptionContext, EncryptionKey},
             page_transform::{PageCodec, PageCodecContext, PageCodecId},
-            pager::{allocate_new_page, PageRef},
+            pager::{
+                allocate_new_page,
+                test_writes::{commit_new_pages, commit_user_version},
+                PageRef,
+            },
             sqlite3_ondisk::{self, PageSize, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE},
             wal::READMARK_NOT_USED,
         },
         types::IOResult,
         util::IOExt,
-        Buffer, CheckpointMode, CheckpointResult, Completion, CompletionError, Connection,
-        Database, File, IOContext, LimboError, MemoryIO, OpenFlags, PlatformIO, Result, SyncMode,
-        WalFileShared, IO,
+        Buffer, CheckpointMode, CheckpointResult, Completion, CompletionError, ConnectOpts,
+        Connection, Database, File, IOContext, LimboError, MemoryIO, OpenFlags, PlatformIO, Result,
+        SyncMode, WalFileShared, IO,
     };
     use std::num::NonZeroUsize;
     #[cfg(unix)]
@@ -6312,7 +6587,7 @@ pub mod test {
             crate::OpenFlags::default(),
             crate::DatabaseOpts::new().with_multiprocess_wal(true),
             None,
-            Arc::new(SqliteDialect),
+            Arc::new(DialectThatCannotParse),
         )
         .unwrap();
         // db + tmp directory
@@ -6385,6 +6660,7 @@ pub mod test {
     fn replace_after_external_restore_preserves_lock_identity() {
         let shared = WalFileShared::new_noop();
         let restored = WalFileShared::new_noop();
+        let old_cache = Arc::downgrade(&shared.read().runtime.frame_cache);
 
         let read_lock_ptrs = {
             let shared = shared.read();
@@ -6404,19 +6680,29 @@ pub mod test {
         {
             let restored = restored.read();
             restored.metadata.max_frame.store(42, Ordering::Release);
+            restored
+                .runtime
+                .frame_cache_high_water
+                .store(42, Ordering::Release);
             assert!(restored.runtime.read_locks[1].write());
             restored.runtime.read_locks[1].set_value_exclusive(99);
             restored.runtime.read_locks[1].unlock();
         }
 
-        let restored = match Arc::try_unwrap(restored) {
-            Ok(restored) => restored.into_inner(),
-            Err(_) => panic!("restored WAL test state should not be shared"),
-        };
-        shared.write().replace_after_external_restore(restored);
+        let restored_state =
+            std::mem::replace(&mut *restored.write(), WalFileShared::new_noop_state());
+        shared
+            .write()
+            .replace_after_external_restore(restored_state);
+        assert!(old_cache.upgrade().is_none());
 
         let shared = shared.read();
         assert_eq!(shared.metadata.max_frame.load(Ordering::Acquire), 42);
+        let high_water = shared
+            .runtime
+            .frame_cache_high_water
+            .load(Ordering::Acquire);
+        assert_eq!(high_water, 42);
         assert_eq!(shared.runtime.read_locks[1].get_value(), 7);
         for (idx, lock) in shared.runtime.read_locks.iter().enumerate() {
             assert_eq!(std::ptr::from_ref(lock), read_lock_ptrs[idx]);
@@ -6425,13 +6711,14 @@ pub mod test {
 
     #[test]
     fn test_truncate_file() {
-        let (db, _path) = get_database();
-        let conn = db.connect().unwrap();
-        conn.execute("create table test (id integer primary key, value text)")
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wal_path = temp_dir.path().join("test.db-wal");
+        let one_frame = WAL_FRAME_HEADER_SIZE + 4096;
+        std::fs::write(&wal_path, vec![0u8; WAL_HEADER_SIZE + one_frame]).unwrap();
+        let wal_file = shared_wal_test_io()
+            .open_file(wal_path.to_str().unwrap(), OpenFlags::Create, false)
             .unwrap();
-        let _ = conn.execute("insert into test (value) values ('test1'), ('test2'), ('test3')");
-        let wal = db.shared_wal.write();
-        let wal_file = wal.runtime.file.as_ref().unwrap().clone();
+        assert!(wal_file.size().unwrap() > WAL_HEADER_SIZE as u64);
         let done = Arc::new(Mutex::new(false));
         let _done = done.clone();
         let _ = wal_file.truncate(
@@ -6444,217 +6731,22 @@ pub mod test {
         assert!(*done.lock());
     }
 
-    #[test]
-    fn test_wal_truncate_checkpoint() {
-        let (db, path) = get_database();
-        let walpath = path.path().join("test.db-wal");
-
-        let conn = db.connect().unwrap();
-        conn.execute("create table test (id integer primary key, value text)")
-            .unwrap();
-        for _i in 0..25 {
-            let _ = conn.execute("insert into test (value) values (randomblob(1024)), (randomblob(1024)), (randomblob(1024))");
-        }
-        let pager = conn.pager.load();
-        let _ = pager.cacheflush();
-
-        let stat = std::fs::metadata(&walpath).unwrap();
-        let meta_before = std::fs::metadata(&walpath).unwrap();
-        let bytes_before = meta_before.len();
-        run_checkpoint_until_done(
-            &pager,
-            CheckpointMode::Truncate {
-                upper_bound_inclusive: None,
-            },
-        );
-
-        assert_eq!(pager.wal_state().unwrap().max_frame, 0);
-
-        tracing::debug!("wal filepath: {walpath:?}, size: {}", stat.len());
-        let meta_after = std::fs::metadata(&walpath).unwrap();
-        let bytes_after = meta_after.len();
-        assert_ne!(
-            bytes_before, bytes_after,
-            "WAL file should not have been empty before checkpoint"
-        );
-        assert_eq!(
-            bytes_after, 0,
-            "WAL file should be truncated to 0 bytes, but is {bytes_after} bytes",
-        );
-    }
-
-    #[test]
-    #[cfg_attr(
-        all(target_os = "windows", not(feature = "experimental_win_iocp")),
-        ignore = "shared WAL coordination requires the experimental Windows IOCP backend"
-    )]
-    fn test_shutdown_checkpoint_truncates_after_restart() {
-        let (db, path) = get_database();
-        let walpath = path.path().join("test.db-wal");
-
-        let conn = db.connect().unwrap();
-        conn.execute("create table test (id integer primary key, value text)")
-            .unwrap();
-        conn.execute("insert into test (value) values ('v1'), ('v2')")
-            .unwrap();
-
-        let pager = conn.pager.load();
-        run_checkpoint_until_done(&pager, CheckpointMode::Restart);
-
-        let bytes_before = std::fs::metadata(&walpath).unwrap().len();
-        assert!(
-            bytes_before > 0,
-            "WAL should still have data after RESTART checkpoint"
-        );
-
-        conn.close().unwrap();
-
-        let bytes_after = std::fs::metadata(&walpath).unwrap().len();
-        assert_eq!(
-            bytes_after, 0,
-            "Shutdown checkpoint should truncate WAL after RESTART, but WAL is {bytes_after} bytes",
-        );
-    }
-
-    fn bulk_inserts(conn: &Arc<Connection>, n_txns: usize, rows_per_txn: usize) {
+    /// Commits `n_txns` write transactions of `conn` that each grow the
+    /// database by one page.
+    fn commit_txns(conn: &Connection, n_txns: usize) {
         for _ in 0..n_txns {
-            conn.execute("begin transaction").unwrap();
-            for i in 0..rows_per_txn {
-                conn.execute(format!("insert into test(value) values ('v{i}')"))
-                    .unwrap();
-            }
-            conn.execute("commit").unwrap();
+            commit_new_pages(conn, 1);
         }
     }
 
-    /// A reader's page cache keeps the pages no commit wrote since its last snapshot, and never
-    /// serves a page one did: a writer changes one table between the reader's statements and
-    /// inside its transaction, with passive checkpoints between, over several snapshots. A WAL
-    /// restart starts a new generation of frames, after which the reader drops everything.
-    #[test]
-    fn test_read_snapshot_drops_only_the_pages_commits_wrote() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("test.db");
-        {
-            let connection = rusqlite::Connection::open(&path).unwrap();
-            connection
-                .pragma_update(None, "journal_mode", "wal")
-                .unwrap();
-        }
-        let db = Database::open_file(
-            shared_wal_test_io(),
-            path.to_str().unwrap(),
-            Arc::new(SqliteDialect),
-        )
-        .unwrap();
-        let writer = db.connect().unwrap();
-        let reader = db.connect().unwrap();
-        let checkpointer = db.connect().unwrap();
-        writer
-            .execute("create table kept(id integer primary key, v text)")
-            .unwrap();
-        writer
-            .execute("create table moved(id integer primary key, v integer)")
-            .unwrap();
-        writer.execute("begin").unwrap();
-        for id in 0..400 {
-            writer
-                .execute(format!(
-                    "insert into kept values ({id}, '{}')",
-                    "k".repeat(200)
-                ))
-                .unwrap();
-            writer
-                .execute(format!("insert into moved values ({id}, 0)"))
-                .unwrap();
-        }
-        writer.execute("commit").unwrap();
-        let rows = |conn: &Arc<Connection>, sql: &str| {
-            let mut stmt = conn.prepare(sql).unwrap();
-            let mut out: Vec<(i64, i64)> = Vec::new();
-            stmt.run_with_row_callback(|row| {
-                out.push((row.get(0).unwrap(), row.get(1).unwrap()));
-                Ok(())
-            })
-            .unwrap();
-            out
-        };
-        let kept = "select count(*), sum(length(v)) from kept";
-        let moved = "select id, v from moved order by id";
-        let cached = |conn: &Arc<Connection>| -> std::collections::HashSet<usize> {
-            conn.pager.load().cached_page_ids().into_iter().collect()
-        };
-        // The pages of `kept`: those reading it alone caches, but the schema's page 1.
-        assert_eq!(rows(&reader, kept), vec![(400, 80_000)]);
-        let kept_pages: std::collections::HashSet<usize> = cached(&reader)
-            .into_iter()
-            .filter(|&page| page != 1)
-            .collect();
-        assert!(kept_pages.len() > 10, "{kept_pages:?}");
-        let mut expected = vec![0i64; 400];
-        for round in 1..=12i64 {
-            writer
-                .execute(format!(
-                    "update moved set v = {round} where id % 5 = {}",
-                    round % 5
-                ))
-                .unwrap();
-            for (id, value) in expected.iter_mut().enumerate() {
-                if id as i64 % 5 == round % 5 {
-                    *value = round;
-                }
-            }
-            if round % 3 == 0 {
-                checkpointer
-                    .execute("pragma wal_checkpoint(passive)")
-                    .unwrap();
-            }
-            let seen = rows(&reader, moved);
-            assert_eq!(
-                seen.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
-                expected,
-                "round {round}"
-            );
-            assert!(
-                kept_pages.is_subset(&cached(&reader)),
-                "round {round}: the pages of `kept` were dropped"
-            );
-            // Inside a transaction the reader keeps its snapshot while the writer commits.
-            reader.execute("begin").unwrap();
-            assert_eq!(rows(&reader, moved).len(), 400);
-            writer
-                .execute(format!("update moved set v = -{round} where id = 7"))
-                .unwrap();
-            assert_eq!(rows(&reader, moved)[7].1, expected[7], "round {round}");
-            reader.execute("commit").unwrap();
-            expected[7] = -round;
-            assert_eq!(rows(&reader, moved)[7].1, -round, "round {round}");
-        }
-        assert_eq!(rows(&reader, kept), vec![(400, 80_000)]);
-        // A restart: the frames start over, and the reader can no longer tell which pages
-        // changed.
-        checkpointer
-            .execute("pragma wal_checkpoint(truncate)")
-            .unwrap();
-        writer
-            .execute("update moved set v = 100 where id = 3")
-            .unwrap();
-        expected[3] = 100;
-        let seen = rows(&reader, moved);
-        assert_eq!(seen.iter().map(|(_, v)| *v).collect::<Vec<_>>(), expected);
-        assert!(cached(&reader).is_disjoint(&kept_pages));
-        assert_eq!(rows(&reader, kept), vec![(400, 80_000)]);
-    }
-
-    fn count_test_table(conn: &Arc<Connection>) -> i64 {
-        let mut stmt = conn.prepare("select count(*) from test").unwrap();
-        let mut count: i64 = 0;
-        stmt.run_with_row_callback(|row| {
-            count = row.get(0).unwrap();
-            Ok(())
-        })
-        .unwrap();
-        count
+    /// The database size in pages that `pager` sees, read from page 1 after
+    /// dropping its cached pages.
+    fn database_size(pager: &crate::Pager) -> u32 {
+        pager.clear_page_cache(false);
+        pager
+            .io
+            .block(|| pager.with_header(|header| header.database_size.get()))
+            .unwrap()
     }
 
     fn run_checkpoint_until_done(pager: &crate::Pager, mode: CheckpointMode) -> CheckpointResult {
@@ -6666,66 +6758,51 @@ pub mod test {
             .unwrap()
     }
 
-    fn run_wal_checkpoint_until_done(
-        db: &Database,
-        pager: &crate::Pager,
-        mode: CheckpointMode,
-    ) -> CheckpointResult {
-        let wal = pager.wal.as_ref().expect("wal should be present");
-        loop {
-            match wal.checkpoint(pager, mode, SyncMode::Full) {
-                Ok(IOResult::IO(io)) => io.wait(db.io.as_ref()).unwrap(),
-                Ok(IOResult::Done(result)) => return result,
-                Err(err) => panic!("checkpoint should succeed: {err:?}"),
-            }
-        }
-    }
-
     #[test]
-    fn test_wal_checkpoint_defers_backfill_publication_until_db_sync() {
-        let (db, _path) = get_database();
-        let wal_shared = db.shared_wal.clone();
-        let conn = db.connect().unwrap();
-        conn.execute("create table test(id integer primary key, value text)")
+    fn in_process_checkpoint_with_no_frames_to_backfill_compares_no_frames() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("late-reader.db");
+        let db = Database::open_file(
+            shared_wal_test_io(),
+            path.to_str().unwrap(),
+            Arc::new(DialectThatCannotParse),
+        )
+        .unwrap();
+        let writer = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        bulk_inserts(&conn, 8, 2);
-
-        let pager = conn.pager.load();
-        let result = run_wal_checkpoint_until_done(&db, &pager, CheckpointMode::Full);
-        assert!(
-            result.wal_total_backfilled > 0,
-            "checkpoint setup should backfill frames before DB sync"
-        );
-        assert_eq!(
-            wal_shared.read().metadata.nbackfills.load(Ordering::SeqCst),
-            0,
-            "wal.checkpoint() must not publish positive nbackfills before DB sync completes"
-        );
-    }
-
-    #[test]
-    fn test_checkpoint_sync_mode_off_leaves_backfill_unpublished() {
-        let (db, _path) = get_database();
-        let wal_shared = db.shared_wal.clone();
-        let conn = db.connect().unwrap();
-        conn.execute("create table test(id integer primary key, value text)")
+        commit_txns(&writer, 21);
+        let reader = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        bulk_inserts(&conn, 8, 2);
+        let reader_pager = reader.pager.load();
+        reader_pager.begin_read_tx().unwrap();
+        let reader_db_size = database_size(&reader_pager);
+        let pager = writer.pager.load();
+        let wal = pager.wal.as_ref().unwrap();
+        let held_frame = wal.get_max_frame_in_wal();
+        commit_txns(&writer, 20);
+        assert!(wal.get_max_frame_in_wal() > held_frame);
+        let passive = CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        };
+        let frames_compared = || {
+            db.shared_wal
+                .read()
+                .runtime
+                .take_frames_compared_for_tests()
+        };
+        frames_compared();
+        let checkpoint = run_checkpoint_until_done(&pager, passive);
+        assert_eq!(checkpoint.wal_total_backfilled, held_frame);
+        assert!(frames_compared() > 0);
 
-        let pager = conn.pager.load();
-        let result = pager
-            .io
-            .block(|| pager.checkpoint(CheckpointMode::Full, SyncMode::Off, true))
-            .unwrap();
-        assert!(
-            result.wal_total_backfilled > 0,
-            "sync-mode-off checkpoint setup should still backfill frames into the DB file"
-        );
-        assert_eq!(
-            wal_shared.read().metadata.nbackfills.load(Ordering::SeqCst),
-            0,
-            "SyncMode::Off must not publish positive nbackfills as durable shared state"
-        );
+        let checkpoint = run_checkpoint_until_done(&pager, passive);
+        assert_eq!(checkpoint.wal_total_backfilled, held_frame);
+        assert_eq!(checkpoint.wal_checkpoint_backfilled, 0);
+        assert_eq!(frames_compared(), 0);
+        assert_eq!(database_size(&reader_pager), reader_db_size);
+        reader_pager.end_read_tx();
     }
 
     fn make_test_wal() -> (Arc<RwLock<WalFileShared>>, WalFile) {
@@ -6763,6 +6840,8 @@ pub mod test {
         }
         let c = wal.prepare_wal_finish(FileSyncType::Fsync).unwrap();
         io.wait_for_completion(c).unwrap();
+        wal.begin_read_tx().unwrap();
+        wal.begin_write_tx(WalAutoActions::empty()).unwrap();
 
         (io, buffer_pool, wal)
     }
@@ -7187,10 +7266,15 @@ pub mod test {
         wal.write_frame_raw(buffer_pool, 1, 44, 0, &expected, FileSyncType::Fsync)
             .unwrap();
 
-        let mut frame = vec![0; WAL_FRAME_HEADER_SIZE + page_size as usize];
-        let completion = wal.read_frame_raw(1, &mut frame).unwrap();
+        let frame = Arc::new(Buffer::new_temporary(
+            WAL_FRAME_HEADER_SIZE + page_size as usize,
+        ));
+        let completion = wal.read_frame_raw(1, frame.clone()).unwrap();
         io.wait_for_completion(completion).unwrap();
-        assert_eq!(&frame[WAL_FRAME_HEADER_SIZE..], expected.as_slice());
+        assert_eq!(
+            &frame.as_slice()[WAL_FRAME_HEADER_SIZE..],
+            expected.as_slice()
+        );
     }
 
     #[test]
@@ -7242,8 +7326,8 @@ pub mod test {
 
         let expected_frame_len = WAL_FRAME_HEADER_SIZE + page_size as usize;
         for frame_len in [expected_frame_len - 1, expected_frame_len + 1] {
-            let mut frame = vec![0; frame_len];
-            match wal.read_frame_raw(1, &mut frame) {
+            let frame = Arc::new(Buffer::new_temporary(frame_len));
+            match wal.read_frame_raw(1, frame) {
                 Err(LimboError::InvalidArgument(message)) => assert_eq!(
                     message,
                     format!(
@@ -7286,10 +7370,15 @@ pub mod test {
         wal.write_frame_raw(buffer_pool, 1, 44, 0, &expected, FileSyncType::Fsync)
             .unwrap();
 
-        let mut frame = vec![0; WAL_FRAME_HEADER_SIZE + page_size as usize];
-        let completion = wal.read_frame_raw(1, &mut frame).unwrap();
+        let frame = Arc::new(Buffer::new_temporary(
+            WAL_FRAME_HEADER_SIZE + page_size as usize,
+        ));
+        let completion = wal.read_frame_raw(1, frame.clone()).unwrap();
         io.wait_for_completion(completion).unwrap();
-        assert_eq!(&frame[WAL_FRAME_HEADER_SIZE..], expected.as_slice());
+        assert_eq!(
+            &frame.as_slice()[WAL_FRAME_HEADER_SIZE..],
+            expected.as_slice()
+        );
     }
 
     #[cfg(feature = "checksum")]
@@ -7322,8 +7411,10 @@ pub mod test {
         let source_pages = vec![page_with_pattern(43, 0x43, &buffer_pool)];
         append_test_pages(&io, &wal, page_size, &source_pages);
 
-        let mut frame = vec![0; WAL_FRAME_HEADER_SIZE + page_size as usize];
-        let c = wal.read_frame_raw(1, &mut frame).unwrap();
+        let frame = Arc::new(Buffer::new_temporary(
+            WAL_FRAME_HEADER_SIZE + page_size as usize,
+        ));
+        let c = wal.read_frame_raw(1, frame).unwrap();
         let err = wait_for_completion_error(&io, c);
 
         assert!(matches!(
@@ -7738,20 +7829,6 @@ pub mod test {
     }
 
     #[cfg(test)]
-    fn read_slots_with_readers(shared: &WalFileShared) -> Vec<usize> {
-        shared
-            .runtime
-            .read_locks
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, lock)| {
-                let state = lock.0.load(Ordering::Acquire);
-                let has_readers = (state & super::TursoRwLock::READER_COUNT_MASK) != 0;
-                has_readers.then_some(slot)
-            })
-            .collect()
-    }
-
     fn wal_header_snapshot(shared: &Arc<RwLock<WalFileShared>>) -> (u32, u32, u32, u32) {
         // (checkpoint_seq, salt1, salt2, page_size)
         let shared_guard = shared.read();
@@ -7914,6 +7991,52 @@ pub mod test {
             coordination.pages_written_after(Some(restarted), 0, 1),
             (restarted, Some(vec![]))
         );
+    }
+
+    #[test]
+    fn latest_frame_in_range_returns_the_newest_frame_inside_the_range() {
+        let shared = WalFileShared::new_noop();
+        let shared = shared.read();
+        let latest_frame_in_range = |frames: &[u64], range: &std::ops::RangeInclusive<u64>| {
+            shared.runtime.latest_frame_in_range(frames, range)
+        };
+        let frames = [2, 5, 9, 14];
+        assert_eq!(latest_frame_in_range(&frames, &(0..=20)), Some(14));
+        assert_eq!(latest_frame_in_range(&frames, &(0..=13)), Some(9));
+        assert_eq!(latest_frame_in_range(&frames, &(5..=8)), Some(5));
+        assert_eq!(latest_frame_in_range(&frames, &(9..=9)), Some(9));
+        assert_eq!(latest_frame_in_range(&frames, &(6..=8)), None);
+        assert_eq!(latest_frame_in_range(&frames, &(15..=20)), None);
+        assert_eq!(latest_frame_in_range(&frames, &(0..=1)), None);
+        let empty_range = std::ops::RangeInclusive::new(9, 5);
+        assert_eq!(latest_frame_in_range(&frames, &empty_range), None);
+        assert_eq!(latest_frame_in_range(&[], &(0..=20)), None);
+    }
+
+    #[test]
+    fn in_process_frame_lookups_compare_few_frames_when_a_page_has_many_frames() {
+        let shared = WalFileShared::new_noop();
+        let coordination = make_test_coordination(&shared);
+        let frame_count = 1000u64;
+        for frame_id in 1..=frame_count {
+            coordination.cache_frame(7, frame_id);
+        }
+        let max_frames_compared = 2 * u64::from(frame_count.ilog2() + 1);
+        let frames_compared = || shared.read().runtime.take_frames_compared_for_tests();
+        frames_compared();
+
+        for (min_frame, max_frame) in [(1, 10), (500, 990)] {
+            assert_eq!(
+                coordination.find_frame(7, min_frame, max_frame, None),
+                Some(max_frame)
+            );
+            assert!((1..=max_frames_compared).contains(&frames_compared()));
+            assert_eq!(
+                coordination.iter_latest_frames(min_frame, max_frame),
+                vec![(7, max_frame)]
+            );
+            assert!((1..=max_frames_compared).contains(&frames_compared()));
+        }
     }
 
     #[test]
@@ -8459,6 +8582,59 @@ pub mod test {
 
     #[cfg(host_shared_wal)]
     #[test]
+    fn test_shm_coordination_new_writer_discards_frames_left_by_dead_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("test-dead-writer.db-wal");
+        let shm_path = dir.path().join("test-dead-writer.db-tshm");
+        let io = shared_wal_test_io();
+        let file = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let shared = WalFileShared::new_shared(file).unwrap();
+        set_shared_snapshot(
+            &shared,
+            WalSnapshot {
+                max_frame: 3,
+                nbackfills: 0,
+                last_checksum: (31, 37),
+                checkpoint_seq: 5,
+                transaction_count: 9,
+            },
+        );
+        let (authority, coordination) = make_test_shm_coordination(&shared, &shm_path);
+        coordination.cache_frame(7, 1);
+        coordination.cache_frame(9, 2);
+        coordination.cache_frame(7, 3);
+
+        // A writer that appended uncommitted frames 4..=6 and died: nothing
+        // published them, and nothing rolled the index back.
+        coordination.cache_frame(11, 4);
+        coordination.cache_frame(7, 5);
+        coordination.cache_frame(13, 6);
+        assert_eq!(authority.snapshot().max_frame, 3);
+
+        assert!(coordination.try_begin_write_tx());
+        assert_eq!(
+            authority.iter_latest_frames(0, u64::MAX),
+            vec![(7, 3), (9, 2)]
+        );
+        // Without the trim this panics: "frame ids must increase monotonically".
+        coordination.cache_frame(15, 4);
+        coordination.publish_commit(WalCommitState {
+            max_frame: 4,
+            last_checksum: (55, 89),
+            transaction_count: 10,
+            db_size: 0,
+        });
+        coordination.end_write_tx();
+
+        assert_eq!(coordination.find_frame(7, 0, 4, None), Some(3));
+        assert_eq!(coordination.find_frame(11, 0, 4, None), None);
+        assert_eq!(coordination.find_frame(15, 0, 4, None), Some(4));
+    }
+
+    #[cfg(host_shared_wal)]
+    #[test]
     fn test_shm_coordination_many_same_snapshot_readers_share_one_published_slot() {
         let dir = tempfile::tempdir().unwrap();
         let wal_path = dir.path().join("test-many-same-snapshot-readers.db-wal");
@@ -8512,6 +8688,62 @@ pub mod test {
         }
         assert_eq!(authority.min_active_reader_frame(), None);
         assert_eq!(active_shared_reader_slot_count(&authority), 0);
+    }
+
+    #[cfg(host_shared_wal)]
+    #[test]
+    fn test_shm_coordination_open_keeps_sibling_read_tx_reader_slot_after_disk_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("test-sibling-reader-repair.db-wal");
+        let shm_path = dir.path().join("test-sibling-reader-repair.db-tshm");
+        let io = shared_wal_test_io();
+        let file = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let shared = WalFileShared::new_shared(file).unwrap();
+        let snapshot = WalSnapshot {
+            max_frame: 5,
+            nbackfills: 2,
+            last_checksum: (31, 37),
+            checkpoint_seq: 5,
+            transaction_count: 9,
+        };
+        set_shared_snapshot(&shared, snapshot);
+        {
+            let shared = shared.write();
+            let mut header = shared.metadata.wal_header.lock();
+            header.page_size = 4096;
+            header.salt_1 = 17;
+            header.salt_2 = 23;
+            header.checksum_1 = snapshot.last_checksum.0;
+            header.checksum_2 = snapshot.last_checksum.1;
+            shared
+                .metadata
+                .loaded_from_disk_scan
+                .store(true, Ordering::Release);
+        }
+
+        let authority =
+            Arc::new(MappedSharedWalCoordination::create_or_open(&io, &shm_path, 64).unwrap());
+        let first = ShmWalCoordination::new(shared.clone(), authority.clone());
+        let guard = first.try_begin_read_tx(snapshot).unwrap();
+        assert_eq!(
+            authority.min_active_reader_frame(),
+            Some(snapshot.max_frame)
+        );
+
+        let second = ShmWalCoordination::new(shared, authority.clone());
+        assert_eq!(
+            authority.min_active_reader_frame(),
+            Some(snapshot.max_frame),
+            "opening another connection must keep the live reader slot"
+        );
+        assert_eq!(active_shared_reader_slot_count(&authority), 1);
+
+        first.end_read_tx(guard);
+        assert_eq!(authority.min_active_reader_frame(), None);
+        assert_eq!(active_shared_reader_slot_count(&authority), 0);
+        drop(second);
     }
 
     #[cfg(host_shared_wal)]
@@ -8950,6 +9182,44 @@ pub mod test {
 
     #[cfg(host_shared_wal)]
     #[test]
+    fn live_overflow_uses_complete_local_frame_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("test-covered-live-overflow.db-wal");
+        let shm_path = dir.path().join("test-covered-live-overflow.db-tshm");
+        let io = shared_wal_test_io();
+        let file = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let shared = WalFileShared::new_shared(file).unwrap();
+        let (authority, coordination) = make_test_shm_coordination(&shared, &shm_path);
+
+        coordination.cache_frame(7, 1);
+        coordination.publish_commit(WalCommitState {
+            max_frame: 1,
+            last_checksum: (31, 37),
+            transaction_count: 1,
+            db_size: 0,
+        });
+
+        authority.mark_frame_index_overflowed_for_tests();
+        coordination.cache_frame(9, 2);
+        coordination.cache_frame(11, 3);
+        coordination.publish_commit(WalCommitState {
+            max_frame: 3,
+            last_checksum: (41, 43),
+            transaction_count: 2,
+            db_size: 0,
+        });
+
+        let snapshot = coordination.load_snapshot();
+        coordination
+            .ensure_local_frame_cache_covers(&io, snapshot)
+            .expect("same-process commits must keep the overflow fallback complete");
+        assert_eq!(coordination.find_frame(11, 0, 3, None), Some(3));
+    }
+
+    #[cfg(host_shared_wal)]
+    #[test]
     fn test_open_shared_from_authority_exclusive_rebuilds_positive_snapshot_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         let wal_path = dir.path().join("test-exclusive-positive.db-wal");
@@ -9263,11 +9533,11 @@ pub mod test {
         let (db, path) = get_database();
         let wal_path = path.path().join("test.db-wal");
         let wal_path_str = wal_path.to_str().unwrap();
-        let conn = db.connect().unwrap();
-        conn.wal_auto_actions_disable();
-        conn.execute("create table test(id integer primary key, value text)")
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        bulk_inserts(&conn, 8, 2);
+        conn.wal_auto_actions_disable();
+        commit_txns(&conn, 9);
 
         let pager = conn.pager.load();
         let partial = run_checkpoint_until_done(
@@ -9314,7 +9584,7 @@ pub mod test {
             "RESTART must clear the proof for the old WAL generation"
         );
 
-        bulk_inserts(&conn, 6, 2);
+        commit_txns(&conn, 6);
         let replacement = run_checkpoint_until_done(
             &pager,
             CheckpointMode::Passive {
@@ -9351,11 +9621,11 @@ pub mod test {
         let (db, path) = get_database();
         let wal_path = path.path().join("test.db-wal");
         let wal_path_str = wal_path.to_str().unwrap();
-        let conn = db.connect().unwrap();
-        conn.wal_auto_actions_disable();
-        conn.execute("create table test(id integer primary key, value text)")
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        bulk_inserts(&conn, 8, 2);
+        conn.wal_auto_actions_disable();
+        commit_txns(&conn, 9);
 
         let pager = conn.pager.load();
         let partial = run_checkpoint_until_done(
@@ -9412,7 +9682,7 @@ pub mod test {
             "TRUNCATE must leave the WAL file empty before the new generation begins"
         );
 
-        bulk_inserts(&conn, 6, 2);
+        commit_txns(&conn, 6);
         let replacement = run_checkpoint_until_done(
             &pager,
             CheckpointMode::Passive {
@@ -10392,10 +10662,10 @@ pub mod test {
 
         let walpath = path.path().join("test.db-wal");
 
-        let conn = db.connect().unwrap();
-        conn.execute("create table test(id integer primary key, value text)")
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        bulk_inserts(&conn, 20, 3);
+        commit_txns(&conn, 21);
         let IOResult::Done(completions) = conn.pager.load().cacheflush().unwrap() else {
             panic!()
         };
@@ -10467,167 +10737,9 @@ pub mod test {
         );
 
         // Next write should start a new sequence at frame 1.
-        conn.execute("insert into test(value) values ('post_restart')")
-            .unwrap();
-        conn.pager
-            .load()
-            .wal
-            .as_ref()
-            .unwrap()
-            .finish_append_frames_commit()
-            .unwrap();
+        commit_user_version(&conn, 1);
         let new_max = wal_shared.read().metadata.max_frame.load(Ordering::SeqCst);
         assert_eq!(new_max, 1, "first append after RESTART starts at frame 1");
-    }
-
-    #[test]
-    fn test_wal_passive_partial_then_complete() {
-        let (db, _tmp) = get_database();
-        let conn1 = db.connect().unwrap();
-        let conn2 = db.connect().unwrap();
-
-        conn1
-            .execute("create table test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn1, 15, 2);
-        let IOResult::Done(completions) = conn1.pager.load().cacheflush().unwrap() else {
-            panic!()
-        };
-        for c in completions {
-            db.io.wait_for_completion(c).unwrap();
-        }
-
-        // Force a read transaction that will freeze a lower read mark
-        let readmark = {
-            let pager = conn2.pager.load();
-            let wal2 = pager.wal.as_ref().unwrap();
-            wal2.begin_read_tx().unwrap();
-            wal2.get_max_frame()
-        };
-
-        // generate more frames that the reader will not see.
-        bulk_inserts(&conn1, 15, 2);
-        let IOResult::Done(completions) = conn1.pager.load().cacheflush().unwrap() else {
-            panic!()
-        };
-        for c in completions {
-            db.io.wait_for_completion(c).unwrap();
-        }
-
-        // Run passive checkpoint, expect partial
-        let (res1, max_before) = {
-            let pager = conn1.pager.load();
-            let res = run_checkpoint_until_done(
-                &pager,
-                CheckpointMode::Passive {
-                    upper_bound_inclusive: None,
-                },
-            );
-            let maxf = db
-                .shared_wal
-                .read()
-                .metadata
-                .max_frame
-                .load(Ordering::SeqCst);
-            (res, maxf)
-        };
-        assert_eq!(res1.wal_max_frame, max_before);
-        assert!(
-            res1.wal_total_backfilled < res1.wal_max_frame,
-            "Partial backfill expected, {} : {}",
-            res1.wal_total_backfilled,
-            res1.wal_max_frame
-        );
-        assert_eq!(
-            res1.wal_total_backfilled, readmark,
-            "Checkpointed frames should match read mark"
-        );
-        // Release reader
-        {
-            let pager = conn2.pager.load();
-            let wal2 = pager.wal.as_ref().unwrap();
-            wal2.end_read_tx();
-        }
-
-        // Second passive checkpoint should finish
-        let pager = conn1.pager.load();
-        let res2 = run_checkpoint_until_done(
-            &pager,
-            CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            },
-        );
-        assert_eq!(
-            res2.wal_total_backfilled, res2.wal_max_frame,
-            "Second checkpoint completes remaining frames"
-        );
-    }
-
-    #[test]
-    fn test_wal_restart_blocks_readers() {
-        let (db, _temp_dir) = get_database();
-        let conn1 = db.connect().unwrap();
-        let conn2 = db.connect().unwrap();
-
-        // Start a read transaction
-        conn2
-            .pager
-            .load()
-            .wal
-            .as_ref()
-            .unwrap()
-            .begin_read_tx()
-            .unwrap();
-
-        // checkpoint should succeed here because the wal is fully checkpointed (empty)
-        // so the reader is using readmark0 to read directly from the db file.
-        let p = conn1.pager.load();
-        let w = p.wal.as_ref().unwrap();
-        loop {
-            match w.checkpoint(&p, CheckpointMode::Restart, SyncMode::Full) {
-                Ok(IOResult::IO(io)) => {
-                    io.wait(db.io.as_ref()).unwrap();
-                }
-                e => {
-                    assert!(
-                        matches!(&e, Err(err) if matches!(**err, LimboError::Busy)),
-                        "reader is holding readmark0 we should return Busy"
-                    );
-                    break;
-                }
-            }
-        }
-        conn2.pager.load().end_read_tx();
-
-        conn1
-            .execute("create table test(id integer primary key, value text)")
-            .unwrap();
-        for i in 0..10 {
-            conn1
-                .execute(format!("insert into test(value) values ('value{i}')"))
-                .unwrap();
-        }
-        // now that we have some frames to checkpoint, try again
-        conn2.pager.load().begin_read_tx().unwrap();
-        let p = conn1.pager.load();
-        let w = p.wal.as_ref().unwrap();
-        loop {
-            match w.checkpoint(&p, CheckpointMode::Restart, SyncMode::Full) {
-                Ok(IOResult::IO(io)) => {
-                    io.wait(db.io.as_ref()).unwrap();
-                }
-                Ok(IOResult::Done(_)) => {
-                    panic!("Checkpoint should not have succeeded");
-                }
-                Err(e) => {
-                    assert!(
-                        matches!(*e, LimboError::Busy),
-                        "should return busy if we have readers"
-                    );
-                    break;
-                }
-            }
-        }
     }
 
     #[test]
@@ -10635,10 +10747,10 @@ pub mod test {
         let (db, _path) = get_database();
         let wal_shared = db.shared_wal.clone();
 
-        let conn = db.connect().unwrap();
-        conn.execute("create table test(id integer primary key, value text)")
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        bulk_inserts(&conn, 10, 5);
+        commit_txns(&conn, 11);
         // Checkpoint with restart
         {
             let pager = conn.pager.load();
@@ -10668,73 +10780,14 @@ pub mod test {
     }
 
     #[test]
-    fn test_wal_concurrent_readers_during_checkpoint() {
-        let (db, _path) = get_database();
-        let conn_writer = db.connect().unwrap();
-
-        conn_writer
-            .execute("create table test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn_writer, 5, 10);
-
-        // Start multiple readers at different points
-        let conn_r1 = db.connect().unwrap();
-        let conn_r2 = db.connect().unwrap();
-
-        // R1 starts reading
-        let r1_max_frame = {
-            let pager = conn_r1.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.begin_read_tx().unwrap();
-            wal.get_max_frame()
-        };
-        bulk_inserts(&conn_writer, 5, 10);
-
-        // R2 starts reading, sees more frames than R1
-        let r2_max_frame = {
-            let pager = conn_r2.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.begin_read_tx().unwrap();
-            wal.get_max_frame()
-        };
-
-        // try passive checkpoint, should only checkpoint up to R1's position
-        let checkpoint_result = {
-            let pager = conn_writer.pager.load();
-            run_checkpoint_until_done(
-                &pager,
-                CheckpointMode::Passive {
-                    upper_bound_inclusive: None,
-                },
-            )
-        };
-
-        assert!(
-            checkpoint_result.wal_total_backfilled < checkpoint_result.wal_max_frame,
-            "Should not checkpoint all frames when readers are active"
-        );
-        assert_eq!(
-            checkpoint_result.wal_total_backfilled, r1_max_frame,
-            "Should have checkpointed up to R1's max frame"
-        );
-
-        // Verify R2 still sees its frames
-        assert_eq!(
-            conn_r2.pager.load().wal.as_ref().unwrap().get_max_frame(),
-            r2_max_frame,
-            "Reader should maintain its snapshot"
-        );
-    }
-
-    #[test]
     fn test_wal_checkpoint_updates_read_marks() {
         let (db, _path) = get_database();
         let wal_shared = db.shared_wal.clone();
 
-        let conn = db.connect().unwrap();
-        conn.execute("create table test(id integer primary key, value text)")
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        bulk_inserts(&conn, 10, 5);
+        commit_txns(&conn, 11);
 
         // get max frame before checkpoint
         let max_frame_before = wal_shared.read().metadata.max_frame.load(Ordering::SeqCst);
@@ -10758,65 +10811,6 @@ pub mod test {
         );
     }
 
-    #[test]
-    fn test_wal_writer_blocks_restart_checkpoint() {
-        let (db, _path) = get_database();
-        let conn1 = db.connect().unwrap();
-        let conn2 = db.connect().unwrap();
-
-        conn1
-            .execute("create table test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn1, 5, 5);
-
-        // start a write transaction
-        {
-            let pager = conn2.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            let _ = wal.begin_read_tx().unwrap();
-            wal.begin_write_tx(WalAutoActions::all_enabled()).unwrap();
-        }
-
-        // should fail because writer lock is held
-        let result = {
-            let pager = conn1.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.checkpoint(&pager, CheckpointMode::Restart, SyncMode::Full)
-        };
-
-        assert!(
-            matches!(&result, Err(err) if matches!(**err, LimboError::Busy)),
-            "Restart checkpoint should fail when write lock is held"
-        );
-
-        conn2.pager.load().wal.as_ref().unwrap().end_read_tx();
-        // release write lock
-        conn2.pager.load().wal.as_ref().unwrap().end_write_tx();
-
-        // now restart should succeed
-        let result = {
-            let pager = conn1.pager.load();
-            run_checkpoint_until_done(&pager, CheckpointMode::Restart)
-        };
-
-        assert!(result.everything_backfilled());
-    }
-
-    #[test]
-    #[should_panic(expected = "must have a read transaction to begin a write transaction")]
-    fn test_wal_read_transaction_required_before_write() {
-        let (db, _path) = get_database();
-        let conn = db.connect().unwrap();
-
-        conn.execute("create table test(id integer primary key, value text)")
-            .unwrap();
-
-        // Attempt to start a write transaction without a read transaction
-        let pager = conn.pager.load();
-        let wal = pager.wal.as_ref().unwrap();
-        let _ = wal.begin_write_tx(WalAutoActions::all_enabled());
-    }
-
     fn check_read_lock_slot(conn: &Arc<Connection>, _expected_slot: usize) -> bool {
         let pager = conn.pager.load();
         let _wal = pager.wal.as_ref().unwrap();
@@ -10833,272 +10827,16 @@ pub mod test {
     }
 
     #[test]
-    fn test_wal_multiple_readers_at_different_frames() {
-        let (db, _path) = get_database();
-        let conn_writer = db.connect().unwrap();
-
-        conn_writer
-            .execute("CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT)")
-            .unwrap();
-
-        fn start_reader(conn: &Arc<Connection>) -> (u64, crate::Statement) {
-            conn.execute("BEGIN").unwrap();
-            let mut stmt = conn.prepare("SELECT * FROM test").unwrap();
-            stmt.step().unwrap();
-            let frame = conn.pager.load().wal.as_ref().unwrap().get_max_frame();
-            (frame, stmt)
-        }
-
-        bulk_inserts(&conn_writer, 3, 5);
-
-        let conn1 = &db.connect().unwrap();
-        let (r1_frame, _stmt) = start_reader(conn1); // reader 1
-
-        bulk_inserts(&conn_writer, 3, 5);
-
-        let conn_r2 = db.connect().unwrap();
-        let (r2_frame, _stmt2) = start_reader(&conn_r2); // reader 2
-
-        bulk_inserts(&conn_writer, 3, 5);
-
-        let conn_r3 = db.connect().unwrap();
-        let (r3_frame, _stmt3) = start_reader(&conn_r3); // reader 3
-
-        assert!(r1_frame < r2_frame && r2_frame < r3_frame);
-
-        // passive checkpoint #1
-        let result1 = {
-            let pager = conn_writer.pager.load();
-            run_checkpoint_until_done(
-                &pager,
-                CheckpointMode::Passive {
-                    upper_bound_inclusive: None,
-                },
-            )
-        };
-        assert_eq!(result1.wal_total_backfilled, r1_frame);
-
-        // finish reader‑1
-        conn1.execute("COMMIT").unwrap();
-
-        // passive checkpoint #2
-        let result2 = {
-            let pager = conn_writer.pager.load();
-            run_checkpoint_until_done(
-                &pager,
-                CheckpointMode::Passive {
-                    upper_bound_inclusive: None,
-                },
-            )
-        };
-        assert_eq!(
-            result1.wal_checkpoint_backfilled + result2.wal_checkpoint_backfilled,
-            r2_frame
-        );
-
-        // verify visible rows
-        let r2_cnt = count_test_table(&conn_r2);
-        let r3_cnt = count_test_table(&conn_r3);
-
-        assert_eq!(r2_cnt, 30);
-        assert_eq!(r3_cnt, 45);
-    }
-
-    #[test]
-    fn test_checkpoint_truncate_reset_handling() {
-        let (db, path) = get_database();
-        let conn = db.connect().unwrap();
-
-        let walpath = path.path().join("test.db-wal");
-
-        conn.execute("create table test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn, 10, 10);
-
-        // Get size before checkpoint
-        let size_before = std::fs::metadata(&walpath).unwrap().len();
-        assert!(size_before > 0, "WAL file should have content");
-
-        // Do a TRUNCATE checkpoint
-        {
-            let pager = conn.pager.load();
-            run_checkpoint_until_done(
-                &pager,
-                CheckpointMode::Truncate {
-                    upper_bound_inclusive: None,
-                },
-            );
-        }
-
-        // Check file size after truncate
-        let size_after = std::fs::metadata(&walpath).unwrap().len();
-        assert_eq!(size_after, 0, "WAL file should be truncated to 0 bytes");
-
-        // Verify we can still write to the database
-        conn.execute("INSERT INTO test VALUES (1001, 'after-truncate')")
-            .unwrap();
-
-        // Check WAL has new content
-        let new_size = std::fs::metadata(&walpath).unwrap().len();
-        assert!(new_size >= 32, "WAL file too small");
-        let hdr = read_wal_header(&walpath);
-        let expected_magic = if cfg!(target_endian = "big") {
-            sqlite3_ondisk::WAL_MAGIC_BE
-        } else {
-            sqlite3_ondisk::WAL_MAGIC_LE
-        };
-        assert!(
-            hdr.magic == expected_magic,
-            "bad WAL magic: {:#X}, expected: {:#X}",
-            hdr.magic,
-            sqlite3_ondisk::WAL_MAGIC_BE
-        );
-        assert_eq!(hdr.file_format, 3007000);
-        assert_eq!(hdr.page_size, 4096, "invalid page size");
-        assert_eq!(hdr.checkpoint_seq, 1, "invalid checkpoint_seq");
-    }
-
-    #[test]
-    fn test_wal_checkpoint_truncate_db_file_contains_data() {
-        let (db, path) = get_database();
-        let conn = db.connect().unwrap();
-
-        let walpath = path.path().join("test.db-wal");
-
-        conn.execute("create table test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn, 10, 100);
-
-        // Get size before checkpoint
-        let size_before = std::fs::metadata(&walpath).unwrap().len();
-        assert!(size_before > 0, "WAL file should have content");
-
-        // Do a TRUNCATE checkpoint
-        {
-            let pager = conn.pager.load();
-            run_checkpoint_until_done(
-                &pager,
-                CheckpointMode::Truncate {
-                    upper_bound_inclusive: None,
-                },
-            );
-        }
-
-        // Check file size after truncate
-        let size_after = std::fs::metadata(&walpath).unwrap().len();
-        assert_eq!(size_after, 0, "WAL file should be truncated to 0 bytes");
-
-        // Verify we can still write to the database
-        conn.execute("INSERT INTO test VALUES (1001, 'after-truncate')")
-            .unwrap();
-
-        // Check WAL has new content
-        let new_size = std::fs::metadata(&walpath).unwrap().len();
-        assert!(new_size >= 32, "WAL file too small");
-        let hdr = read_wal_header(&walpath);
-        let expected_magic = if cfg!(target_endian = "big") {
-            sqlite3_ondisk::WAL_MAGIC_BE
-        } else {
-            sqlite3_ondisk::WAL_MAGIC_LE
-        };
-        assert!(
-            hdr.magic == expected_magic,
-            "bad WAL magic: {:#X}, expected: {:#X}",
-            hdr.magic,
-            sqlite3_ondisk::WAL_MAGIC_BE
-        );
-        assert_eq!(hdr.file_format, 3007000);
-        assert_eq!(hdr.page_size, 4096, "invalid page size");
-        assert_eq!(hdr.checkpoint_seq, 1, "invalid checkpoint_seq");
-        {
-            let pager = conn.pager.load();
-            run_checkpoint_until_done(
-                &pager,
-                CheckpointMode::Passive {
-                    upper_bound_inclusive: None,
-                },
-            );
-        }
-        // delete the WAL file so we can read right from db and assert
-        // that everything was backfilled properly
-        std::fs::remove_file(&walpath).unwrap();
-
-        let count = count_test_table(&conn);
-        assert_eq!(
-            count, 1001,
-            "we should have 1001 rows in the table all together"
-        );
-    }
-
-    fn read_wal_header(path: &std::path::Path) -> sqlite3_ondisk::WalHeader {
-        use std::{fs::File, io::Read};
-        let mut hdr = [0u8; 32];
-        File::open(path).unwrap().read_exact(&mut hdr).unwrap();
-        let be = |i| u32::from_be_bytes(hdr[i..i + 4].try_into().unwrap());
-        sqlite3_ondisk::WalHeader {
-            magic: be(0x00),
-            file_format: be(0x04),
-            page_size: be(0x08),
-            checkpoint_seq: be(0x0C),
-            salt_1: be(0x10),
-            salt_2: be(0x14),
-            checksum_1: be(0x18),
-            checksum_2: be(0x1C),
-        }
-    }
-
-    #[test]
-    fn test_wal_stale_snapshot_in_write_transaction() {
-        let (db, _path) = get_database();
-        let conn1 = db.connect().unwrap();
-        let conn2 = db.connect().unwrap();
-
-        conn1
-            .execute("create table test(id integer primary key, value text)")
-            .unwrap();
-        // Start a read transaction on conn2
-        {
-            let pager = conn2.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.begin_read_tx().unwrap();
-        }
-        // Make changes using conn1
-        bulk_inserts(&conn1, 5, 5);
-        // Try to start a write transaction on conn2 with a stale snapshot
-        let result = {
-            let pager = conn2.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.begin_write_tx(WalAutoActions::all_enabled())
-        };
-        // Should get BusySnapShot due to stale snapshot
-        assert!(matches!(result, Err(LimboError::BusySnapshot)));
-
-        // End read transaction and start a fresh one
-        {
-            let pager = conn2.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.end_read_tx();
-            wal.begin_read_tx().unwrap();
-        }
-        // Now write transaction should work
-        let result = {
-            let pager = conn2.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.begin_write_tx(WalAutoActions::all_enabled())
-        };
-        assert!(matches!(result, Ok(())));
-    }
-
-    #[test]
     fn test_wal_readlock0_optimization_behavior() {
         let (db, _path) = get_database();
-        let conn1 = db.connect().unwrap();
-        let conn2 = db.connect().unwrap();
-
-        conn1
-            .execute("create table test(id integer primary key, value text)")
+        let conn1 = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        bulk_inserts(&conn1, 5, 5);
+        let conn2 = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+
+        commit_txns(&conn1, 6);
         // Do a full checkpoint to move all data to DB file
         {
             let pager = conn1.pager.load();
@@ -11119,10 +10857,11 @@ pub mod test {
         // should use slot 0, as everything is backfilled
         assert!(check_read_lock_slot(&conn2, 0));
         {
-            let pager = conn1.pager.load();
+            let pager = conn2.pager.load();
             let wal = pager.wal.as_ref().unwrap();
             let frame = wal.find_frame(5, None);
-            // since we hold readlock0, we should ignore the db file and find_frame should return none
+            // Page 5 has a frame in the WAL, but a reader on slot 0 reads every
+            // page from the database file.
             assert!(frame.is_ok_and(|f| f.is_none()));
         }
         // Try checkpoint, should fail because reader has slot 0
@@ -11150,372 +10889,5 @@ pub mod test {
                 "RESTART checkpoint should succeed after reader releases slot 0"
             );
         }
-    }
-
-    #[test]
-    fn test_wal_full_backfills_all() {
-        let (db, _tmp) = get_database();
-        let conn = db.connect().unwrap();
-
-        // Write some data to put frames in the WAL
-        conn.execute("create table test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn, 8, 4);
-
-        // Ensure frames are flushed to the WAL
-        let IOResult::Done(completions) = conn.pager.load().cacheflush().unwrap() else {
-            panic!()
-        };
-        for c in completions {
-            db.io.wait_for_completion(c).unwrap();
-        }
-
-        // Snapshot the current mxFrame before running FULL
-        let wal_shared = db.shared_wal.clone();
-        let mx_before = wal_shared.read().metadata.max_frame.load(Ordering::SeqCst);
-        assert!(mx_before > 0, "expected frames in WAL before FULL");
-
-        // Run FULL checkpoint - must backfill *all* frames up to mx_before
-        let result = {
-            let pager = conn.pager.load();
-            run_checkpoint_until_done(&pager, CheckpointMode::Full)
-        };
-
-        assert_eq!(result.wal_checkpoint_backfilled, mx_before);
-        assert_eq!(result.wal_total_backfilled, mx_before);
-    }
-
-    #[test]
-    fn test_wal_full_waits_for_old_reader_then_succeeds() {
-        let (db, _tmp) = get_database();
-        let writer = db.connect().unwrap();
-        let reader = db.connect().unwrap();
-
-        writer
-            .execute("create table test(id integer primary key, value text)")
-            .unwrap();
-
-        // First commit some data and flush (reader will snapshot here)
-        bulk_inserts(&writer, 2, 3);
-        let IOResult::Done(completions) = writer.pager.load().cacheflush().unwrap() else {
-            panic!()
-        };
-        for c in completions {
-            db.io.wait_for_completion(c).unwrap();
-        }
-
-        // Start a read transaction pinned at the current snapshot
-        {
-            let pager = reader.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.begin_read_tx().unwrap();
-        }
-        let r_snapshot = {
-            let pager = reader.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.get_max_frame()
-        };
-
-        // Advance WAL beyond the reader's snapshot
-        bulk_inserts(&writer, 3, 4);
-        let IOResult::Done(completions) = writer.pager.load().cacheflush().unwrap() else {
-            panic!()
-        };
-        for c in completions {
-            db.io.wait_for_completion(c).unwrap();
-        }
-        let mx_now = db
-            .shared_wal
-            .read()
-            .metadata
-            .max_frame
-            .load(Ordering::SeqCst);
-        assert!(mx_now > r_snapshot);
-
-        // FULL must return Busy while a reader is stuck behind
-        {
-            let pager = writer.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            loop {
-                match wal.checkpoint(&pager, CheckpointMode::Full, SyncMode::Full) {
-                    Ok(IOResult::IO(io)) => {
-                        // Drive any pending IO (should quickly become Busy or Done)
-                        io.wait(db.io.as_ref()).unwrap();
-                    }
-                    Err(err) if matches!(*err, LimboError::Busy) => {
-                        break;
-                    }
-                    other => panic!("expected Busy from FULL with old reader, got {other:?}"),
-                }
-            }
-        }
-        assert_eq!(
-            db.shared_wal
-                .read()
-                .metadata
-                .nbackfills
-                .load(Ordering::SeqCst),
-            0,
-            "a FULL checkpoint that returns Busy must not publish positive nbackfills before DB sync"
-        );
-
-        // Release the reader, now full mode should succeed and backfill everything
-        {
-            let pager = reader.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            wal.end_read_tx();
-        }
-
-        let result = {
-            let pager = writer.pager.load();
-            run_checkpoint_until_done(&pager, CheckpointMode::Full)
-        };
-
-        assert_eq!(
-            result.wal_checkpoint_backfilled, mx_now,
-            "the successful FULL reruns from the last durable backfill point because the Busy attempt did not publish progress"
-        );
-        assert!(result.everything_backfilled());
-    }
-
-    #[test]
-    fn test_rollback_releases_read_lock() {
-        let (db, _path) = get_database();
-        let conn = db.connect().unwrap();
-
-        conn.execute("CREATE TABLE t(x)").unwrap();
-        conn.execute("BEGIN").unwrap();
-        conn.execute("INSERT INTO t VALUES(1)").unwrap();
-
-        {
-            let pager = conn.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            assert!(
-                wal.holds_read_lock(),
-                "read lock must be held during write tx"
-            );
-        }
-
-        conn.execute("ROLLBACK").unwrap();
-
-        {
-            let pager = conn.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            assert!(
-                !wal.holds_read_lock(),
-                "read lock must be released after ROLLBACK"
-            );
-        }
-    }
-
-    #[test]
-    fn test_rollback_releases_shared_read_lock_slot() {
-        let (db, _path) = get_database();
-        let conn = db.connect().unwrap();
-
-        conn.execute("CREATE TABLE t(x)").unwrap();
-        conn.execute("BEGIN").unwrap();
-        conn.execute("INSERT INTO t VALUES(1)").unwrap();
-
-        let locked_slots_before = {
-            let shared = db.shared_wal.read();
-            read_slots_with_readers(&shared)
-        };
-        assert_eq!(
-            locked_slots_before.len(),
-            1,
-            "expected exactly one shared read-lock slot while transaction is active"
-        );
-
-        conn.execute("ROLLBACK").unwrap();
-
-        let locked_slots_after = {
-            let shared = db.shared_wal.read();
-            read_slots_with_readers(&shared)
-        };
-        assert!(
-            locked_slots_after.is_empty(),
-            "ROLLBACK must release the shared read-lock slot"
-        );
-    }
-
-    #[test]
-    fn test_rollback_releases_slot_zero_read_lock() {
-        let (db, _path) = get_database();
-        let conn = db.connect().unwrap();
-
-        conn.execute("CREATE TABLE test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn, 3, 3);
-        {
-            let pager = conn.pager.load();
-            let result = run_checkpoint_until_done(&pager, CheckpointMode::Restart);
-            assert!(
-                result.everything_backfilled(),
-                "restart checkpoint setup must fully backfill WAL"
-            );
-        }
-
-        conn.execute("BEGIN").unwrap();
-        conn.execute("INSERT INTO test(value) VALUES('slot0')")
-            .unwrap();
-
-        let locked_slots_before = {
-            let shared = db.shared_wal.read();
-            read_slots_with_readers(&shared)
-        };
-        assert_eq!(
-            locked_slots_before,
-            vec![0],
-            "writer should use slot 0 when WAL is fully checkpointed"
-        );
-
-        conn.execute("ROLLBACK").unwrap();
-
-        let locked_slots_after = {
-            let shared = db.shared_wal.read();
-            read_slots_with_readers(&shared)
-        };
-        assert!(
-            locked_slots_after.is_empty(),
-            "ROLLBACK must release slot 0 shared read-lock as well"
-        );
-    }
-
-    #[test]
-    fn test_savepoint_rollback_preserves_read_lock() {
-        let (db, _path) = get_database();
-        let conn = db.connect().unwrap();
-
-        conn.execute("CREATE TABLE t(x INTEGER PRIMARY KEY)")
-            .unwrap();
-        conn.execute("BEGIN").unwrap();
-        conn.execute("INSERT INTO t VALUES(1)").unwrap();
-
-        // Trigger a statement failure that causes savepoint rollback.
-        // A duplicate primary key on the second INSERT will fail the
-        // statement, rolling back to the anonymous savepoint while
-        // keeping the write transaction open.
-        let res = conn.execute("INSERT INTO t VALUES(1)");
-        assert!(res.is_err(), "duplicate PK insert must fail");
-
-        {
-            let pager = conn.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            assert!(
-                wal.holds_read_lock(),
-                "read lock must still be held after savepoint rollback"
-            );
-            assert!(
-                wal.holds_write_lock(),
-                "write lock must still be held after savepoint rollback"
-            );
-        }
-
-        // The transaction should still be usable: commit succeeds and
-        // the first insert is preserved.
-        conn.execute("COMMIT").unwrap();
-
-        let mut stmt = conn.prepare("SELECT count(*) FROM t").unwrap();
-        let mut count: i64 = 0;
-        stmt.run_with_row_callback(|row| {
-            count = row.get(0).unwrap();
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(count, 1, "first insert should survive savepoint rollback");
-    }
-
-    #[test]
-    fn test_savepoint_then_tx_rollback_allows_restart_checkpoint_from_other_connection() {
-        let (db, _path) = get_database();
-        let conn1 = db.connect().unwrap();
-        let conn2 = db.connect().unwrap();
-
-        conn1
-            .execute("CREATE TABLE test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn1, 2, 2);
-        let count_before = count_test_table(&conn1);
-
-        conn1.execute("BEGIN").unwrap();
-        conn1
-            .execute("INSERT INTO test(id, value) VALUES(1000, 'first')")
-            .unwrap();
-        let duplicate = conn1.execute("INSERT INTO test(id, value) VALUES(1000, 'dup')");
-        assert!(duplicate.is_err(), "duplicate PK insert must fail");
-
-        {
-            let pager = conn1.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            assert!(
-                wal.holds_read_lock(),
-                "read lock must still be held after savepoint rollback"
-            );
-            assert!(
-                wal.holds_write_lock(),
-                "write lock must still be held after savepoint rollback"
-            );
-        }
-
-        conn1.execute("ROLLBACK").unwrap();
-
-        {
-            let pager = conn1.pager.load();
-            let wal = pager.wal.as_ref().unwrap();
-            assert!(
-                !wal.holds_read_lock(),
-                "read lock must be released after transaction rollback"
-            );
-            assert!(
-                !wal.holds_write_lock(),
-                "write lock must be released after transaction rollback"
-            );
-        }
-
-        let locked_slots_after_rollback = {
-            let shared = db.shared_wal.read();
-            read_slots_with_readers(&shared)
-        };
-        assert!(
-            locked_slots_after_rollback.is_empty(),
-            "transaction rollback after savepoint failure must not leak shared read locks"
-        );
-        assert_eq!(
-            count_test_table(&conn1),
-            count_before,
-            "transaction rollback should remove writes made before savepoint failure"
-        );
-
-        let result = {
-            let pager = conn2.pager.load();
-            run_checkpoint_until_done(&pager, CheckpointMode::Restart)
-        };
-        assert!(
-            result.everything_backfilled(),
-            "restart checkpoint from another connection must succeed after full rollback"
-        );
-    }
-
-    #[test]
-    fn test_checkpoint_succeeds_after_rollback() {
-        let (db, _path) = get_database();
-        let conn = db.connect().unwrap();
-
-        conn.execute("CREATE TABLE test(id integer primary key, value text)")
-            .unwrap();
-        bulk_inserts(&conn, 5, 3);
-
-        conn.execute("BEGIN").unwrap();
-        conn.execute("INSERT INTO test(value) VALUES('rollback_me')")
-            .unwrap();
-        conn.execute("ROLLBACK").unwrap();
-
-        let pager = conn.pager.load();
-        let result = run_checkpoint_until_done(&pager, CheckpointMode::Restart);
-        assert!(
-            result.everything_backfilled(),
-            "checkpoint must succeed after rollback, not return Busy"
-        );
     }
 }

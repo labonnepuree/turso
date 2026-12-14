@@ -24,7 +24,8 @@ use std::{
 };
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::FmtSpan;
-use turso_core::SqliteDialect;
+use turso_core::{ConnectOpts, SessionRole};
+use turso_sqlite::SqliteDialect;
 
 /// Shared ownership of a `turso_core::Statement` that can be explicitly finalized.
 ///
@@ -68,6 +69,9 @@ pub struct DatabaseInner {
     /// Weak refs to every shared statement handle created by this database.
     /// `close()` upgrades each live handle and sets it to `None`, which
     /// finalizes the statement and releases its `Arc<Connection>`.
+    /// `prepare()` drops the handles of collected statements whenever the
+    /// vector is full, then keeps room for as many new handles as there are
+    /// live ones, so it scans the vector once per that many prepares.
     stmts: Mutex<Vec<Weak<RefCell<Option<turso_core::Statement>>>>>,
 }
 
@@ -113,20 +117,33 @@ pub enum DbTask {
 }
 
 impl Task for DbTask {
-    type Output = u32;
-    type JsValue = u32;
+    type Output = std::result::Result<(), napi::Error<String>>;
+    type JsValue = ();
 
     fn compute(&mut self) -> Result<Self::Output> {
         match self {
-            DbTask::Connect { db } => {
-                connect_sync(db)?;
-                Ok(0)
-            }
+            DbTask::Connect { db } => Ok(connect_sync(db)),
         }
     }
 
-    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
+    fn resolve(&mut self, env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        output.map_err(|e| task_error(&env, e))
+    }
+}
+
+/// napi lets a task fail only with a napi `Status` as its code, so a task
+/// whose error has a SQLite result code name returns that error from
+/// `compute` and turns it into a JS error here.
+fn task_error(env: &Env, e: napi::Error<String>) -> napi::Error {
+    let js_error = env
+        .create_error(Error::from_reason(&e.reason))
+        .and_then(|mut js_error| {
+            js_error.set_named_property("code", e.status.as_str())?;
+            Ok(js_error.to_unknown())
+        });
+    match js_error {
+        Ok(js_error) => js_error.into(),
+        Err(err) => err,
     }
 }
 
@@ -141,6 +158,7 @@ pub enum EncryptionCipher {
     Aegis128l,
     Aegis128x2,
     Aegis128x4,
+    Aegis256x4,
 }
 
 impl EncryptionCipher {
@@ -150,6 +168,7 @@ impl EncryptionCipher {
             EncryptionCipher::Aes256Gcm => "aes256gcm",
             EncryptionCipher::Aegis256 => "aegis256",
             EncryptionCipher::Aegis256x2 => "aegis256x2",
+            EncryptionCipher::Aegis256x4 => "aegis256x4",
             EncryptionCipher::Aegis128l => "aegis128l",
             EncryptionCipher::Aegis128x2 => "aegis128x2",
             EncryptionCipher::Aegis128x4 => "aegis128x4",
@@ -168,7 +187,7 @@ pub struct EncryptionOpts {
 }
 
 /// Most of the options are aligned with better-sqlite API
-/// (see https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md#new-databasepath-options)
+/// (see <https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md#new-databasepath-options>)
 #[napi(object)]
 #[derive(Clone)]
 pub struct DatabaseOpts {
@@ -194,19 +213,22 @@ pub struct TableColumn {
     pub name: String,
     #[napi(ts_type = "string | null")]
     pub r#type: Option<String>,
-    pub column: Option<()>,
-    pub table: Option<()>,
-    pub database: Option<()>,
+    #[napi(ts_type = "string | null")]
+    pub column: Option<String>,
+    #[napi(ts_type = "string | null")]
+    pub table: Option<String>,
+    #[napi(ts_type = "string | null")]
+    pub database: Option<String>,
 }
 
 /// Step one statement. Returns the step constant plus the requested sleep in
 /// milliseconds, which is nonzero only for `STEP_SLEEP`.
-fn step_sync(stmt: &StatementHandle) -> napi::Result<(u32, u32)> {
+fn step_sync(stmt: &StatementHandle) -> napi::Result<(u32, u32), String> {
     let mut guard = stmt.borrow_mut();
     let core_stmt = guard
         .as_mut()
-        .ok_or_else(|| create_generic_error("statement has been finalized"))?;
-    match core_stmt.step() {
+        .ok_or_else(|| with_string_code(create_generic_error("statement has been finalized")))?;
+    match core_stmt.step_with_structured_errors() {
         Ok(turso_core::StepResult::Row) => Ok((STEP_ROW, 0)),
         Ok(turso_core::StepResult::IO) => Ok((STEP_IO, 0)),
         Ok(turso_core::StepResult::Yield) => Ok((STEP_SLEEP, 1)),
@@ -217,12 +239,74 @@ fn step_sync(stmt: &StatementHandle) -> napi::Result<(u32, u32)> {
             Ok((STEP_SLEEP, sleep_ms))
         }
         Ok(turso_core::StepResult::Done) => Ok((STEP_DONE, 0)),
-        Ok(turso_core::StepResult::Interrupt) => {
-            Err(create_generic_error("statement was interrupted"))
+        Ok(turso_core::StepResult::Interrupt) => Err(Error::new(
+            "SQLITE_INTERRUPT".to_string(),
+            "statement was interrupted",
+        )),
+        Ok(turso_core::StepResult::Busy) => {
+            Err(Error::new("SQLITE_BUSY".to_string(), "database is locked"))
         }
-        Ok(turso_core::StepResult::Busy) => Err(create_generic_error("database is locked")),
-        Err(e) => Err(to_generic_error("step failed", e)),
+        Err(e) => Err(to_sqlite_error(e)),
     }
+}
+
+/// Converts an engine error the way better-sqlite3 reports SQLite errors: the
+/// message is the engine's message and `code` is the name of the extended
+/// SQLite result code.
+fn to_sqlite_error(e: turso_core::LimboError) -> napi::Error<String> {
+    Error::new(
+        sqlite_result_code_name(e.sqlite_extended_result_code()).to_string(),
+        e.to_string(),
+    )
+}
+
+fn sqlite_result_code_name(code: i32) -> &'static str {
+    match code {
+        275 => "SQLITE_CONSTRAINT_CHECK",
+        787 => "SQLITE_CONSTRAINT_FOREIGNKEY",
+        1299 => "SQLITE_CONSTRAINT_NOTNULL",
+        1555 => "SQLITE_CONSTRAINT_PRIMARYKEY",
+        1811 => "SQLITE_CONSTRAINT_TRIGGER",
+        2067 => "SQLITE_CONSTRAINT_UNIQUE",
+        3091 => "SQLITE_CONSTRAINT_DATATYPE",
+        // An extended code without a name here is reported by its primary code.
+        code if code > 0xff => sqlite_result_code_name(code & 0xff),
+        1 => "SQLITE_ERROR",
+        2 => "SQLITE_INTERNAL",
+        3 => "SQLITE_PERM",
+        4 => "SQLITE_ABORT",
+        5 => "SQLITE_BUSY",
+        6 => "SQLITE_LOCKED",
+        7 => "SQLITE_NOMEM",
+        8 => "SQLITE_READONLY",
+        9 => "SQLITE_INTERRUPT",
+        10 => "SQLITE_IOERR",
+        11 => "SQLITE_CORRUPT",
+        12 => "SQLITE_NOTFOUND",
+        13 => "SQLITE_FULL",
+        14 => "SQLITE_CANTOPEN",
+        15 => "SQLITE_PROTOCOL",
+        16 => "SQLITE_EMPTY",
+        17 => "SQLITE_SCHEMA",
+        18 => "SQLITE_TOOBIG",
+        19 => "SQLITE_CONSTRAINT",
+        20 => "SQLITE_MISMATCH",
+        21 => "SQLITE_MISUSE",
+        22 => "SQLITE_NOLFS",
+        23 => "SQLITE_AUTH",
+        24 => "SQLITE_FORMAT",
+        25 => "SQLITE_RANGE",
+        26 => "SQLITE_NOTADB",
+        27 => "SQLITE_NOTICE",
+        28 => "SQLITE_WARNING",
+        _ => unreachable!("{code} is not a SQLite result code"),
+    }
+}
+
+/// Lets a function that returns engine errors with a SQLite result code name
+/// also return the binding's own errors, which keep their napi status as code.
+fn with_string_code(e: napi::Error) -> napi::Error<String> {
+    Error::new(e.status.as_ref().to_string(), &e.reason)
 }
 
 fn to_generic_error<E: std::error::Error>(message: &str, e: E) -> napi::Error {
@@ -270,14 +354,14 @@ pub fn apply_experimental_features(
     for feature in experimental {
         opts = match feature.as_str() {
             "views" => opts.with_views(true),
-            "strict" => opts, // strict is always enabled, kept for backwards compatibility
+            // always enabled, kept for backwards compatibility
+            "strict" | "generated_columns" => opts,
             "custom_types" => opts.with_custom_types(true),
-            "encryption" => opts.with_encryption(true),
+            "encryption" | "sync_encryption" => opts.with_encryption(true),
             "index_method" => opts.with_index_method(true),
             "autovacuum" => opts.with_autovacuum(true),
             "vacuum" => opts.with_vacuum(true),
             "attach" => opts.with_attach(true),
-            "generated_columns" => opts.with_generated_columns(true),
             "multiprocess_wal" => opts.with_multiprocess_wal(true),
             "without_rowid" => opts.with_without_rowid(true),
             _ => opts,
@@ -286,7 +370,7 @@ pub fn apply_experimental_features(
     opts
 }
 
-fn connect_sync(db: &DatabaseInner) -> napi::Result<()> {
+fn connect_sync(db: &DatabaseInner) -> napi::Result<(), String> {
     if db.connect.get().is_some() {
         return Ok(());
     }
@@ -328,7 +412,7 @@ fn connect_sync(db: &DatabaseInner) -> napi::Result<()> {
         if let Some(encryption) = &opts.encryption {
             Some(
                 turso_core::EncryptionKey::from_hex_string(&encryption.hexkey)
-                    .map_err(|e| to_generic_error("invalid encryption key", e))?,
+                    .map_err(|e| with_string_code(to_generic_error("invalid encryption key", e)))?,
             )
         } else {
             None
@@ -345,13 +429,13 @@ fn connect_sync(db: &DatabaseInner) -> napi::Result<()> {
         encryption_opts,
         Arc::new(SqliteDialect),
     )
-    .map_err(|e| to_generic_error(&format!("failed to open database {}", db.path), e))?;
+    .map_err(to_sqlite_error)?;
 
-    // Use connect_with_encryption to properly set up encryption context
+    // Pass the encryption key at connect time to set up the encryption context
     // before the pager reads page 1. This is required for encrypted databases.
     let conn = db_core
-        .connect_with_encryption(encryption_key)
-        .map_err(|e| to_generic_error("failed to connect", e))?;
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(encryption_key))
+        .map_err(to_sqlite_error)?;
 
     if let Some(busy_timeout) = busy_timeout {
         conn.set_busy_timeout(busy_timeout);
@@ -436,8 +520,8 @@ impl Database {
     /// Connect the database synchronously
     /// This method is idempotent and can be called multiple times safely until the database will be closed
     #[napi]
-    pub fn connect_sync(&self) -> napi::Result<()> {
-        connect_sync(self.inner()?)
+    pub fn connect_sync(&self) -> napi::Result<(), String> {
+        connect_sync(self.inner().map_err(with_string_code)?)
     }
 
     /// Connect the database asynchronously
@@ -493,18 +577,27 @@ impl Database {
     ///
     /// A promise resolving to a `Statement` instance.
     #[napi(ts_return_type = "Promise<Statement>")]
-    pub fn prepare(&self, sql: String) -> napi::Result<Statement> {
-        let inner = self.inner()?;
+    pub fn prepare(&self, sql: String) -> napi::Result<Statement, String> {
+        let inner = self.inner().map_err(with_string_code)?;
         let stmt = self
-            .conn()?
+            .conn()
+            .map_err(with_string_code)?
             .prepare(&sql)
-            .map_err(|e| to_generic_error("prepare failed", e))?;
+            .map_err(to_sqlite_error)?;
         let column_names: Vec<std::ffi::CString> = (0..stmt.num_columns())
             .map(|i| std::ffi::CString::new(stmt.get_column_name(i).to_string()).unwrap())
             .collect();
         #[allow(clippy::arc_with_non_send_sync)]
         let stmt: StatementHandle = Arc::new(RefCell::new(Some(stmt)));
-        inner.stmts.lock().unwrap().push(Arc::downgrade(&stmt));
+        {
+            let mut stmts = inner.stmts.lock().unwrap();
+            if stmts.len() == stmts.capacity() {
+                stmts.retain(|handle| handle.strong_count() > 0);
+                let live = stmts.len();
+                stmts.reserve(live);
+            }
+            stmts.push(Arc::downgrade(&stmt));
+        }
         Ok(Statement {
             stmt,
             column_names,
@@ -608,9 +701,9 @@ impl Database {
 
     /// Runs the I/O loop synchronously.
     #[napi]
-    pub fn io_loop_sync(&self) -> napi::Result<()> {
-        let io = &self.inner()?.io;
-        io.step().map_err(|e| to_generic_error("IO error", e))?;
+    pub fn io_loop_sync(&self) -> napi::Result<(), String> {
+        let io = &self.inner().map_err(with_string_code)?.io;
+        io.step().map_err(to_sqlite_error)?;
         Ok(())
     }
 
@@ -624,7 +717,8 @@ impl Database {
     /// Classify SQL statement. Returns "read", "write", "begin", "commit", or "rollback".
     #[napi(js_name = "classifySql")]
     pub fn classify_sql(&self, sql: String) -> napi::Result<String> {
-        use turso_parser::{ast::Stmt, parser::Parser};
+        use turso_core::ast::Stmt;
+        use turso_parser::parser::Parser;
         let mut parser = Parser::new(sql.as_bytes());
         match parser.next_cmd() {
             Ok(Some(cmd)) => {
@@ -663,7 +757,7 @@ impl BatchExecutor {
     /// Step the current statement. Returns `[step, sleepMs]`; `sleepMs` is the
     /// delay to wait before stepping again and is nonzero only for `STEP_SLEEP`.
     #[napi]
-    pub fn step_sync(&mut self) -> Result<(u32, u32)> {
+    pub fn step_sync(&mut self) -> Result<(u32, u32), String> {
         loop {
             if self.stmt.is_none() && self.position >= self.sql.len() {
                 return Ok((STEP_DONE, 0));
@@ -682,7 +776,7 @@ impl BatchExecutor {
                         self.stmt = Some(stmt);
                     }
                     Ok(None) => return Ok((STEP_DONE, 0)),
-                    Err(err) => return Err(to_generic_error("failed to consume stmt", err)),
+                    Err(err) => return Err(to_sqlite_error(err)),
                 }
             }
             let stmt = self.stmt.as_ref().unwrap();
@@ -721,13 +815,16 @@ impl Statement {
         Ok(&self.stmt)
     }
     #[napi]
-    pub fn reset(&self) -> Result<()> {
-        let mut guard = self.statement_handle()?.borrow_mut();
+    pub fn reset(&self) -> Result<(), String> {
+        let mut guard = self
+            .statement_handle()
+            .map_err(with_string_code)?
+            .borrow_mut();
         guard
             .as_mut()
-            .ok_or_else(|| create_generic_error("statement has been finalized"))?
+            .ok_or_else(|| with_string_code(create_generic_error("statement has been finalized")))?
             .reset()
-            .map_err(|e| to_generic_error("reset failed", e))?;
+            .map_err(to_sqlite_error)?;
         Ok(())
     }
 
@@ -778,16 +875,17 @@ impl Statement {
     /// * `value_type` - The type constant (0=null, 1=int, 2=float, 3=text, 4=blob).
     /// * `value` - The value to bind.
     #[napi]
-    pub fn bind_at(&self, index: u32, value: Unknown) -> Result<()> {
+    pub fn bind_at(&self, env: &Env, index: u32, value: Unknown) -> Result<()> {
         let non_zero_idx = NonZeroUsize::new(index as usize).ok_or_else(|| {
             create_error(Status::InvalidArg, "parameter index must be greater than 0")
         })?;
         let value_type = value.get_type()?;
         let turso_value = match value_type {
-            ValueType::Null => turso_core::Value::Null,
+            ValueType::Null | ValueType::Undefined => turso_core::Value::Null,
             ValueType::Number => {
                 let n: f64 = unsafe { value.cast()? };
-                if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
+                // `i64::MAX as f64` is 2^63, one past the largest i64, so the upper bound is exclusive.
+                if n.fract() == 0.0 && n >= i64::MIN as f64 && n < i64::MAX as f64 {
                     turso_core::Value::from_i64(n as i64)
                 } else {
                     turso_core::Value::from_f64(n)
@@ -811,23 +909,13 @@ impl Statement {
             ValueType::Object => {
                 let obj = value.coerce_to_object()?;
 
-                if obj.is_buffer()? || obj.is_typedarray()? {
-                    let length = obj.get_named_property::<u32>("length")?;
-                    let mut bytes = Vec::with_capacity(length as usize);
-                    for i in 0..length {
-                        let byte = obj.get_element::<u32>(i)?;
-                        bytes.push(byte as u8);
-                    }
-                    turso_core::Value::Blob(bytes)
+                if obj.is_buffer()? || obj.is_typedarray()? || obj.is_dataview()? {
+                    turso_core::Value::Blob(array_buffer_view_bytes(env, value)?)
                 } else {
-                    let s = value.coerce_to_string()?.into_utf8()?;
-                    turso_core::Value::Text(s.as_str()?.to_owned().into())
+                    return throw_unbindable_value(env);
                 }
             }
-            _ => {
-                let s = value.coerce_to_string()?.into_utf8()?;
-                turso_core::Value::Text(s.as_str()?.to_owned().into())
-            }
+            _ => return throw_unbindable_value(env),
         };
 
         self.statement_handle()?
@@ -844,8 +932,8 @@ impl Statement {
     /// requested, and `sleepMs` is the delay to wait before stepping again
     /// (nonzero only for `STEP_SLEEP`).
     #[napi]
-    pub fn step_sync(&self) -> Result<(u32, u32)> {
-        step_sync(self.statement_handle()?)
+    pub fn step_sync(&self) -> Result<(u32, u32), String> {
+        step_sync(self.statement_handle().map_err(with_string_code)?)
     }
 
     /// Get the current row data according to the presentation mode
@@ -940,23 +1028,15 @@ impl Statement {
 
         for i in 0..column_count {
             let mut js_obj = Object::new(env)?;
-            let column_name = stmt.get_column_name(i);
-            let column_type = stmt.get_column_type_name(i);
-
-            // Set the name property
-            js_obj.set("name", column_name.as_ref())?;
-
-            // Set type property if available
-            match column_type {
-                Some(type_str) => js_obj.set("type", type_str.as_str())?,
-                None => js_obj.set("type", ToNapiValue::into_unknown(Null, env)?)?,
-            }
-
-            // For now, set other properties to null since turso_core doesn't provide this metadata
-            js_obj.set("column", ToNapiValue::into_unknown(Null, env)?)?;
-            js_obj.set("table", ToNapiValue::into_unknown(Null, env)?)?;
-            js_obj.set("database", ToNapiValue::into_unknown(Null, env)?)?;
-
+            let origin = stmt.get_column_origin(i);
+            js_obj.set("name", stmt.get_column_name(i).as_ref())?;
+            js_obj.set("column", origin.as_ref().map(|o| o.column.as_str()))?;
+            js_obj.set("table", origin.as_ref().map(|o| o.table.as_str()))?;
+            js_obj.set("database", origin.as_ref().map(|o| o.database.as_str()))?;
+            js_obj.set(
+                "type",
+                origin.as_ref().and_then(|o| o.declared_type.as_deref()),
+            )?;
             js_array.set(i as u32, js_obj)?;
         }
 
@@ -971,6 +1051,72 @@ impl Statement {
     }
 }
 
+fn throw_unbindable_value(env: &Env) -> Result<()> {
+    env.throw_type_error(
+        "SQLite3 can only bind numbers, strings, bigints, buffers, and null",
+        None,
+    )?;
+    Err(Error::from_status(Status::PendingException))
+}
+
+/// Copies the bytes a typed array, Buffer or DataView covers.
+///
+/// The view's buffer, byte offset and byte length are read with the built-in
+/// getters of `%TypedArray%.prototype` or `DataView.prototype`. The N-API layer
+/// of the WASM build (emnapi) reads them as ordinary properties and checks the
+/// view type with `instanceof`, so passing the view to it directly gives wrong
+/// bytes for a view with overridden properties and fails for a view from
+/// another realm (an iframe or a `vm` context) or with a changed prototype.
+fn array_buffer_view_bytes(env: &Env, view: Unknown) -> Result<Vec<u8>> {
+    let global = env.get_global()?;
+    let reflect_get: Function<FnArgs<(Object, Unknown, Unknown)>, Unknown> = global
+        .get_named_property::<Object>("Reflect")?
+        .get_named_property("get")?;
+    let uint8_array: Function<FnArgs<(Unknown, Unknown, f64)>> =
+        global.get_named_property("Uint8Array")?;
+    let typed_array_prototype: Object = uint8_array
+        .get_named_property::<Object>("prototype")?
+        .get_prototype_unchecked()?;
+    // The `Symbol.toStringTag` getter of `%TypedArray%.prototype` returns
+    // undefined for anything that is not a typed array.
+    let to_string_tag = global
+        .get_named_property::<Function>("Symbol")?
+        .get_named_property::<Unknown>("toStringTag")?;
+    let tag = reflect_get.call((typed_array_prototype, to_string_tag, view).into())?;
+    let is_data_view = tag.get_type()? == ValueType::Undefined;
+    let prototype = if is_data_view {
+        global
+            .get_named_property::<Function>("DataView")?
+            .get_named_property("prototype")?
+    } else {
+        typed_array_prototype
+    };
+    let get = |name: &str| -> Result<Unknown> {
+        let name = env.create_string(name)?.to_unknown();
+        reflect_get.call((prototype, name, view).into())
+    };
+    // When the buffer is detached or was resized to end before the view does,
+    // the typed array getter returns 0 and the DataView getter throws. The view
+    // then covers no bytes, and a Uint8Array cannot be created over it.
+    let byte_length = match get("byteLength") {
+        Ok(byte_length) => f64::from_unknown(byte_length)?,
+        Err(_) if is_data_view => 0.0,
+        Err(err) => return Err(err),
+    };
+    if byte_length == 0.0 {
+        return Ok(Vec::new());
+    }
+    let bytes = uint8_array
+        .new_instance((get("buffer")?, get("byteOffset")?, byte_length).into())?
+        .coerce_to_object()?;
+    // Reading the elements one at a time avoids `napi_get_buffer_info`, which in
+    // emnapi copies the whole underlying ArrayBuffer into WASM memory and keeps
+    // that copy, sized at first use, until the ArrayBuffer is garbage collected.
+    (0..byte_length as u32)
+        .map(|i| Ok(bytes.get_element::<u32>(i)? as u8))
+        .collect()
+}
+
 /// Async task for running the I/O loop.
 pub struct IoLoopTask {
     // this field is public because it is also set in the sync package
@@ -978,18 +1124,15 @@ pub struct IoLoopTask {
 }
 
 impl Task for IoLoopTask {
-    type Output = ();
+    type Output = std::result::Result<(), napi::Error<String>>;
     type JsValue = ();
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        self.io
-            .step()
-            .map_err(|e| to_generic_error("IO error", e))?;
-        Ok(())
+        Ok(self.io.step().map_err(to_sqlite_error))
     }
 
-    fn resolve(&mut self, _env: Env, _output: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(())
+    fn resolve(&mut self, env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        output.map_err(|e| task_error(&env, e))
     }
 }
 
@@ -1031,7 +1174,22 @@ fn to_js_value<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::apply_experimental_features;
+    use super::{apply_experimental_features, Database};
+
+    #[test]
+    fn prepare_does_not_keep_handles_of_dropped_statements() {
+        let mut db = Database::new(":memory:".to_string(), None).unwrap();
+        db.connect_sync().unwrap();
+
+        let live = db.prepare("SELECT 1".to_string()).unwrap();
+        for _ in 0..10_000 {
+            drop(db.prepare("SELECT 1".to_string()).unwrap());
+        }
+        assert!(db.inner().unwrap().stmts.lock().unwrap().len() < 100);
+
+        db.close().unwrap();
+        assert!(live.stmt.borrow().is_none());
+    }
 
     #[test]
     fn apply_experimental_features_maps_feature_list() {
@@ -1049,7 +1207,6 @@ mod tests {
             "vacuum",
             "encryption",
             "attach",
-            "generated_columns",
             "multiprocess_wal",
             "without_rowid",
         ]
@@ -1064,15 +1221,18 @@ mod tests {
         assert!(opts.enable_vacuum);
         assert!(opts.enable_encryption);
         assert!(opts.enable_attach);
-        assert!(opts.enable_generated_columns);
         assert!(opts.enable_multiprocess_wal);
         assert!(opts.enable_without_rowid);
 
-        // `strict` and unknown names are no-ops.
+        // `strict`, `generated_columns` and unknown names are no-ops.
         assert_eq!(
             apply_experimental_features(
                 turso_core::DatabaseOpts::new(),
-                &["strict".to_string(), "unknown".to_string()]
+                &[
+                    "strict".to_string(),
+                    "generated_columns".to_string(),
+                    "unknown".to_string()
+                ]
             ),
             turso_core::DatabaseOpts::new()
         );

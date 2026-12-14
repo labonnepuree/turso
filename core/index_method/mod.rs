@@ -1,10 +1,11 @@
 use std::sync::{Arc, Weak};
 
+use crate::ast;
+use crate::namespace::NamespaceId;
 use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
 #[cfg(any(test, injected_yields))]
 use strum::EnumCount;
-use turso_parser::ast;
 
 use crate::{
     mvcc::cursor::MvccCursorType,
@@ -44,8 +45,20 @@ pub trait IndexMethod: std::fmt::Debug + Send + Sync {
     /// create attachment of the index method to the specific table with specific method configuration
     fn attach(
         &self,
+        dialect: &dyn crate::dialect::Dialect,
         configuration: &IndexMethodConfiguration,
     ) -> Result<Arc<dyn IndexMethodAttachment>>;
+
+    /// Called when ALTER TABLE renames a column of a table that has an index of this method
+    /// Updates WITH clause parameters that name the column
+    fn rename_column_in_with_clause(
+        &self,
+        _with_clause: &mut [(ast::Name, Box<ast::Expr>)],
+        _from: &str,
+        _to: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -65,19 +78,30 @@ pub struct IndexMethodConfiguration {
 pub trait IndexMethodAttachment: std::fmt::Debug + Send + Sync {
     fn definition<'a>(&'a self) -> IndexMethodDefinition<'a>;
     fn init(&self) -> Result<Box<dyn IndexMethodCursor>>;
-    /// Whether the index can still attach once its column `old` is named
-    /// `new`. `ALTER TABLE ... RENAME COLUMN` asks it before the schema
-    /// changes, so a rename never leaves an index the next open cannot
-    /// attach.
-    fn check_column_rename(&self, _old: &str, _new: &str) -> Result<()> {
-        Ok(())
+    fn backing_schema(&self) -> BackingSchema;
+
+    /// Returns the result expression this index provides for the captured query parameters.
+    /// The planner compares it with the requested expression before using an index result
+    /// instead of evaluating the function. Return None if the index cannot provide it.
+    /// By default, this only replaces pattern placeholders; FTS also limits scores to
+    /// the fields selected by the search query.
+    fn result_column(
+        &self,
+        pattern: &ast::Expr,
+        parameters: &HashMap<i32, ast::Expr>,
+    ) -> Option<Box<ast::Expr>> {
+        crate::util::try_substitute_parameters(pattern, parameters)
     }
-    /// Why `fts_match` on columns this index holds, evaluated row by row
-    /// where no index answers it, would not give the index's answer: the
-    /// index cannot be used, or it reads a query syntax the row-by-row match
-    /// does not. `None` lets the row-by-row match answer.
-    fn scalar_match_error(&self) -> Option<String> {
-        None
+
+    /// Called when ALTER TABLE renames column `from` of the indexed table to `to`
+    /// Returns the attachment to use from now on, or None to keep this one
+    fn rename_column(
+        &self,
+        _dialect: &dyn crate::dialect::Dialect,
+        _from: &str,
+        _to: &str,
+    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
+        Ok(None)
     }
 }
 
@@ -123,18 +147,15 @@ impl IndexMethodAttachment for UnavailableIndexMethod {
         }
     }
 
+    fn backing_schema(&self) -> BackingSchema {
+        BackingSchema::default()
+    }
+
     fn init(&self) -> Result<Box<dyn IndexMethodCursor>> {
         Err(crate::LimboError::ParseError(format!(
             "index {} cannot be used: {}",
             self.index_name, self.reason
         )))
-    }
-
-    fn scalar_match_error(&self) -> Option<String> {
-        Some(format!(
-            "index {} cannot be used: {}",
-            self.index_name, self.reason
-        ))
     }
 }
 
@@ -213,7 +234,7 @@ pub enum IndexMethodSnapshotIdentity {
 #[cfg(any(test, injected_yields))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumCount)]
 #[repr(u8)]
-pub(crate) enum IndexMethodYieldPoint {
+pub enum IndexMethodYieldPoint {
     BeforePrepareStatement = 0,
     AfterPrepareStatement = 1,
     #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -328,7 +349,11 @@ impl IndexMethodContext {
         let pager = connection.get_pager_from_database_index(&database_id)?;
         let schema_root = connection.with_schema(database_id, |schema| {
             schema
-                .get_index(definition.table_name, definition.index_name)
+                .get_index(
+                    NamespaceId::ROOT,
+                    definition.table_name,
+                    definition.index_name,
+                )
                 .map_or(0, |index| index.root_page)
         });
         if !definition.backing_btree && schema_root != 0 {
@@ -388,7 +413,7 @@ impl IndexMethodContext {
             database: IndexMethodDatabaseIdentity {
                 id: database_id,
                 name: connection
-                    .get_database_name_by_index(database_id)
+                    .namespace_name(database_id)
                     .unwrap_or_else(|| format!("database-{database_id}")),
                 incarnation: database_incarnation,
             },
@@ -793,17 +818,19 @@ pub(crate) fn open_table_cursor(
     table: &str,
 ) -> Result<Box<dyn CursorTrait>> {
     let pager = connection.get_pager_from_database_index(&database_id)?;
-    let Some(table) = connection.with_schema(database_id, |schema| schema.get_table(table)) else {
+    let Some(table) = connection.with_schema(database_id, |schema| {
+        schema.get_table(NamespaceId::ROOT, table)
+    }) else {
         return Err(LimboError::InternalError(format!(
             "table {table} not found",
         )));
     };
     let root_page = table.get_root_page()?;
-    let cursor = Box::new(BTreeCursor::new_table(
+    let cursor = BTreeCursor::new_table_boxed(
         pager,
         btree_root_page(connection, database_id, root_page),
         table.columns().len(),
-    ));
+    );
     promote_to_mvcc_cursor(
         connection,
         database_id,
@@ -814,11 +841,13 @@ pub(crate) fn open_table_cursor(
 }
 
 /// helper method to parse select patterns for [IndexMethodAttachment::definition] call
-pub(crate) fn parse_patterns(patterns: &[&str]) -> Result<Vec<ast::Select>> {
+pub(crate) fn parse_patterns(
+    dialect: &dyn crate::dialect::Dialect,
+    patterns: &[&str],
+) -> Result<Vec<ast::Select>> {
     let mut parsed = Vec::new();
     for pattern in patterns {
-        let mut parser = turso_parser::parser::Parser::new(pattern.as_bytes());
-        let Some(ast) = parser.next() else {
+        let Some(ast) = crate::dialect::parse_statement(dialect, pattern).transpose() else {
             return Err(LimboError::ParseError(format!(
                 "unable to parse pattern statement: {pattern}",
             )));

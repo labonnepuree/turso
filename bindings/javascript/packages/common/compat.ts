@@ -1,29 +1,6 @@
 import { bindParams } from "./bind.js";
-import { SqliteError } from "./sqlite-error.js";
+import { convertError, ioLoopSync, prepareStatement, resetStatement, stepSync } from "./sqlite-error.js";
 import { NativeDatabase, NativeStatement, QueryOptions, STEP_IO, STEP_ROW, STEP_DONE, STEP_SLEEP } from "./types.js";
-
-const convertibleErrorTypes = { TypeError };
-const CONVERTIBLE_ERROR_PREFIX = "[TURSO_CONVERT_TYPE]";
-
-function convertError(err) {
-  if ((err.code ?? "").startsWith(CONVERTIBLE_ERROR_PREFIX)) {
-    return createErrorByName(
-      err.code.substring(CONVERTIBLE_ERROR_PREFIX.length),
-      err.message,
-    );
-  }
-
-  return new SqliteError(err.message, err.code, err.rawCode);
-}
-
-function createErrorByName(name, message) {
-  const ErrorConstructor = convertibleErrorTypes[name];
-  if (!ErrorConstructor) {
-    throw new Error(`unknown error type ${name} from Turso`);
-  }
-
-  return new ErrorConstructor(message);
-}
 
 function isQueryOptions(value) {
   return value != null
@@ -138,7 +115,11 @@ class Database {
    */
   constructor(db: NativeDatabase) {
     this.db = db;
-    this.db.connectSync();
+    try {
+      this.db.connectSync();
+    } catch (err) {
+      throw convertError(err);
+    }
 
     Object.defineProperties(this, {
       name: { get: () => this.db.path },
@@ -162,11 +143,7 @@ class Database {
       throw new RangeError("The supplied SQL string contains no statements");
     }
 
-    try {
-      return new Statement(this.db.prepare(sql), this.db);
-    } catch (err) {
-      throw convertError(err);
-    }
+    return new Statement(prepareStatement(this.db, sql), this.db);
   }
 
   /**
@@ -181,13 +158,22 @@ class Database {
     const db = this;
     const wrapTxn = (mode) => {
       return (...bindParameters) => {
-        db.exec("BEGIN " + mode);
+        // Called inside a transaction, run as a savepoint, as better-sqlite3 does.
+        const nested = db.inTransaction;
+        db.exec(nested ? "SAVEPOINT turso_compat_txn" : "BEGIN " + mode);
         try {
           const result = fn(...bindParameters);
-          db.exec("COMMIT");
+          db.exec(nested ? "RELEASE turso_compat_txn" : "COMMIT");
           return result;
         } catch (err) {
-          db.exec("ROLLBACK");
+          if (db.inTransaction) {
+            if (nested) {
+              db.exec("ROLLBACK TO turso_compat_txn");
+              db.exec("RELEASE turso_compat_txn");
+            } else {
+              db.exec("ROLLBACK");
+            }
+          }
           throw err;
         }
       };
@@ -267,9 +253,9 @@ class Database {
     const exec = this.db.executor(sql, queryOptions);
     try {
       while (true) {
-        const [stepResult] = exec.stepSync();
+        const [stepResult] = stepSync(exec);
         if (stepResult === STEP_IO || stepResult === STEP_SLEEP) {
-          this.db.ioLoopSync();
+          ioLoopSync(this.db);
           continue;
         }
         if (stepResult === STEP_DONE) {
@@ -340,7 +326,7 @@ class Database {
               : this.db.totalChanges() !== totalChangesBefore ? this.db.changes() : 0;
             results.push(makeResultSet(columnNames, columnTypes, rows, rowsAffected));
           } finally {
-            stmt.reset();
+            resetStatement(stmt);
           }
         } finally {
           stmt.finalize();
@@ -457,13 +443,13 @@ class Statement {
     const totalChangesBefore = this.db.totalChanges();
 
     const { params, queryOptions } = splitBindParameters(bindParameters);
-    this.stmt.reset();
+    resetStatement(this.stmt);
     this.stmt.setQueryTimeout(queryOptions);
     bindParams(this.stmt, toBindArgs(params));
     for (; ;) {
-      const [stepResult] = this.stmt.stepSync();
+      const [stepResult] = stepSync(this.stmt);
       if (stepResult === STEP_IO || stepResult === STEP_SLEEP) {
-        this.db.ioLoopSync();
+        ioLoopSync(this.db);
         continue;
       }
       if (stepResult === STEP_DONE) {
@@ -488,14 +474,14 @@ class Statement {
    */
   get(...bindParameters) {
     const { params, queryOptions } = splitBindParameters(bindParameters);
-    this.stmt.reset();
+    resetStatement(this.stmt);
     this.stmt.setQueryTimeout(queryOptions);
     bindParams(this.stmt, toBindArgs(params));
     let row = undefined;
     for (; ;) {
-      const [stepResult] = this.stmt.stepSync();
+      const [stepResult] = stepSync(this.stmt);
       if (stepResult === STEP_IO || stepResult === STEP_SLEEP) {
-        this.db.ioLoopSync();
+        ioLoopSync(this.db);
         continue;
       }
       if (stepResult === STEP_DONE) {
@@ -515,14 +501,14 @@ class Statement {
    */
   *iterate(...bindParameters) {
     const { params, queryOptions } = splitBindParameters(bindParameters);
-    this.stmt.reset();
+    resetStatement(this.stmt);
     this.stmt.setQueryTimeout(queryOptions);
     bindParams(this.stmt, toBindArgs(params));
 
     while (true) {
-      const [stepResult] = this.stmt.stepSync();
+      const [stepResult] = stepSync(this.stmt);
       if (stepResult === STEP_IO || stepResult === STEP_SLEEP) {
-        this.db.ioLoopSync();
+        ioLoopSync(this.db);
         continue;
       }
       if (stepResult === STEP_DONE) {
@@ -541,14 +527,14 @@ class Statement {
    */
   all(...bindParameters) {
     const { params, queryOptions } = splitBindParameters(bindParameters);
-    this.stmt.reset();
+    resetStatement(this.stmt);
     this.stmt.setQueryTimeout(queryOptions);
     bindParams(this.stmt, toBindArgs(params));
     const rows: any[] = [];
     for (; ;) {
-      const [stepResult] = this.stmt.stepSync();
+      const [stepResult] = stepSync(this.stmt);
       if (stepResult === STEP_IO || stepResult === STEP_SLEEP) {
-        this.db.ioLoopSync();
+        ioLoopSync(this.db);
         continue;
       }
       if (stepResult === STEP_DONE) {

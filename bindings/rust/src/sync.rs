@@ -15,7 +15,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use turso_sdk_kit::IoBackend;
 
 use crate::{connection::Connection, Error, Result};
@@ -25,10 +25,13 @@ pub use turso_sync_sdk_kit::rsapi::DatabaseSyncStats;
 pub use turso_sync_sdk_kit::rsapi::PartialBootstrapStrategy;
 pub use turso_sync_sdk_kit::rsapi::PartialSyncOpts;
 
+#[cfg(not(any(feature = "tls-aws-lc", feature = "tls-ring")))]
+compile_error!("the `sync` feature needs a TLS crypto provider: enable `tls-aws-lc` or `tls-ring`");
+
 // Constants used across the sync module
 const DEFAULT_CLIENT_NAME: &str = "turso-sync-rust";
-const CHECKPOINT_BUSY_RETRY_DELAY: Duration = Duration::from_millis(10);
-const CHECKPOINT_BUSY_MAX_ATTEMPTS: usize = 100;
+const SYNC_BUSY_RETRY_DELAY: Duration = Duration::from_millis(10);
+const SYNC_BUSY_MAX_ATTEMPTS: usize = 100;
 
 /// Future returned by an auth token provider. Resolves to a bearer token string
 /// (without the `Bearer ` prefix — that prefix is added when building the header).
@@ -55,6 +58,20 @@ pub enum RemoteEncryptionCipher {
 }
 
 impl RemoteEncryptionCipher {
+    fn cipher_name(self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "aes256gcm",
+            Self::Aes128Gcm => "aes128gcm",
+            Self::ChaCha20Poly1305 => "chacha20poly1305",
+            Self::Aegis128L => "aegis128l",
+            Self::Aegis128X2 => "aegis128x2",
+            Self::Aegis128X4 => "aegis128x4",
+            Self::Aegis256 => "aegis256",
+            Self::Aegis256X2 => "aegis256x2",
+            Self::Aegis256X4 => "aegis256x4",
+        }
+    }
+
     /// Returns the total reserved bytes as required by the server
     pub fn reserved_bytes(&self) -> usize {
         match self {
@@ -106,26 +123,30 @@ pub struct Builder {
     partial_sync_config_experimental: Option<PartialSyncOpts>,
     // Encryption key (base64-encoded) for the Turso Cloud database
     remote_encryption_key: Option<String>,
+    local_encryption_key: Option<String>,
     // Encryption cipher for the Turso Cloud database
     remote_encryption_cipher: Option<RemoteEncryptionCipher>,
     // Sync-protocol override: None (default) auto-detects the remote protocol
     // from the first pull-updates response; Some(true) forces MVCC logical-log
     // pulls; Some(false) forces page-stream pulls.
     logical_mvcc_pull: Option<bool>,
+    // Bootstrap chunk size in bytes; None bootstraps in one request.
+    pull_bytes_threshold: Option<usize>,
+    // Maximum number of bootstrap chunk requests in flight; None means 1.
+    pull_parallel_requests: Option<usize>,
     // Experimental engine features to enable on the local synced database.
     // These mirror the local [`crate::Builder`] flags so synced databases
-    // expose the same SQL surface as their local-only counterparts. Local
-    // at-rest `encryption` is intentionally omitted because the sync engine
-    // does not support local encryption (cloud encryption is configured
-    // separately via `with_remote_encryption`).
+    // expose the same SQL surface as their local-only counterparts.
+    // The sync encryption opt-in also enables core encryption.
     enable_attach: bool,
     enable_custom_types: bool,
     enable_index_method: bool,
     enable_materialized_views: bool,
     enable_vacuum: bool,
-    enable_generated_columns: bool,
+    enable_autovacuum: bool,
     enable_multiprocess_wal: bool,
     enable_without_rowid: bool,
+    enable_sync_encryption: bool,
 }
 
 impl Builder {
@@ -140,16 +161,20 @@ impl Builder {
             bootstrap_if_empty: true,
             partial_sync_config_experimental: None,
             remote_encryption_key: None,
+            local_encryption_key: None,
             remote_encryption_cipher: None,
             logical_mvcc_pull: None,
+            pull_bytes_threshold: None,
+            pull_parallel_requests: None,
             enable_attach: false,
             enable_custom_types: false,
             enable_index_method: false,
             enable_materialized_views: false,
             enable_vacuum: false,
-            enable_generated_columns: false,
+            enable_autovacuum: false,
             enable_multiprocess_wal: false,
             enable_without_rowid: false,
+            enable_sync_encryption: false,
         }
     }
 
@@ -192,11 +217,15 @@ impl Builder {
         self
     }
 
-    /// Enable the experimental `generated_columns` engine feature for the
-    /// synced database. Mirrors the local
-    /// [`crate::Builder::experimental_generated_columns`].
-    pub fn experimental_generated_columns(mut self, enable: bool) -> Self {
-        self.enable_generated_columns = enable;
+    /// Enable the experimental `autovacuum` engine feature for the synced database.
+    /// Mirrors the local [`crate::Builder::experimental_autovacuum`].
+    pub fn experimental_autovacuum(mut self, enable: bool) -> Self {
+        self.enable_autovacuum = enable;
+        self
+    }
+
+    /// Kept for backwards compatibility. Generated columns are now always enabled.
+    pub fn experimental_generated_columns(self, _enable: bool) -> Self {
         self
     }
 
@@ -213,6 +242,13 @@ impl Builder {
     /// [`crate::Builder::experimental_without_rowid`].
     pub fn experimental_without_rowid(mut self, enable: bool) -> Self {
         self.enable_without_rowid = enable;
+        self
+    }
+
+    /// Opt in to experimental local encryption for synced replicas.
+    /// Required when a local encryption key is configured, including offline reopen.
+    pub fn experimental_sync_encryption(mut self, enable: bool) -> Self {
+        self.enable_sync_encryption = enable;
         self
     }
 
@@ -275,7 +311,7 @@ impl Builder {
     }
 
     /// Set encryption key (base64-encoded) and cipher for the Turso Cloud database.
-    /// The cipher is used to calculate the correct reserved_bytes for the database.
+    /// Both credentials are sent on encrypted sync requests.
     pub fn with_remote_encryption(
         mut self,
         base64_key: impl Into<String>,
@@ -286,10 +322,31 @@ impl Builder {
         self
     }
 
+    /// Configure a single cipher and independent local (hex) and cloud (base64) keys.
+    /// The cloud key may be omitted when reopening an initialized replica offline.
+    pub fn with_encryption(
+        mut self,
+        cipher: RemoteEncryptionCipher,
+        local_key: Option<String>,
+        cloud_key: Option<String>,
+    ) -> Self {
+        self.remote_encryption_cipher = Some(cipher);
+        self.local_encryption_key = local_key;
+        self.remote_encryption_key = cloud_key;
+        self
+    }
+
+    /// Encrypt local database and sync files with this hex-encoded key.
+    /// Uses the same cipher selected by `with_remote_encryption`.
+    /// Requires `experimental_sync_encryption(true)`.
+    pub fn with_local_encryption_key(mut self, hex_key: impl Into<String>) -> Self {
+        self.local_encryption_key = Some(hex_key.into());
+        self
+    }
+
     /// Set encryption key (base64-encoded) for the Turso Cloud database.
-    /// The key will be sent as x-turso-encryption-key header with sync HTTP requests.
-    /// Note: For deferred sync (no initial bootstrap), use with_remote_encryption() instead
-    /// to also specify the cipher for correct reserved_bytes calculation.
+    /// A cipher must also be configured before `build`; use `with_remote_encryption`
+    /// to set both. Key-only encrypted sync configurations are rejected.
     pub fn with_remote_encryption_key(mut self, base64_key: impl Into<String>) -> Self {
         self.remote_encryption_key = Some(base64_key.into());
         self
@@ -306,6 +363,22 @@ impl Builder {
         self
     }
 
+    /// Split the initial bootstrap download into `/pull-updates` requests of
+    /// at least `bytes` each. By default the bootstrap is one request. Has no
+    /// effect with the query partial-sync bootstrap strategy.
+    pub fn with_pull_bytes_threshold(mut self, bytes: usize) -> Self {
+        self.pull_bytes_threshold = Some(bytes);
+        self
+    }
+
+    /// Maximum number of bootstrap chunk requests in flight at once when the
+    /// bootstrap is split with [`Builder::with_pull_bytes_threshold`].
+    /// Defaults to 1. With 0, [`Builder::build`] returns an error.
+    pub fn with_pull_parallel_requests(mut self, requests: usize) -> Self {
+        self.pull_parallel_requests = Some(requests);
+        self
+    }
+
     /// Compose the `experimental_features` comma-separated string consumed by
     /// [`turso_sdk_kit::rsapi::TursoDatabaseConfig`] (and ultimately
     /// `turso_core::DatabaseOpts::with_experimental_feature`) from the boolean
@@ -313,6 +386,9 @@ impl Builder {
     /// feature tokens must match the names parsed by the core.
     fn experimental_features_string(&self) -> Option<String> {
         let mut features: Vec<&str> = Vec::new();
+        if self.enable_sync_encryption {
+            features.push("sync_encryption");
+        }
         if self.enable_attach {
             features.push("attach");
         }
@@ -328,8 +404,8 @@ impl Builder {
         if self.enable_vacuum {
             features.push("vacuum");
         }
-        if self.enable_generated_columns {
-            features.push("generated_columns");
+        if self.enable_autovacuum {
+            features.push("autovacuum");
         }
         if self.enable_multiprocess_wal {
             features.push("multiprocess_wal");
@@ -346,17 +422,35 @@ impl Builder {
 
     // Build the synced database object, initialize and open it.
     pub async fn build(self) -> Result<Database> {
+        if self.pull_parallel_requests == Some(0) {
+            return Err(Error::Misuse(
+                "pull_parallel_requests must be at least 1".to_string(),
+            ));
+        }
+
         // Compose the experimental_features string from the boolean flags
         // exposed on this Builder.
         let experimental_features = self.experimental_features_string();
-
+        let local_encryption = self
+            .local_encryption_key
+            .as_ref()
+            .map(|key| {
+                let cipher = self.remote_encryption_cipher.ok_or_else(|| {
+                    Error::Error("local sync encryption requires a shared cipher".into())
+                })?;
+                Ok::<_, Error>(turso_core::EncryptionOpts {
+                    cipher: cipher.cipher_name().into(),
+                    hexkey: key.clone(),
+                })
+            })
+            .transpose()?;
         // Build core database config for the embedded engine.
         let db_config = turso_sdk_kit::rsapi::TursoDatabaseConfig {
             path: self.path.clone(),
             experimental_features,
             // IMPORTANT: async IO must be turned on to delegate IO to this layer.
             async_io: true,
-            encryption: None,
+            encryption: local_encryption,
             vfs: IoBackend::Default,
             io: None,
             db_file: None,
@@ -377,6 +471,9 @@ impl Builder {
 
         // Build sync engine config.
         let sync_config = turso_sync_sdk_kit::rsapi::TursoDatabaseSyncConfig {
+            cipher: self
+                .remote_encryption_cipher
+                .map(|cipher| cipher.cipher_name().to_string()),
             path: self.path.clone(),
             remote_url: url.clone(),
             client_name: self
@@ -391,8 +488,10 @@ impl Builder {
             partial_sync_opts: self.partial_sync_config_experimental.clone(),
             remote_encryption_key: self.remote_encryption_key.clone(),
             push_operations_threshold: None,
-            pull_bytes_threshold: None,
+            pull_bytes_threshold: self.pull_bytes_threshold,
+            pull_parallel_requests: self.pull_parallel_requests,
             logical_mvcc_pull: self.logical_mvcc_pull,
+            busy_timeout_ms: None,
         };
 
         // Create sync wrapper.
@@ -401,7 +500,7 @@ impl Builder {
                 .map_err(Error::from)?;
 
         // IO worker will process SyncEngine IO queue on a dedicated tokio thread.
-        let io_worker = IoWorker::spawn(sync.clone(), url, self.auth_token.clone());
+        let io_worker = IoWorker::spawn(sync.clone(), url, self.auth_token.clone()).await?;
 
         // Create (bootstrap + open) database in one go.
         let op = sync.create();
@@ -410,20 +509,28 @@ impl Builder {
         Ok(Database {
             sync,
             io: io_worker,
+            operation_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 }
 
-// Synced Database handle.
+/// Synced database handle.
+///
+/// Sync operations on one database run one at a time: a call made while
+/// another is in progress waits its turn. `pull` holds that turn for the
+/// whole wait, so with a long-poll timeout a queued operation can wait up
+/// to that timeout.
 #[derive(Clone)]
 pub struct Database {
     sync: Arc<turso_sync_sdk_kit::rsapi::TursoDatabaseSync<Bytes>>,
     io: Arc<IoWorker>,
+    operation_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Database {
     // Push local changes to the remote.
     pub async fn push(&self) -> Result<()> {
+        let _operation = self.operation_lock.lock().await;
         let op = self.sync.push_changes();
         drive_operation(op, self.io.clone()).await?;
         Ok(())
@@ -431,6 +538,47 @@ impl Database {
 
     // Pull remote changes; returns true if any changes were applied.
     pub async fn pull(&self) -> Result<bool> {
+        for attempt in 0..SYNC_BUSY_MAX_ATTEMPTS {
+            // Applying changes fails with Busy while a user connection is writing. The failed
+            // apply consumed the downloaded changes, so the retry downloads them again; the
+            // revision was not advanced, so the server answers at once.
+            let result = {
+                let _operation = self.operation_lock.lock().await;
+                self.pull_once().await
+            };
+            match result {
+                Err(error)
+                    if is_sync_busy_error(&error) && attempt + 1 < SYNC_BUSY_MAX_ATTEMPTS =>
+                {
+                    tokio::time::sleep(SYNC_BUSY_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
+        unreachable!("the last attempt returns its result")
+    }
+
+    // Force WAL checkpoint for the main database.
+    pub async fn checkpoint(&self) -> Result<()> {
+        for attempt in 0..SYNC_BUSY_MAX_ATTEMPTS {
+            let result = {
+                let _operation = self.operation_lock.lock().await;
+                drive_operation(self.sync.checkpoint(), self.io.clone()).await
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if is_sync_busy_error(&error) && attempt + 1 < SYNC_BUSY_MAX_ATTEMPTS =>
+                {
+                    tokio::time::sleep(SYNC_BUSY_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    async fn pull_once(&self) -> Result<bool> {
         // First, wait for changes...
         let op = self.sync.wait_changes();
         let result = drive_operation_result(op, self.io.clone()).await?;
@@ -453,26 +601,9 @@ impl Database {
         Ok(has_changes)
     }
 
-    // Force WAL checkpoint for the main database.
-    pub async fn checkpoint(&self) -> Result<()> {
-        for attempt in 0..CHECKPOINT_BUSY_MAX_ATTEMPTS {
-            let op = self.sync.checkpoint();
-            let result = drive_operation(op, self.io.clone()).await;
-            match result {
-                Ok(()) => return Ok(()),
-                Err(error)
-                    if is_sync_busy_error(&error) && attempt + 1 < CHECKPOINT_BUSY_MAX_ATTEMPTS =>
-                {
-                    tokio::time::sleep(CHECKPOINT_BUSY_RETRY_DELAY).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
     // Retrieve sync statistics for the database.
     pub async fn stats(&self) -> Result<DatabaseSyncStats> {
+        let _operation = self.operation_lock.lock().await;
         let op = self.sync.stats();
         let result = drive_operation_result(op, self.io.clone()).await?;
         match result {
@@ -487,6 +618,7 @@ impl Database {
 
     // Create a SQL connection to the synced database.
     pub async fn connect(&self) -> Result<Connection> {
+        let _operation = self.operation_lock.lock().await;
         let op = self.sync.connect();
         let result = drive_operation_result(op, self.io.clone()).await?;
         match result {
@@ -530,11 +662,7 @@ async fn drive_operation_result(
 }
 
 fn is_sync_busy_error(error: &Error) -> bool {
-    match error {
-        Error::Busy(_) => true,
-        Error::Error(message) => message.contains("Database is busy"),
-        _ => false,
-    }
+    matches!(error, Error::Busy(_))
 }
 
 // Custom Future that integrates with TursoDatabaseAsyncOperation and our IO worker.
@@ -569,15 +697,7 @@ impl Future for AsyncOpFuture {
         // Try to resume the operation.
         match op.resume() {
             Ok(turso_sdk_kit::rsapi::TursoStatusCode::Done) => {
-                // Try to take the result (may be None).
-                let result = op.take_result().map(Some).or_else(|err| match err {
-                    turso_sdk_kit::rsapi::TursoError::Misuse(msg)
-                        if msg.contains("operation has no result") =>
-                    {
-                        Ok(None)
-                    }
-                    other => Err(Error::from(other)),
-                })?;
+                let result = op.take_result();
                 // Drop the op and complete.
                 this.op.take();
                 Poll::Ready(Ok(result))
@@ -675,12 +795,13 @@ struct IoWorker {
 }
 
 impl IoWorker {
-    fn spawn(
+    async fn spawn(
         sync: Arc<turso_sync_sdk_kit::rsapi::TursoDatabaseSync<Bytes>>,
         base_url: Option<String>,
         auth_token: Option<AuthTokenFn>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>> {
         let (tx, rx) = mpsc::unbounded_channel::<()>();
+        let (ready_tx, ready_rx) = oneshot::channel();
         let wakers = Arc::new(Mutex::new(Vec::new()));
         let weak_sync = Arc::downgrade(&sync);
 
@@ -694,18 +815,47 @@ impl IoWorker {
         std::thread::Builder::new()
             .name("turso-sync-io".to_string())
             .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
+                let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .expect("failed to build IO runtime");
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(Error::Error(format!(
+                            "failed to build IO runtime: {err}"
+                        ))));
+                        return;
+                    }
+                };
 
                 rt.block_on(async move {
-                    IoWorker::run_loop(weak_sync, base_url, auth_token, rx, wakers).await
+                    let tls = match sync_tls_config() {
+                        Ok(tls) => tls,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(Error::Error(format!(
+                                "failed to load native root CA certificates: {err}"
+                            ))));
+                            return;
+                        }
+                    };
+                    let https = HttpsConnector::<HttpConnector>::builder()
+                        .with_tls_config(tls)
+                        .https_or_http()
+                        .enable_http1()
+                        .build();
+                    let client = Client::builder(TokioExecutor::new()).build(https);
+                    if ready_tx.send(Ok(())).is_ok() {
+                        IoWorker::run_loop(weak_sync, base_url, auth_token, rx, wakers, client)
+                            .await;
+                    }
                 });
             })
-            .expect("failed to spawn IO worker thread");
+            .map_err(|err| Error::Error(format!("failed to spawn IO worker thread: {err}")))?;
 
-        worker
+        ready_rx
+            .await
+            .map_err(|err| Error::Error(format!("IO worker stopped during startup: {err}")))??;
+        Ok(worker)
     }
 
     // Register a waker to be awakened upon IO progress.
@@ -736,19 +886,9 @@ impl IoWorker {
         auth_token: Option<AuthTokenFn>,
         mut rx: mpsc::UnboundedReceiver<()>,
         wakers: Arc<Mutex<Vec<Waker>>>,
+        client: Client<HttpsConnector<HttpConnector>, ChunkedBody>,
     ) {
-        // Create HTTPS-capable Hyper client.
-        let mut http_connector = HttpConnector::new();
-        http_connector.enforce_http(false);
-        let https: HttpsConnector<HttpConnector> = HttpsConnector::<HttpConnector>::builder()
-            .with_native_roots()
-            .expect("failed to load native root CA certificates")
-            .https_or_http()
-            .enable_http1()
-            .build();
-        let client: Client<HttpsConnector<HttpConnector>, ChunkedBody> =
-            Client::builder(TokioExecutor::new()).build::<_, ChunkedBody>(https);
-
+        let open_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         while rx.recv().await.is_some() {
             let Some(sync) = sync.upgrade() else {
                 break;
@@ -759,7 +899,12 @@ impl IoWorker {
                 let item = sync.take_io_item();
                 let Some(item) = item else {
                     sync.step_io_callbacks();
-                    IoWorker::notify_progress(&wakers);
+                    // An open HTTP request wakes the waiting futures itself
+                    // when it has progress. Waking them here as well would
+                    // make them poll and kick this loop without pause.
+                    if open_requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        IoWorker::notify_progress(&wakers);
+                    }
                     break;
                 };
 
@@ -776,20 +921,33 @@ impl IoWorker {
                         body,
                         headers,
                     } => {
-                        IoWorker::process_http(
-                            &sync,
-                            base_url.as_deref(),
-                            auth_token.as_ref(),
-                            &wakers,
-                            &client,
-                            url.as_deref(),
-                            &method,
-                            &path,
-                            body.map(Bytes::from),
-                            &headers,
-                            completion,
-                        )
-                        .await;
+                        // Each request streams its body on its own task, so
+                        // requests the engine issues together run in parallel.
+                        let sync = sync.clone();
+                        let base_url = base_url.clone();
+                        let auth_token = auth_token.clone();
+                        let wakers = wakers.clone();
+                        let client = client.clone();
+                        let open_requests = open_requests.clone();
+                        open_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            IoWorker::process_http(
+                                &sync,
+                                base_url.as_deref(),
+                                auth_token.as_ref(),
+                                &wakers,
+                                &client,
+                                url.as_deref(),
+                                &method,
+                                &path,
+                                body.map(Bytes::from),
+                                &headers,
+                                completion,
+                            )
+                            .await;
+                            open_requests.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            IoWorker::notify_progress(&wakers);
+                        });
                     }
                     turso_sync_sdk_kit::sync_engine_io::SyncEngineIoRequest::FullRead { path } => {
                         IoWorker::process_full_read(&path, completion, &sync).await;
@@ -814,7 +972,7 @@ impl IoWorker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn process_http(
         sync: &turso_sync_sdk_kit::rsapi::TursoDatabaseSync<Bytes>,
         base_url: Option<&str>,
@@ -973,6 +1131,71 @@ impl IoWorker {
     }
 }
 
+fn sync_tls_config() -> std::io::Result<rustls::ClientConfig> {
+    use hyper_rustls::ConfigBuilderExt;
+
+    let native = tls_client_builder()?.with_native_roots();
+    #[cfg(target_os = "android")]
+    if native.is_err()
+        && std::env::var_os("SSL_CERT_FILE").is_none()
+        && std::env::var_os("SSL_CERT_DIR").is_none()
+    {
+        let apex = std::path::Path::new("/apex/com.android.conscrypt/cacerts");
+        let system = std::path::Path::new("/system/etc/security/cacerts");
+        let has_apex_certs = apex
+            .read_dir()
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+        return android_tls_config(if has_apex_certs { apex } else { system });
+    }
+
+    Ok(native?.with_no_client_auth())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_tls_config(cert_dir: &std::path::Path) -> std::io::Result<rustls::ClientConfig> {
+    let loaded = rustls_native_certs::load_certs_from_paths(None, Some(cert_dir));
+    if !loaded.errors.is_empty() {
+        tracing::warn!(errors = ?loaded.errors, "Android root CA certificate loading errors");
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(loaded.certs);
+    if roots.is_empty() {
+        return Err(std::io::Error::new(
+            ErrorKind::NotFound,
+            format!(
+                "no valid root CA certificates in {} (errors: {:?})",
+                cert_dir.display(),
+                loaded.errors
+            ),
+        ));
+    }
+    Ok(tls_client_builder()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// Starts a TLS client config with an explicit crypto provider. Without one,
+/// rustls panics when it finds zero or more than one provider in the build.
+fn tls_client_builder(
+) -> std::io::Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>> {
+    rustls::ClientConfig::builder_with_provider(tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)
+}
+
+/// Returns the process-level crypto provider if the application installed
+/// one, else the provider that the `tls-*` features select.
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return provider.clone();
+    }
+    #[cfg(feature = "tls-aws-lc")]
+    return Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    #[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc")))]
+    return Arc::new(rustls::crypto::ring::default_provider());
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::{anyhow, Context, Result};
@@ -981,6 +1204,7 @@ mod tests {
     use serde_json::json;
     use std::{
         env,
+        path::{Path, PathBuf},
         process::{Child, Command, Stdio},
         thread::sleep,
         time::{Duration, Instant},
@@ -993,6 +1217,238 @@ mod tests {
 
     const ADMIN_URL: &str = "http://localhost:8081";
     const USER_URL: &str = "http://localhost:8080";
+
+    #[tokio::test]
+    async fn local_encryption_requires_a_shared_cipher_before_io() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("missing-cipher.db");
+        let result = super::Builder::new_remote(path.to_str().unwrap())
+            .experimental_sync_encryption(true)
+            .with_local_encryption_key("16".repeat(32))
+            .build()
+            .await;
+        assert!(
+            matches!(result, Err(crate::Error::Error(message)) if message.contains("requires a shared cipher"))
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn missing_native_roots_returns_build_error() {
+        const CHILD: &str = "TURSO_TEST_MISSING_NATIVE_ROOTS";
+        if env::var_os(CHILD).is_none() {
+            let dir = TempDir::new().unwrap();
+            let cert_file = dir.path().join("empty.pem");
+            std::fs::write(&cert_file, "").unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sync::tests::missing_native_roots_returns_build_error",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SSL_CERT_FILE", cert_file)
+                .env("SSL_CERT_DIR", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("local.db");
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::sync::Builder::new_remote(path.to_str().unwrap())
+                    .with_remote_url("https://localhost:1")
+                    .bootstrap_if_empty(false)
+                    .build(),
+            )
+            .await
+            .expect("build must return a certificate error instead of hanging");
+            let Err(err) = result else {
+                panic!("build must reject an empty root certificate store");
+            };
+            assert!(
+                err.to_string()
+                    .contains("failed to load native root CA certificates"),
+                "unexpected error: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn native_tls_preserves_certificate_overrides() {
+        const CHILD: &str = "TURSO_TEST_CERTIFICATE_OVERRIDE";
+        if env::var_os(CHILD).is_none() {
+            for mode in ["file", "directory", "untrusted"] {
+                let dir = TempDir::new().unwrap();
+                let cert = if mode == "untrusted" {
+                    include_str!("../tests/fixtures/tls/untrusted-ca.pem")
+                } else {
+                    include_str!("../tests/fixtures/tls/ca.pem")
+                };
+                let cert_file = dir.path().join("ca.pem");
+                std::fs::write(&cert_file, cert).unwrap();
+                let mut child = Command::new(env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "sync::tests::native_tls_preserves_certificate_overrides",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, mode)
+                    .env_remove("SSL_CERT_FILE")
+                    .env_remove("SSL_CERT_DIR");
+                if mode == "directory" {
+                    child.env("SSL_CERT_DIR", dir.path());
+                } else {
+                    child.env("SSL_CERT_FILE", cert_file);
+                }
+                assert!(child.status().unwrap().success(), "override mode: {mode}");
+            }
+            return;
+        }
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let tls = super::sync_tls_config().unwrap();
+            let result = test_https_request(tls.clone(), "localhost").await;
+            if env::var(CHILD).unwrap() == "untrusted" {
+                assert!(result.is_err(), "an untrusted server must be rejected");
+            } else {
+                assert_eq!(result.unwrap(), hyper::StatusCode::OK);
+                assert!(test_https_request(tls, "127.0.0.1").await.is_err());
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn android_tls_verifies_certificates() {
+        let dir = TempDir::new().unwrap();
+        let cert_file = dir.path().join("ca.pem");
+        assert!(super::android_tls_config(dir.path()).is_err());
+        std::fs::write(&cert_file, "not a certificate").unwrap();
+        assert!(super::android_tls_config(dir.path()).is_err());
+        std::fs::write(&cert_file, include_str!("../tests/fixtures/tls/ca.pem")).unwrap();
+        let tls = super::android_tls_config(dir.path()).unwrap();
+        assert_eq!(
+            test_https_request(tls.clone(), "localhost").await.unwrap(),
+            hyper::StatusCode::OK
+        );
+        assert!(test_https_request(tls, "127.0.0.1").await.is_err());
+        std::fs::write(
+            &cert_file,
+            include_str!("../tests/fixtures/tls/untrusted-ca.pem"),
+        )
+        .unwrap();
+        let tls = super::android_tls_config(dir.path()).unwrap();
+        assert!(test_https_request(tls, "localhost").await.is_err());
+    }
+
+    // A server that follows client order, as rustls does, picks the first
+    // group that both sides support. Classical X25519 first would let a
+    // passive attacker record traffic and decrypt it later.
+    #[cfg(feature = "tls-aws-lc")]
+    #[test]
+    fn sync_tls_offers_post_quantum_key_exchange_first() {
+        let config = super::tls_client_builder()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            std::sync::Arc::new(config),
+            "localhost".try_into().unwrap(),
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut hello.as_slice()).unwrap();
+        let accepted = acceptor
+            .accept()
+            .map_err(|(err, _)| err)
+            .unwrap()
+            .expect("the client must send a whole ClientHello");
+        let groups = accepted.client_hello().named_groups().unwrap();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+    }
+
+    #[cfg(target_os = "android")]
+    #[tokio::test]
+    async fn sync_build_uses_android_system_roots() {
+        assert!(env::var_os("SSL_CERT_FILE").is_none());
+        assert!(env::var_os("SSL_CERT_DIR").is_none());
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("local.db");
+        let db = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::sync::Builder::new_remote(path.to_str().unwrap())
+                .with_remote_url("https://localhost:1")
+                .bootstrap_if_empty(false)
+                .build(),
+        )
+        .await
+        .expect("Android sync build must not hang")
+        .expect("Android system certificates must load without environment overrides");
+        let conn = db.connect().await.unwrap();
+        conn.execute("CREATE TABLE t(x)", ()).await.unwrap();
+    }
+
+    async fn test_https_request(
+        tls: rustls::ClientConfig,
+        host: &str,
+    ) -> std::result::Result<hyper::StatusCode, hyper_util::client::legacy::Error> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cert =
+            CertificateDer::from_pem_slice(include_bytes!("../tests/fixtures/tls/localhost.pem"))
+                .unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(include_bytes!("../tests/fixtures/tls/localhost.key"))
+                .unwrap();
+        let server_tls = rustls::ServerConfig::builder_with_provider(super::tls_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build(https);
+        let request = hyper::Request::get(format!("https://{host}:{port}/"))
+            .body(super::ChunkedBody::new(bytes::Bytes::new()))
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), client.request(request))
+            .await
+            .expect("loopback HTTPS request must finish")
+            .map(|response| response.status());
+        server.abort();
+        result
+    }
 
     fn random_str() -> String {
         rand::rng()
@@ -1061,9 +1517,30 @@ mod tests {
     fn experimental_features_string_composition() {
         use crate::sync::Builder;
 
+        assert_eq!(
+            Builder::new_remote(":memory:")
+                .experimental_sync_encryption(true)
+                .experimental_features_string()
+                .as_deref(),
+            Some("sync_encryption")
+        );
+        assert!(Builder::new_remote(":memory:")
+            .experimental_sync_encryption(true)
+            .experimental_sync_encryption(false)
+            .experimental_features_string()
+            .is_none());
+
         // No features enabled -> no experimental_features string at all.
         assert_eq!(
             Builder::new_remote(":memory:").experimental_features_string(),
+            None
+        );
+
+        // Generated columns are always enabled, so the method adds nothing.
+        assert_eq!(
+            Builder::new_remote(":memory:")
+                .experimental_generated_columns(true)
+                .experimental_features_string(),
             None
         );
 
@@ -1085,13 +1562,13 @@ mod tests {
                 .experimental_index_method(true)
                 .experimental_materialized_views(true)
                 .experimental_vacuum(true)
-                .experimental_generated_columns(true)
+                .experimental_autovacuum(true)
                 .experimental_multiprocess_wal(true)
                 .experimental_without_rowid(true)
                 .experimental_features_string()
                 .as_deref(),
             Some(
-                "attach,custom_types,index_method,views,vacuum,generated_columns,multiprocess_wal,without_rowid"
+                "attach,custom_types,index_method,views,vacuum,autovacuum,multiprocess_wal,without_rowid"
             )
         );
     }
@@ -1142,6 +1619,11 @@ mod tests {
 
     impl TursoServer {
         pub async fn new() -> Result<Self> {
+            Self::new_with_ports(std::iter::repeat_with(random_port)).await
+        }
+
+        /// Like `new`, but a local server tries the ports from `ports` in order.
+        async fn new_with_ports(ports: impl Iterator<Item = u16>) -> Result<Self> {
             let client = Client::new();
 
             if env::var("LOCAL_SYNC_SERVER").is_err() {
@@ -1188,6 +1670,15 @@ mod tests {
                     .is_ok()
                     .then(|| TempDir::new().context("failed to create --sync-dir tempdir"))
                     .transpose()?;
+                let dir_mode = sync_dir.is_some();
+                // In single-database mode the server opens a file in a tempdir
+                // instead of :memory:, so that the database path it reports
+                // tells this server apart from servers of other tests.
+                let data_dir = match sync_dir {
+                    Some(dir) => dir,
+                    None => TempDir::new().context("failed to create sync database tempdir")?,
+                };
+                let data_dir_path = data_dir.path().canonicalize()?;
 
                 // The random port can be unusable: Windows runners reserve
                 // large chunks of 10_000..=65_535 for Hyper-V (bind fails with
@@ -1198,13 +1689,16 @@ mod tests {
                 // fresh port instead.
                 const SPAWN_ATTEMPTS: u32 = 10;
                 const READY_TIMEOUT: Duration = Duration::from_secs(60);
-                for attempt in 1..=SPAWN_ATTEMPTS {
-                    let port: u16 = rand::rng().random_range(10_000..=65_535);
-
+                for (attempt, port) in (1..=SPAWN_ATTEMPTS).zip(ports) {
                     let mut args = vec!["--sync-server".to_string(), format!("0.0.0.0:{port}")];
-                    if let Some(dir) = &sync_dir {
+                    if dir_mode {
                         args.push("--sync-dir".to_string());
-                        args.push(dir.path().to_string_lossy().into_owned());
+                        args.push(data_dir.path().to_string_lossy().into_owned());
+                    } else {
+                        // One file per port: a child of an earlier attempt
+                        // can still hold its file open.
+                        let db_path = data_dir.path().join(format!("{port}.db"));
+                        args.push(db_path.to_string_lossy().into_owned());
                     }
 
                     // IMPORTANT: do not use Stdio::piped() here. Nothing reads from
@@ -1225,21 +1719,37 @@ mod tests {
                     let started = Instant::now();
                     loop {
                         if client.get(&user_url).send().await.is_ok() {
-                            let db_prefix = if sync_dir.is_some() {
+                            let db_prefix = if dir_mode {
                                 format!("/db/{}", random_str().to_ascii_lowercase())
                             } else {
                                 String::new()
                             };
                             let db_url = format!("{user_url}{db_prefix}");
-                            return Ok(Self {
+                            let mut server = Self {
                                 user_url,
                                 db_url,
                                 host: String::new(),
                                 db_prefix,
                                 server: Some(child),
-                                _sync_dir_created_by_harness: sync_dir,
-                                client,
-                            });
+                                _sync_dir_created_by_harness: None,
+                                client: client.clone(),
+                            };
+                            // When a server of another test already listens on
+                            // the port, it answers the GET above and the child
+                            // fails to bind and exits. Accept the server only
+                            // if its database is in this harness's directory.
+                            match server.main_db_file().await {
+                                Ok(file) if file.starts_with(&data_dir_path) => {
+                                    server._sync_dir_created_by_harness = Some(data_dir);
+                                    return Ok(server);
+                                }
+                                other => eprintln!(
+                                    "port {port} is served by another sync server: {other:?} \
+                                     (attempt {attempt}/{SPAWN_ATTEMPTS})"
+                                ),
+                            }
+                            // Dropping the server kills the child.
+                            break;
                         }
                         match child
                             .try_wait()
@@ -1276,6 +1786,20 @@ mod tests {
 
         pub fn db_url(&self) -> &str {
             &self.db_url
+        }
+
+        /// Returns the canonical path of the file that holds the main
+        /// database of the server.
+        async fn main_db_file(&self) -> Result<PathBuf> {
+            let rows = self.db_sql("PRAGMA database_list").await?;
+            let file = rows
+                .iter()
+                .find_map(|row| match row.as_slice() {
+                    [_, Value::Text(name), Value::Text(file)] if name == "main" => Some(file),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow!("no main database in {rows:?}"))?;
+            Ok(Path::new(file).canonicalize()?)
         }
 
         pub async fn db_sql(&self, sql: &str) -> Result<Vec<Vec<Value>>> {
@@ -1336,12 +1860,192 @@ mod tests {
         }
     }
 
+    fn random_port() -> u16 {
+        rand::rng().random_range(10_000..=65_535)
+    }
+
     async fn all_rows(mut rows: Rows) -> Result<Vec<Vec<Value>>> {
         let mut result = Vec::new();
         while let Some(row) = rows.next().await? {
             result.push(row.values.into_iter().map(|x| x.into()).collect());
         }
         Ok(result)
+    }
+
+    #[test]
+    pub fn test_sync_concurrent_operations_do_not_deadlock() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = server_runtime.block_on(async {
+            let server = TursoServer::new().await.unwrap();
+            server.db_sql("CREATE TABLE t(x)").await.unwrap();
+            server
+        });
+        let db_url = server.db_url().to_string();
+
+        run_with_deadline(2, Duration::from_secs(30), || async move {
+            let db = crate::sync::Builder::new_remote(":memory:")
+                .with_remote_url(db_url)
+                .build()
+                .await
+                .unwrap();
+            let conn = db.connect().await.unwrap();
+            conn.execute("INSERT INTO t VALUES (1), (2), (3)", ())
+                .await
+                .unwrap();
+
+            let mut tasks = Vec::new();
+            for i in 0..16 {
+                let db = db.clone();
+                tasks.push(tokio::spawn(async move {
+                    match i % 4 {
+                        0 => db.push().await,
+                        1 => db.pull().await.map(|_| ()),
+                        2 => db.connect().await.map(|_| ()),
+                        _ => db.stats().await.map(|_| ()),
+                    }
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap().unwrap();
+            }
+        });
+
+        let rows = server_runtime
+            .block_on(server.db_sql("SELECT count(*) FROM t"))
+            .unwrap();
+        assert_eq!(rows, vec![vec![Value::Text("3".to_string())]]);
+    }
+
+    #[test]
+    pub fn test_sync_every_operation_started_during_push_fails_fast() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = server_runtime.block_on(async {
+            let server = TursoServer::new().await.unwrap();
+            server.db_sql("CREATE TABLE t(x)").await.unwrap();
+            server
+        });
+        let db_url = server.db_url().to_string();
+
+        run_with_deadline(1, Duration::from_secs(30), || async move {
+            let db = crate::sync::Builder::new_remote(":memory:")
+                .with_remote_url(db_url)
+                .build()
+                .await
+                .unwrap();
+
+            let push = db.sync.push_changes();
+            assert!(matches!(
+                push.resume().unwrap(),
+                turso_sdk_kit::rsapi::TursoStatusCode::Io
+            ));
+
+            for (name, op) in [
+                ("checkpoint", db.sync.checkpoint()),
+                ("wait_changes", db.sync.wait_changes()),
+                ("push_changes", db.sync.push_changes()),
+                ("connect", db.sync.connect()),
+                ("stats", db.sync.stats()),
+            ] {
+                let error = op.resume().err().unwrap_or_else(|| {
+                    panic!("{name} started while a push was in progress");
+                });
+                assert!(
+                    error
+                        .to_string()
+                        .contains("another sync operation is in progress"),
+                    "{name} failed with an unexpected error: {error}"
+                );
+            }
+
+            super::drive_operation(push, db.io.clone()).await.unwrap();
+            super::drive_operation_result(db.sync.connect(), db.io.clone())
+                .await
+                .unwrap();
+            super::drive_operation_result(db.sync.stats(), db.io.clone())
+                .await
+                .unwrap();
+            db.push().await.unwrap();
+        });
+    }
+
+    #[test]
+    pub fn test_sync_dropping_a_started_operation_releases_the_gate() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = server_runtime.block_on(async {
+            let server = TursoServer::new().await.unwrap();
+            server.db_sql("CREATE TABLE t(x)").await.unwrap();
+            server
+        });
+        let db_url = server.db_url().to_string();
+
+        run_with_deadline(1, Duration::from_secs(30), || async move {
+            let db = crate::sync::Builder::new_remote(":memory:")
+                .with_remote_url(db_url)
+                .build()
+                .await
+                .unwrap();
+
+            for op in [
+                db.sync.push_changes(),
+                db.sync.wait_changes(),
+                db.sync.checkpoint(),
+            ] {
+                let _ = op.resume();
+                drop(op);
+                db.push().await.unwrap();
+            }
+        });
+    }
+
+    #[tokio::test]
+    pub async fn test_sync_server_skips_a_port_served_by_another_server() {
+        let other = TursoServer::new().await.unwrap();
+        other.db_sql("CREATE TABLE t(x)").await.unwrap();
+        let other_port: u16 = other.user_url.rsplit(':').next().unwrap().parse().unwrap();
+
+        let ports = std::iter::once(other_port).chain(std::iter::repeat_with(random_port));
+        let server = TursoServer::new_with_ports(ports).await.unwrap();
+        assert_ne!(server.db_url(), other.db_url());
+        // The database of the new server is empty.
+        server.db_sql("CREATE TABLE t(x)").await.unwrap();
+    }
+
+    fn run_with_deadline<F, Fut>(worker_threads: usize, deadline: Duration, test: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(test());
+            let _ = done_tx.send(());
+        });
+        match done_rx.recv_timeout(deadline) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("sync operations deadlocked: test did not finish within {deadline:?}")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("test panicked on its runtime thread")
+            }
+        }
     }
 
     #[tokio::test]
@@ -1370,6 +2074,64 @@ mod tests {
                 vec![Value::Text("sync".to_string())],
             ]
         );
+    }
+
+    #[tokio::test]
+    pub async fn test_sync_bootstrap_parallel_chunks() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql("CREATE TABLE t(x INTEGER PRIMARY KEY, y BLOB)")
+            .await
+            .unwrap();
+        server
+            .db_sql("INSERT INTO t SELECT value, randomblob(1024) FROM generate_series(1, 200)")
+            .await
+            .unwrap();
+        // The token provider runs at the start of every HTTP request. It
+        // stays open for 20 ms and records how many calls were open together.
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let db = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url(server.db_url())
+            .with_pull_bytes_threshold(8192)
+            .with_pull_parallel_requests(4)
+            .with_auth_token_fn({
+                let open = open.clone();
+                let max_open = max_open.clone();
+                move || {
+                    let open = open.clone();
+                    let max_open = max_open.clone();
+                    async move {
+                        let now = open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        max_open.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok("token".to_string())
+                    }
+                }
+            })
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(max_open.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let conn = db.connect().await.unwrap();
+        let rows = conn
+            .query("SELECT COUNT(*), SUM(x), SUM(length(y)) FROM t", ())
+            .await
+            .unwrap();
+        let all = all_rows(rows).await.unwrap();
+        assert_eq!(
+            all,
+            vec![vec![
+                Value::Integer(200),
+                Value::Integer(20100),
+                Value::Integer(200 * 1024)
+            ]]
+        );
+        let rows = conn.query("PRAGMA integrity_check", ()).await.unwrap();
+        let all = all_rows(rows).await.unwrap();
+        assert_eq!(all, vec![vec![Value::Text("ok".to_string())]]);
     }
 
     #[tokio::test]
@@ -1848,7 +2610,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "flaky, see https://github.com/tursodatabase/turso/issues/7087"]
     pub async fn test_sync_parallel_writes_with_sync_ops() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
@@ -1946,12 +2707,24 @@ mod tests {
         // Sequential writes: 3 more large inserts
         for i in 0..after_cnt {
             let data = format!("sequential_{i}_{payload}");
-            conn.execute(
-                "INSERT INTO test_data (payload) VALUES (?)",
-                crate::params::Params::Positional(vec![Value::Text(data)]),
-            )
-            .await
-            .unwrap();
+            // A running pull or checkpoint makes inserts fail with Busy right away.
+            loop {
+                let result = conn
+                    .execute(
+                        "INSERT INTO test_data (payload) VALUES (?)",
+                        crate::params::Params::Positional(vec![Value::Text(data.clone())]),
+                    )
+                    .await;
+                match result {
+                    Err(crate::Error::Busy(_)) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    result => {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            }
         }
 
         // Signal sync task to stop and wait for it
@@ -2416,6 +3189,42 @@ mod tests {
         (url, captured, notify)
     }
 
+    #[tokio::test]
+    pub async fn test_sync_open_request_does_not_poll_in_a_loop() {
+        // The first request stays open for 500 ms in the token provider,
+        // then fails.
+        let build = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url("http://127.0.0.1:9")
+            .with_auth_token_fn(|| async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Err(crate::Error::Error("no token".to_string()))
+            })
+            .build();
+        let mut build = std::pin::pin!(build);
+        let mut polls = 0;
+        let result = std::future::poll_fn(|cx| {
+            polls += 1;
+            std::future::Future::poll(build.as_mut(), cx)
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(polls < 100, "build was polled {polls} times");
+    }
+
+    #[tokio::test]
+    pub async fn test_sync_zero_pull_parallel_requests_is_an_error() {
+        let result = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url("http://127.0.0.1:9")
+            .with_pull_parallel_requests(0)
+            .build()
+            .await;
+        let message = result.err().map(|e| e.to_string());
+        assert_eq!(
+            message.as_deref(),
+            Some("pull_parallel_requests must be at least 1")
+        );
+    }
+
     fn extract_bearer_token(headers: &[String]) -> Option<String> {
         let auth = headers
             .iter()
@@ -2555,5 +3364,360 @@ mod tests {
             tokens.len(),
             "tokens must be unique per request: {tokens:?}"
         );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    pub async fn test_sync_connect_and_stats_never_run_inside_apply_or_checkpoint() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let _ = tracing_subscriber::fmt::try_init();
+        let dir = TempDir::new().unwrap();
+        let server = TursoServer::new().await.unwrap();
+        server.db_sql("CREATE TABLE t(x BLOB)").await.unwrap();
+        let db = crate::sync::Builder::new_remote(dir.path().join("local.db").to_str().unwrap())
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        db.pull().await.unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let prober = tokio::spawn({
+            let db = db.clone();
+            let stop = stop.clone();
+            let errors = errors.clone();
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let connect =
+                        super::drive_operation_result(db.sync.connect(), db.io.clone()).await;
+                    record_error(&errors, "connect", connect);
+                    let stats = super::drive_operation_result(db.sync.stats(), db.io.clone()).await;
+                    record_error(&errors, "stats", stats);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+
+        let rounds = 4;
+        let rows_per_round = 1500;
+        for _ in 0..rounds {
+            server
+                .db_sql(&format!(
+                    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {rows_per_round}) \
+                     INSERT INTO t SELECT randomblob(1000) FROM c"
+                ))
+                .await
+                .unwrap();
+            record_error(&errors, "pull", retry_while_refused(|| db.pull()).await);
+            record_error(
+                &errors,
+                "checkpoint",
+                retry_while_refused(|| db.checkpoint()).await,
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        prober.await.unwrap();
+
+        db.pull().await.unwrap();
+        let conn = db.connect().await.unwrap();
+        let mut rows = conn.query("SELECT count(*) FROM t", ()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(
+            row.get_value(0).unwrap(),
+            Value::Integer(rounds * rows_per_round)
+        );
+
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "{}", summarize_errors(&errors));
+    }
+
+    fn record_error<T>(
+        errors: &std::sync::Mutex<Vec<String>>,
+        operation: &str,
+        result: crate::Result<T>,
+    ) {
+        if let Err(error) = result {
+            if !refused_because_another_operation_runs(&error) {
+                errors.lock().unwrap().push(format!("{operation}: {error}"));
+            }
+        }
+    }
+
+    async fn retry_while_refused<T, F, Fut>(mut operation: F) -> crate::Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = crate::Result<T>>,
+    {
+        for _ in 0..10_000 {
+            match operation().await {
+                Err(error) if refused_because_another_operation_runs(&error) => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                result => return result,
+            }
+        }
+        panic!("operation was refused for 10 seconds");
+    }
+
+    fn refused_because_another_operation_runs(error: &crate::Error) -> bool {
+        error
+            .to_string()
+            .contains("another sync operation is in progress")
+    }
+
+    fn summarize_errors(errors: &[String]) -> String {
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for error in errors {
+            *counts.entry(error).or_default() += 1;
+        }
+        counts
+            .iter()
+            .map(|(error, count)| format!("{count} x {error}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // A pull that starts while a user transaction is writing must wait for it, not fail
+    // with "database is busy".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    pub async fn test_sync_pull_waits_for_open_write_transaction() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let dir = TempDir::new().unwrap();
+        let server = TursoServer::new().await.unwrap();
+        server.db_sql("CREATE TABLE t(x)").await.unwrap();
+        let db = crate::sync::Builder::new_remote(dir.path().join("local.db").to_str().unwrap())
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        db.pull().await.unwrap();
+        let conn = db.connect().await.unwrap();
+        conn.execute("INSERT INTO t VALUES ('local')", ())
+            .await
+            .unwrap();
+        server
+            .db_sql("INSERT INTO t VALUES ('remote')")
+            .await
+            .unwrap();
+
+        conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+        conn.execute("INSERT INTO t VALUES ('in transaction')", ())
+            .await
+            .unwrap();
+        let pull = tokio::spawn({
+            let db = db.clone();
+            async move { db.pull().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        conn.execute("COMMIT", ()).await.unwrap();
+
+        assert!(pull.await.unwrap().unwrap());
+        let rows = all_rows(conn.query("SELECT x FROM t ORDER BY x", ()).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Text("in transaction".into())],
+                vec![Value::Text("local".into())],
+                vec![Value::Text("remote".into())],
+            ]
+        );
+    }
+
+    // Each task does what a web request would: open a connection, write a row, push.
+    // Only user statements may see Busy; sync operations must wait their turn instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    pub async fn test_sync_connect_write_push_per_task() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let dir = TempDir::new().unwrap();
+        let server = TursoServer::new().await.unwrap();
+        server.db_sql("CREATE TABLE t(id INTEGER)").await.unwrap();
+        let db = crate::sync::Builder::new_remote(dir.path().join("local.db").to_str().unwrap())
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        db.pull().await.unwrap();
+
+        const TASKS: i64 = 30;
+        let mut tasks = Vec::new();
+        for i in 0..TASKS {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let conn = db.connect().await.unwrap();
+                loop {
+                    match conn.execute("INSERT INTO t VALUES (?)", (i,)).await {
+                        Ok(_) => break,
+                        Err(e) if super::is_sync_busy_error(&e) => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(e) => panic!("insert failed: {e}"),
+                    }
+                }
+                db.push().await.unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let rows = server.db_sql("SELECT count(*) FROM t").await.unwrap();
+        assert_eq!(rows, vec![vec![Value::Text(TASKS.to_string())]]);
+    }
+
+    // Sync calls are cancelled at random points (tokio::time::timeout), as a server would
+    // do with per-request deadlines, while local and remote writes happen concurrently.
+    // Afterwards every row must exist exactly once on both sides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    pub async fn test_sync_cancelled_operations_lose_no_rows() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let _ = tracing_subscriber::fmt::try_init();
+        let dir = TempDir::new().unwrap();
+        let server = Arc::new(TursoServer::new().await.unwrap());
+        server
+            .db_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, origin TEXT)")
+            .await
+            .unwrap();
+        let db = crate::sync::Builder::new_remote(dir.path().join("local.db").to_str().unwrap())
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        db.pull().await.unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = |errors: &Arc<Mutex<Vec<String>>>, what: &str, r: crate::Result<()>| {
+            if let Err(e) = r {
+                errors.lock().unwrap().push(format!("{what}: {e}"));
+            }
+        };
+
+        const LOCAL_ROWS: i64 = 200;
+        const REMOTE_ROWS: i64 = 50;
+
+        let local_writer = tokio::spawn({
+            let db = db.clone();
+            let errors = errors.clone();
+            async move {
+                let conn = db.connect().await.unwrap();
+                for i in 0..LOCAL_ROWS {
+                    let started = Instant::now();
+                    loop {
+                        match conn
+                            .execute("INSERT INTO t VALUES (?, 'local')", (i,))
+                            .await
+                        {
+                            Ok(_) => break,
+                            Err(e)
+                                if super::is_sync_busy_error(&e)
+                                    && started.elapsed() < Duration::from_secs(5) =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            Err(e) => panic!("local insert failed: {e}"),
+                        }
+                    }
+                    if i % 3 == 0 {
+                        let ms = rand::rng().random_range(0..8);
+                        if let Ok(r) =
+                            tokio::time::timeout(Duration::from_millis(ms), db.push()).await
+                        {
+                            record(&errors, "push", r);
+                        }
+                    }
+                }
+            }
+        });
+
+        let remote_writer = tokio::spawn({
+            let server = server.clone();
+            async move {
+                for j in 0..REMOTE_ROWS {
+                    server
+                        .db_sql(&format!(
+                            "INSERT INTO t VALUES ({}, 'remote')",
+                            1_000_000 + j
+                        ))
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        });
+
+        let puller = tokio::spawn({
+            let db = db.clone();
+            let stop = stop.clone();
+            let errors = errors.clone();
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let ms = rand::rng().random_range(0..8);
+                    if let Ok(r) = tokio::time::timeout(Duration::from_millis(ms), db.pull()).await
+                    {
+                        record(&errors, "pull", r.map(|_| ()));
+                    }
+                    let ms = rand::rng().random_range(0..8);
+                    if let Ok(r) =
+                        tokio::time::timeout(Duration::from_millis(ms), db.checkpoint()).await
+                    {
+                        record(&errors, "checkpoint", r);
+                    }
+                }
+            }
+        });
+
+        local_writer.await.unwrap();
+        remote_writer.await.unwrap();
+        stop.store(true, Ordering::Relaxed);
+        puller.await.unwrap();
+
+        db.push().await.unwrap();
+        db.pull().await.unwrap();
+
+        let conn = db.connect().await.unwrap();
+        let local = all_rows(
+            conn.query(
+                "SELECT origin, count(*) FROM t GROUP BY origin ORDER BY origin",
+                (),
+            )
+            .await
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let integrity = all_rows(conn.query("PRAGMA integrity_check", ()).await.unwrap())
+            .await
+            .unwrap();
+        let remote = server
+            .db_sql("SELECT origin, count(*) FROM t GROUP BY origin ORDER BY origin")
+            .await
+            .unwrap();
+        let expected = vec![
+            vec![Value::Text("local".into()), Value::Integer(LOCAL_ROWS)],
+            vec![Value::Text("remote".into()), Value::Integer(REMOTE_ROWS)],
+        ];
+        let errors = errors.lock().unwrap();
+        eprintln!("non-timeout errors:\n{}", summarize_errors(&errors));
+        assert_eq!(integrity, vec![vec![Value::Text("ok".into())]]);
+        assert_eq!(local, expected, "local rows");
+        assert_eq!(
+            remote,
+            vec![
+                vec![
+                    Value::Text("local".into()),
+                    Value::Text(LOCAL_ROWS.to_string())
+                ],
+                vec![
+                    Value::Text("remote".into()),
+                    Value::Text(REMOTE_ROWS.to_string())
+                ],
+            ],
+            "remote rows"
+        );
+        assert!(errors.is_empty(), "{}", summarize_errors(&errors));
     }
 }

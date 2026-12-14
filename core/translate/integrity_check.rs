@@ -1,25 +1,28 @@
 use crate::alloc::Arc;
+use crate::ast::{self, TableInternalId};
+use crate::namespace::NamespaceRef;
 use crate::schema::Column;
-use crate::translate::expr::emit_table_column;
-use crate::vdbe::affinity::Affinity;
+use crate::translate::collate::CollationSeq;
+use crate::translate::expr::{emit_stored_column, emit_table_column};
 use crate::vdbe::builder::SelfTableContext;
 use crate::{
-    schema::{BTreeTable, GeneratedType, Index, Schema, Table, EXPR_INDEX_SENTINEL},
+    schema::{BTreeTable, Index, Schema, Table},
     translate::{
         emitter::Resolver,
         expr::{
-            bind_and_rewrite_expr, translate_condition_expr, translate_expr_no_constant_opt,
-            BindingBehavior, ConditionMetadata, NoConstantOptReason,
+            bound_to_table, translate_check_constraint_jumps, translate_condition_expr,
+            translate_expr_no_constant_opt, ConditionMetadata, NoConstantOptReason,
         },
         plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
     },
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
         insn::{CmpInsFlags, Insn, IntegrityCkData},
+        BranchOffset, CursorID,
     },
     HashSet,
 };
-use turso_parser::ast;
+use crate::{types::StrictType, Result};
 
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
 /// short circuit the procedure and return early to not waste time. SQLite uses 100 as default.
@@ -27,9 +30,7 @@ pub const MAX_INTEGRITY_CHECK_ERRORS: usize = 100;
 
 enum BoundIndexColumn {
     Column(usize),
-    /// The affiniy is `Some` when the index column refers to a virtual generated column
-    /// (the affinity is the column's declared type).
-    Expr(Box<ast::Expr>, Option<Affinity>),
+    Expr(Box<ast::Expr>),
 }
 
 struct BoundIntegrityIndex {
@@ -82,19 +83,25 @@ fn translate_integrity_check_impl(
         Some(mv_store) => {
             // Integrity checks read the target's physical file. Its root pages match the
             // shared MVCC schema, not a connection's potentially older transaction snapshot.
-            let schema = connection.clone_shared_schema(database_id);
-            translate_integrity_check_for_schema(
-                &schema,
-                program,
-                resolver,
-                database_id,
-                max_errors,
-                quick,
-                Some(mv_store.as_ref()),
-            )
+            // Row checks read through the transaction, so they only cover the objects that
+            // this transaction can still see.
+            let file_schema = connection.clone_shared_schema(database_id);
+            resolver.with_schema(database_id, |connection_schema| {
+                translate_integrity_check_for_schema(
+                    &file_schema,
+                    connection_schema,
+                    program,
+                    resolver,
+                    database_id,
+                    max_errors,
+                    quick,
+                    Some(mv_store.as_ref()),
+                )
+            })
         }
         None => resolver.with_schema(database_id, |schema| {
             translate_integrity_check_for_schema(
+                schema,
                 schema,
                 program,
                 resolver,
@@ -118,6 +125,7 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
         decrement_by: 1,
     });
     program.emit_insn(Insn::Halt {
+        constraint_info: None,
         err_code: 0,
         on_error: None,
         description_reg: None,
@@ -153,24 +161,10 @@ fn emit_row_missing_from_index_error(
     emit_integrity_result_row(program, registers);
 }
 
-fn bind_expr_for_table(
-    expr: &ast::Expr,
-    table_references: &mut TableReferences,
-    resolver: &Resolver,
-) -> crate::Result<ast::Expr> {
-    let mut out = expr.clone();
-    bind_and_rewrite_expr(
-        &mut out,
-        Some(table_references),
-        None,
-        resolver,
-        BindingBehavior::ResultColumnsNotAllowed,
-    )?;
-    Ok(out)
-}
-
+#[expect(clippy::too_many_arguments)]
 fn translate_integrity_check_for_schema(
     schema: &Schema,
+    connection_schema: &Schema,
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -181,37 +175,11 @@ fn translate_integrity_check_for_schema(
     // 1) Run low-level btree/freelist/overflow verification first. This mirrors
     // SQLite's OP_IntegrityCk front-pass and can already emit corruption errors
     // before any row-by-row semantic checks run.
-    let mut root_pages = Vec::with_capacity(schema.tables.len() + schema.indexes.len());
-    let mut live_root_pages = HashSet::default();
-
-    // integrity_check verifies the physical file, so a placeholder (negative) root for an
-    // object a passive checkpoint has since materialized must be resolved to its real page.
-    let resolve_root = |root_page: i64| -> i64 {
-        match mv_store {
-            Some(mv) => mv.resolve_root_page(root_page),
-            None => root_page,
-        }
-    };
-
-    for table in schema.tables.values() {
-        if let Table::BTree(btree_table) = table.as_ref() {
-            let table_root = resolve_root(btree_table.root_page);
-            if table_root < 0 {
-                continue;
-            }
-            root_pages.push(table_root);
-            live_root_pages.insert(table_root);
-            if let Some(indexes) = schema.indexes.get(btree_table.name.as_str()) {
-                for index in indexes {
-                    let index_root = resolve_root(index.root_page);
-                    if index_root > 0 {
-                        root_pages.push(index_root);
-                        live_root_pages.insert(index_root);
-                    }
-                }
-            }
-        }
-    }
+    let mut root_pages = resolved_root_pages(schema, mv_store);
+    let live_root_pages: HashSet<i64> = root_pages.iter().copied().collect();
+    let connection_root_pages: HashSet<i64> = resolved_root_pages(connection_schema, mv_store)
+        .into_iter()
+        .collect();
 
     let passive = mv_store.is_some_and(|mv_store| mv_store.uses_passive_checkpoint());
     let mut dropped_roots = Vec::new();
@@ -245,7 +213,7 @@ fn translate_integrity_check_for_schema(
     });
 
     let database_name = resolver
-        .get_database_name_by_index(database_id)
+        .namespace_name(database_id)
         .expect("resolved integrity-check database must still exist");
     program.emit_string8(
         format!("*** in database {database_name} ***\n"),
@@ -264,12 +232,16 @@ fn translate_integrity_check_for_schema(
     //    - CHECK constraints
     //    - index membership/uniqueness (integrity_check only)
     //    - index cardinality cross-checks
-    for table in schema.tables.values() {
+    for (namespace, table) in schema.namespace_ids().flat_map(|namespace| {
+        schema
+            .tables(namespace)
+            .map(move |table| (namespace, table))
+    }) {
         let Table::BTree(btree_table) = table.as_ref() else {
             continue;
         };
 
-        if btree_table.root_page <= 0 {
+        if btree_table.root_page <= 0 || !connection_root_pages.contains(&btree_table.root_page) {
             continue;
         }
 
@@ -284,87 +256,77 @@ fn translate_integrity_check_for_schema(
             db: database_id,
         });
 
-        let mut table_references = TableReferences::new(
+        let table_namespace = NamespaceRef {
+            database_id,
+            id: namespace,
+        };
+        let bind = |expr: &ast::Expr| bound_to_table(expr, table_ref_id);
+        let table_references = TableReferences::new(
             vec![JoinedTable {
                 op: Operation::Scan(Scan::BTreeTable {
                     iter_dir: IterationDirection::Forwards,
                     index: None,
                 }),
+                unmatched_right_rows_plan: None,
                 table: Table::BTree(btree_table.clone()),
-                identifier: btree_table.name.clone(),
+                identifier: btree_table.name.to_ascii_lowercase(),
+                has_alias: false,
                 internal_id: table_ref_id,
                 join_info: None,
                 col_used_mask: ColumnUsedMask::default(),
                 column_use_counts: Vec::new(),
                 expression_index_usages: Vec::new(),
-                database_id,
+                namespace: table_namespace,
                 indexed: None,
                 plan_estimate: None,
+                row_filter: None,
             }],
             vec![],
         );
 
         let mut bound_indexes = Vec::new();
-        if let Some(indexes) = schema.indexes.get(btree_table.name.as_str()) {
-            for index in indexes {
-                if index.root_page <= 0 {
-                    continue;
-                }
-
-                let cursor_id = program.alloc_cursor_index(None, index)?;
-                program.emit_insn(Insn::OpenRead {
-                    cursor_id,
-                    root_page: index.root_page,
-                    db: database_id,
-                });
-
-                let expected_count_reg = program.alloc_register();
-                program.emit_int(0, expected_count_reg);
-
-                let mut where_expr = None;
-                if let Some(pred) = index.where_clause.as_deref() {
-                    where_expr = Some(bind_expr_for_table(pred, &mut table_references, resolver)?);
-                }
-
-                let mut columns = Vec::with_capacity(index.columns.len());
-                let mut unique_nullable = Vec::with_capacity(index.columns.len());
-                for col in &index.columns {
-                    if let Some(expr) = col.expr.as_deref() {
-                        let affinity = if col.pos_in_table != EXPR_INDEX_SENTINEL {
-                            Some(btree_table.columns()[col.pos_in_table].affinity())
-                        } else {
-                            // expression indexes don't apply affinity from the basae table
-                            None
-                        };
-                        columns.push(BoundIndexColumn::Expr(
-                            Box::new(bind_expr_for_table(expr, &mut table_references, resolver)?),
-                            affinity,
-                        ));
-                        unique_nullable.push(true);
-                    } else {
-                        columns.push(BoundIndexColumn::Column(col.pos_in_table));
-                        unique_nullable.push(!btree_table.columns()[col.pos_in_table].notnull());
-                    }
-                }
-
-                bound_indexes.push(BoundIntegrityIndex {
-                    index: index.clone(),
-                    cursor_id,
-                    expected_count_reg,
-                    where_expr,
-                    columns,
-                    unique_nullable,
-                });
+        for index in schema.get_indices(namespace, btree_table.name.as_str()) {
+            if index.root_page <= 0 || !connection_root_pages.contains(&index.root_page) {
+                continue;
             }
+
+            let cursor_id = program.alloc_cursor_index(None, index)?;
+            program.emit_insn(Insn::OpenRead {
+                cursor_id,
+                root_page: index.root_page,
+                db: database_id,
+            });
+
+            let expected_count_reg = program.alloc_register();
+            program.emit_int(0, expected_count_reg);
+
+            let where_expr = index.bound_where_clause().map(bind);
+
+            let mut columns = Vec::with_capacity(index.columns.len());
+            let mut unique_nullable = Vec::with_capacity(index.columns.len());
+            for (pos, col) in index.columns.iter().enumerate() {
+                if let Some(expr) = index.bound_key_expr(pos) {
+                    columns.push(BoundIndexColumn::Expr(Box::new(bind(expr))));
+                    unique_nullable.push(true);
+                } else {
+                    columns.push(BoundIndexColumn::Column(col.pos_in_table));
+                    unique_nullable.push(!btree_table.columns()[col.pos_in_table].notnull());
+                }
+            }
+
+            bound_indexes.push(BoundIntegrityIndex {
+                index: index.clone(),
+                cursor_id,
+                expected_count_reg,
+                where_expr,
+                columns,
+                unique_nullable,
+            });
         }
 
         let mut bound_checks = Vec::with_capacity(btree_table.check_constraints.len());
         for check in &btree_table.check_constraints {
-            bound_checks.push(bind_expr_for_table(
-                &check.expr,
-                &mut table_references,
-                resolver,
-            )?);
+            bound_checks.push(bind(check.bound_expr()));
         }
 
         let row_number_reg = program.alloc_register();
@@ -392,30 +354,44 @@ fn translate_integrity_check_for_schema(
             .enumerate()
             .filter(|(_, c)| !c.is_rowid_alias()) // nothing to check on IPK cols
             .filter(|(_, c)| c.notnull() || btree_table.is_strict)
-            .map(|(idx, col)| {
-                let col_ref = match col.generated_type() {
-                    GeneratedType::Virtual { expr, .. } => BoundIndexColumn::Expr(
-                        Box::new(bind_expr_for_table(expr, &mut table_references, resolver)?),
-                        Some(col.affinity()),
-                    ),
-                    GeneratedType::NotGenerated => BoundIndexColumn::Column(idx),
-                };
+            .map(|(idx, col)| (idx, col, &type_check_table.columns()[idx]))
+            .collect::<Vec<_>>();
 
-                Ok((col_ref, col, &type_check_table.columns()[idx]))
-            })
-            .collect::<crate::Result<Vec<_>>>()?;
-
-        for (col_ref, col, type_check_col) in &checked_columns {
-            let col_reg = emit_column(
+        for (idx, col, type_check_col) in &checked_columns {
+            let col_reg = emit_checked_column(
                 program,
                 resolver,
                 table_cursor_id,
+                table_ref_id,
                 &table_references,
-                col_ref,
+                col,
+                *idx,
             )?;
 
             let col_name = col.name.as_deref().unwrap_or("");
+            // As in SQLite, a NULL in a NOT NULL column is reported once and
+            // skips the type check: a stored NaN reads as NULL but has the
+            // REAL serial type, so the type check would report it again.
+            let column_checked = program.allocate_label();
+            if col.notnull() {
+                emit_notnull_check(
+                    program,
+                    &registers,
+                    btree_table,
+                    col_name,
+                    col_reg,
+                    btree_table.is_strict.then_some(column_checked),
+                );
+            }
             if btree_table.is_strict {
+                // A stored column is checked by its serial type, as SQLite
+                // does: a NaN REAL reads into the register as NULL.
+                let stored_column = (!col.is_virtual_generated()).then(|| {
+                    (
+                        table_cursor_id,
+                        btree_table.logical_to_physical_column(*idx),
+                    )
+                });
                 emit_strict_type_check(
                     program,
                     &registers,
@@ -423,35 +399,28 @@ fn translate_integrity_check_for_schema(
                     type_check_col,
                     col_name,
                     col_reg,
-                );
+                    stored_column,
+                )?;
             }
-            if col.notnull() {
-                emit_notnull_check(program, &registers, btree_table, col_name, col_reg);
-            }
+            program.preassign_label_to_next_insn(column_checked);
         }
 
         for check_expr in &bound_checks {
             let check_ok = program.allocate_label();
-            // Evaluate the CHECK expression into a register, then branch.
-            // A CHECK constraint passes when the result is TRUE *or* NULL
-            // (only explicit FALSE/0 is a violation), so we use
-            // jump_if_null: true to treat NULL as passing.
-            let check_reg = program.alloc_register();
-            translate_expr_no_constant_opt(
+            // A CHECK constraint passes when it is TRUE or NULL. Only FALSE
+            // is a violation.
+            translate_check_constraint_jumps(
                 program,
-                Some(&table_references),
+                &table_references,
                 check_expr,
-                check_reg,
+                check_ok,
                 resolver,
-                NoConstantOptReason::RegisterReuse,
             )?;
-            program.emit_insn(Insn::If {
-                reg: check_reg,
-                target_pc: check_ok,
-                jump_if_null: true,
-            });
             program.emit_string8(
-                format!("CHECK constraint failed in {}", btree_table.name),
+                format!(
+                    "CHECK constraint failed in {}",
+                    btree_table.name.to_ascii_lowercase()
+                ),
                 registers.message,
             );
             emit_integrity_result_row(program, &registers);
@@ -504,7 +473,7 @@ fn translate_integrity_check_for_schema(
                             resolver,
                         )?;
                     }
-                    BoundIndexColumn::Expr(expr, affinity) => {
+                    BoundIndexColumn::Expr(expr) => {
                         let self_table_context =
                             table_references.joined_tables().first().map(|jt| {
                                 SelfTableContext::ForSelect {
@@ -528,9 +497,6 @@ fn translate_integrity_check_for_schema(
                                 Ok(())
                             },
                         )?;
-                        if let Some(aff) = affinity {
-                            program.emit_column_affinity(target, *aff);
-                        }
                     }
                 }
             }
@@ -555,7 +521,7 @@ fn translate_integrity_check_for_schema(
                     program,
                     &registers,
                     row_number_reg,
-                    &bound_index.index.name,
+                    bound_index.index.name.as_str(),
                 );
                 program.preassign_label_to_next_insn(found_label);
 
@@ -597,7 +563,10 @@ fn translate_integrity_check_for_schema(
                         target_pc: unique_ok,
                     });
                     program.emit_string8(
-                        format!("non-unique entry in index {}", bound_index.index.name),
+                        format!(
+                            "non-unique entry in index {}",
+                            bound_index.index.name.as_str()
+                        ),
                         registers.message,
                     );
                     emit_integrity_result_row(program, &registers);
@@ -616,16 +585,6 @@ fn translate_integrity_check_for_schema(
         program.preassign_label_to_next_insn(table_empty_label);
 
         for bound_index in &bound_indexes {
-            // An index method's backing B-tree stores its data in the index
-            // alone; the owning table has zero rows by construction, so the
-            // entry-count comparison below would report every healthy FTS
-            // database as corrupt. Its pages are still visited above.
-            if bound_index.index.is_backing_btree_index() {
-                program.emit_insn(Insn::Close {
-                    cursor_id: bound_index.cursor_id,
-                });
-                continue;
-            }
             if bound_index.where_expr.is_none() {
                 let actual_count_reg = program.alloc_register();
                 program.emit_insn(Insn::Count {
@@ -640,10 +599,13 @@ fn translate_integrity_check_for_schema(
                     rhs: bound_index.expected_count_reg,
                     target_pc: counts_match,
                     flags: CmpInsFlags::default(),
-                    collation: None,
+                    collation: CollationSeq::for_internal_values(),
                 });
                 program.emit_string8(
-                    format!("wrong # of entries in index {}", bound_index.index.name),
+                    format!(
+                        "wrong # of entries in index {}",
+                        bound_index.index.name.as_str()
+                    ),
                     registers.message,
                 );
                 emit_integrity_result_row(program, &registers);
@@ -680,6 +642,59 @@ fn translate_integrity_check_for_schema(
     Ok(())
 }
 
+fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Vec<i64> {
+    let mut root_pages = Vec::new();
+
+    // integrity_check verifies the physical file, so a placeholder (negative) root for an
+    // object a passive checkpoint has since materialized must be resolved to its real page.
+    let resolve_root = |root_page: i64| -> i64 {
+        match mv_store {
+            Some(mv) => mv.resolve_root_page(root_page),
+            None => root_page,
+        }
+    };
+
+    for (namespace, table) in schema.namespace_ids().flat_map(|namespace| {
+        schema
+            .tables(namespace)
+            .map(move |table| (namespace, table))
+    }) {
+        if let Table::BTree(btree_table) = table.as_ref() {
+            let table_root = resolve_root(btree_table.root_page);
+            if table_root < 0 {
+                continue;
+            }
+            root_pages.push(table_root);
+            for index in
+                schema.indices_including_backing(namespace, &btree_table.name.to_ascii_lowercase())
+            {
+                let index_root = resolve_root(index.root_page);
+                if index_root > 0 {
+                    root_pages.push(index_root);
+                }
+            }
+        }
+    }
+
+    // A materialized view created by an incompatible (older) storage version
+    // has no `Table::BTree` entry above: it is deliberately kept out of
+    // `schema.tables` so reads and writes still fail with the "DROP and
+    // recreate" error instead of touching storage this build cannot
+    // interpret. Its btree still owns a real page, though, so it must be
+    // counted here or the structural pass below reports it as orphaned.
+    for root_page in schema
+        .namespace_ids()
+        .flat_map(|namespace| schema.incompatible_materialized_view_roots(namespace))
+    {
+        let view_root = resolve_root(root_page);
+        if view_root > 0 {
+            root_pages.push(view_root);
+        }
+    }
+
+    root_pages
+}
+
 struct Registers {
     message: usize,
     scratch: usize,
@@ -713,14 +728,17 @@ fn emit_strict_type_check(
     type_check_col: &Column,
     col_name: &str,
     col_reg: usize,
-) {
-    let Some(value_type) = type_check_col.strict_value_type() else {
-        return;
+    stored_column: Option<(CursorID, usize)>,
+) -> Result<()> {
+    let value_type = match type_check_col.strict_type(&btree_table.name)? {
+        StrictType::Stores(storage_class) => storage_class.value_type(),
+        StrictType::Any => return Ok(()),
     };
 
     let type_ok = program.allocate_label();
     program.emit_insn(Insn::IsType {
         reg: col_reg,
+        column: stored_column,
         target_pc: type_ok,
         value_type,
     });
@@ -728,21 +746,25 @@ fn emit_strict_type_check(
         format!(
             "non-{} value in {}.{}",
             type_check_col.ty_str.to_ascii_uppercase(),
-            btree_table.name,
+            btree_table.name.to_ascii_lowercase(),
             col_name
         ),
         registers.message,
     );
     emit_integrity_result_row(program, registers);
     program.preassign_label_to_next_insn(type_ok);
+    Ok(())
 }
 
+/// Reports a NULL in `col_reg`. After the report, jumps to `after_type_check`
+/// when it is given, so the column's type check does not run.
 fn emit_notnull_check(
     program: &mut ProgramBuilder,
     registers: &Registers,
     btree_table: &Arc<BTreeTable>,
     col_name: &str,
     col_reg: usize,
+    after_type_check: Option<BranchOffset>,
 ) {
     let not_null_ok = program.allocate_label();
     program.emit_insn(Insn::NotNull {
@@ -750,54 +772,53 @@ fn emit_notnull_check(
         target_pc: not_null_ok,
     });
     program.emit_string8(
-        format!("NULL value in {}.{}", btree_table.name, col_name),
+        format!(
+            "NULL value in {}.{}",
+            btree_table.name.to_ascii_lowercase(),
+            col_name
+        ),
         registers.message,
     );
     emit_integrity_result_row(program, registers);
+    if let Some(after_type_check) = after_type_check {
+        program.emit_insn(Insn::Goto {
+            target_pc: after_type_check,
+        });
+    }
     program.preassign_label_to_next_insn(not_null_ok);
 }
 
-/// Returns the register containing the column
-fn emit_column(
+/// Reads a column as it is stored. A virtual column is computed and encoded,
+/// so it gets the same checks as a stored column.
+fn emit_checked_column(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table_cursor_id: usize,
+    table_ref_id: TableInternalId,
     table_references: &TableReferences,
-    col_ref: &BoundIndexColumn,
+    column: &Column,
+    column_index: usize,
 ) -> crate::Result<usize> {
     let col_value_reg = program.alloc_register();
-    match col_ref {
-        BoundIndexColumn::Column(idx) => {
-            program.emit_column_or_rowid(table_cursor_id, *idx, col_value_reg);
-        }
-        BoundIndexColumn::Expr(expr, affinity) => {
-            let self_table_context =
-                table_references
-                    .joined_tables()
-                    .first()
-                    .map(|jt| SelfTableContext::ForSelect {
-                        table_ref_id: jt.internal_id,
-                        referenced_tables: table_references.clone(),
-                    });
-            resolver.with_self_table_context(
-                program,
-                self_table_context.as_ref(),
-                |program, _| {
-                    translate_expr_no_constant_opt(
-                        program,
-                        Some(table_references),
-                        expr,
-                        col_value_reg,
-                        resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    if let Some(affinity) = affinity {
-                        program.emit_column_affinity(col_value_reg, *affinity);
-                    }
-                    Ok(())
-                },
-            )?;
-        }
+    if column.is_virtual_generated() {
+        emit_table_column(
+            program,
+            table_cursor_id,
+            table_ref_id,
+            table_references,
+            column,
+            column_index,
+            col_value_reg,
+            resolver,
+        )?;
+    } else {
+        emit_stored_column(
+            program,
+            table_cursor_id,
+            column_index,
+            col_value_reg,
+            resolver,
+        )?;
     }
     Ok(col_value_reg)
 }

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 import os
+import pty
+import select
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -201,6 +205,59 @@ def test_comments():
     shell.quit()
 
 
+def test_statement_end_detection():
+    shell = TestTursoShell()
+    shell.run_test("string-with-semicolon-across-lines", "SELECT 'a;\nb';\n.mode list", "a;\nb")
+    shell.run_test_fn(
+        "SELECT 1; 'x'\n;SELECT 2;",
+        lambda res: "syntax error" in res and "2" not in res.splitlines(),
+        "A string after a semicolon starts a statement that ends at the next semicolon",
+    )
+    shell.quit()
+
+
+def test_terminal_line_comment_ends_at_line_end():
+    # rustyline is only used when stdin is a terminal, and it drops the
+    # newline of each line, so this test runs the shell on a pty.
+    exe = os.environ.get("SQLITE_EXEC", "./scripts/limbo-sqlite3")
+    controller, terminal = pty.openpty()
+    proc = subprocess.Popen([exe], stdin=terminal, stdout=terminal, stderr=terminal)
+    os.close(terminal)
+    output = b""
+
+    def read_until_quiet(quiet_seconds):
+        # Input sent before rustyline is ready is lost, so wait until the
+        # shell stops writing before sending the next line.
+        nonlocal output
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            ready, _, _ = select.select([controller], [], [], quiet_seconds)
+            if not ready:
+                return
+            try:
+                chunk = os.read(controller, 4096)
+            except OSError:
+                return
+            if not chunk:
+                return
+            output += chunk
+
+    try:
+        read_until_quiet(2.0)
+        for line in [".mode list", "SELECT 11 -- c ", ", 22;", ".quit"]:
+            os.write(controller, line.encode() + b"\r")
+            read_until_quiet(1.0)
+    finally:
+        proc.kill()
+        proc.wait()
+        os.close(controller)
+    text = output.decode(errors="replace")
+    if "11|22" not in text:
+        console.error(f"Line comment with a trailing space absorbed the next line: {text!r}")
+        sys.exit(1)
+    console.test("line comment with a trailing space ends at the end of the line", _stack_offset=1)
+
+
 def test_import_csv():
     shell = TestTursoShell()
     shell.run_test("memory-db", ".open :memory:", "")
@@ -393,8 +450,13 @@ def test_parse_error():
     turso = TestTursoShell(init_commands="")
     turso.run_test_fn(
         "select * from sqlite_schema limit asdf;",
-        lambda res: "Parse error: " in res,
-        "Try to LIMIT using an identifier should trigger a Parse error",
+        lambda res: "no such column: asdf" in res,
+        "Try to LIMIT using an identifier should trigger an error",
+    )
+    turso.run_test_fn(
+        "SELECT group_concat('a', 'b', 'c');",
+        lambda res: res == "× wrong number of arguments to function group_concat()",
+        "Wrong argument count for group_concat prints only the error",
     )
     turso.quit()
 
@@ -543,6 +605,30 @@ def test_blob_bytes_are_printed_raw_in_list_mode():
     )
 
 
+def test_exit_checkpoints_wal_into_db_file():
+    exec_name = os.environ.get("SQLITE_EXEC", "./scripts/limbo-sqlite3")
+    db_path = "testing/system/exit.db"
+    copy_path = "testing/system/exit_copy.db"
+    for name, args, open_command, exit_command in [
+        ("exit-with-path-arg", [db_path], "", ".exit"),
+        ("exit-after-open", [], f".open {db_path}\n", ".exit"),
+        ("exit-0-with-path-arg", [db_path], "", ".exit 0"),
+    ]:
+        console.test(f"Running test: {name}")
+        for path in [db_path, db_path + "-wal", copy_path]:
+            if os.path.exists(path):
+                os.remove(path)
+        script = f"{open_command}CREATE TABLE t31(a,b);\nINSERT INTO t31 VALUES(1,4),(2,3);\n{exit_command}\n"
+        result = subprocess.run([exec_name, *args], input=script.encode(), capture_output=True, check=False, timeout=60)
+        assert result.returncode == 0, result.stderr
+        shutil.copyfile(db_path, copy_path)
+        result = subprocess.run(["sqlite3", copy_path, "SELECT count(*) FROM t31;"], capture_output=True, check=False)
+        assert result.stdout == b"2\n", f"database file without its WAL must hold the data; got {result!r}"
+        for path in [db_path, db_path + "-wal", copy_path]:
+            if os.path.exists(path):
+                os.remove(path)
+
+
 def main():
     console.info("Running all turso CLI tests...")
     test_read_command()
@@ -558,6 +644,8 @@ def main():
     test_output_file()
     test_multi_line_single_line_comments_succession()
     test_comments()
+    test_statement_end_detection()
+    test_terminal_line_comment_ends_at_line_end()
     test_import_csv()
     test_import_csv_verbose()
     test_import_csv_skip()
@@ -572,6 +660,7 @@ def main():
     test_tables_with_attached_db()
     test_dbtotxt()
     test_blob_bytes_are_printed_raw_in_list_mode()
+    test_exit_checkpoints_wal_into_db_file()
     console.info("All tests have passed")
 
 

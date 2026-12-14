@@ -14,12 +14,15 @@
 
 use std::sync::Arc;
 
-use turso_core::{Connection, Database, LimboError, MemoryYieldIO, SqliteDialect, StepResult, IO};
+use turso_core::{
+    ConnectOpts, Connection, Database, LimboError, MemoryYieldIO, SessionRole, StepResult, IO,
+};
+use turso_sqlite::SqliteDialect;
 
 fn open_conn(io: Arc<MemoryYieldIO>, path: &str) -> Arc<Connection> {
     Database::open_file(io, path, Arc::new(SqliteDialect))
         .unwrap()
-        .connect()
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 
@@ -54,6 +57,7 @@ fn expect_unfinished_write_commit_error(result: turso_core::Result<()>, context:
 /// Steps `sql` until the `target_io`-th `StepResult::IO`, completes that I/O,
 /// then drops the statement without stepping it again. Returns false if the
 /// statement finished before reaching `target_io` I/Os.
+#[must_use]
 fn abandon_statement_after_io_completion(
     conn: &Arc<Connection>,
     io: &Arc<MemoryYieldIO>,
@@ -83,6 +87,7 @@ fn abandon_statement_after_io_completion(
 /// Steps `sql` until the `target_io`-th `StepResult::IO` and drops the
 /// statement while that I/O is still pending. Returns false if the statement
 /// finished before reaching `target_io` I/Os.
+#[must_use]
 fn abandon_statement_before_io_completion(
     conn: &Arc<Connection>,
     io: &Arc<MemoryYieldIO>,
@@ -285,6 +290,95 @@ fn test_abandoned_delete_does_not_poison_next_delete() {
     }
 }
 
+fn run_abandoned_delete_all_sweep(abandon_before_completion: bool) {
+    let payload = "x".repeat(20_000);
+
+    for target_io in 1..=128 {
+        let io = Arc::new(MemoryYieldIO::new());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let timing = if abandon_before_completion {
+            "before"
+        } else {
+            "after"
+        };
+        let path = temp_dir
+            .path()
+            .join(format!("abandoned-delete-all-{timing}-{target_io}.db"));
+        let path = path.to_str().unwrap();
+
+        {
+            let conn = open_conn(io.clone(), path);
+            seed_indexed_overflow_rows(&conn, &payload);
+        }
+
+        let conn = open_conn(io.clone(), path);
+        conn.execute("BEGIN").unwrap();
+
+        let abandoned = if abandon_before_completion {
+            abandon_statement_before_io_completion(&conn, &io, "DELETE FROM t", target_io)
+        } else {
+            abandon_statement_after_io_completion(&conn, &io, "DELETE FROM t", target_io)
+        };
+        if !abandoned {
+            conn.execute("ROLLBACK").unwrap();
+            assert!(
+                target_io > 1,
+                "whole-table DELETE finished without any I/O. The abandonment sweep never ran"
+            );
+            break;
+        }
+
+        // Run another write after any combination of index and table clears.
+        // COMMIT must restore every B-tree because the first statement did not finish.
+        conn.execute(format!("INSERT INTO t VALUES(9, 9, '{payload}')"))
+            .unwrap();
+        expect_unfinished_write_commit_error(
+            conn.execute("COMMIT"),
+            &format!(
+                "target_io={target_io} ({timing} completion): COMMIT after abandoned whole-table DELETE"
+            ),
+        );
+
+        assert_eq!(
+            ids(&conn, "SELECT id FROM t ORDER BY id"),
+            vec![2, 3, 4, 5, 6, 7, 8],
+            "target_io={target_io} ({timing} completion): rejected COMMIT must restore table rows"
+        );
+        assert_eq!(
+            ids(&conn, "SELECT id FROM t INDEXED BY t_x ORDER BY x"),
+            vec![2, 3, 4, 5, 6, 7, 8],
+            "target_io={target_io} ({timing} completion): rejected COMMIT must restore index entries"
+        );
+
+        // DELETE and INSERT must still work after the rollback. This test detects stale
+        // root-page, cursor, or freelist state from the unfinished statement.
+        conn.execute("DELETE FROM t").unwrap();
+        assert!(ids(&conn, "SELECT id FROM t").is_empty());
+        conn.execute(format!("INSERT INTO t VALUES(10, 10, '{payload}')"))
+            .unwrap();
+        assert_eq!(
+            ids(&conn, "SELECT id FROM t INDEXED BY t_x ORDER BY x"),
+            vec![10],
+            "target_io={target_io} ({timing} completion): refill after rollback is missing"
+        );
+        assert_eq!(
+            integrity_check(&conn),
+            vec!["ok"],
+            "target_io={target_io} ({timing} completion): abandoned clear poisoned storage"
+        );
+    }
+}
+
+#[test]
+fn test_delete_all_abandoned_before_io_completion_restores_every_btree() {
+    run_abandoned_delete_all_sweep(true);
+}
+
+#[test]
+fn test_delete_all_abandoned_after_io_completion_restores_every_btree() {
+    run_abandoned_delete_all_sweep(false);
+}
+
 #[test]
 fn test_abandoned_insert_does_not_poison_next_insert() {
     let payload = "x".repeat(20_000);
@@ -448,5 +542,85 @@ fn test_reset_during_post_commit_auto_checkpoint() {
             vec!["ok"],
             "target_io={target_io}: reset during commit corrupted the database"
         );
+    }
+}
+
+/// A FAIL error keeps the rows that the statement wrote before the error,
+/// and an autocommit statement then commits them. That commit waits for I/O
+/// like every other commit, so the statement can be dropped there. This
+/// drops a RAISE(FAIL) statement at each I/O boundary, before and after the
+/// I/O completes. The statement did not return its error, so its kept row
+/// is committed or rolled back, and the connection must stay usable. Runs
+/// in WAL and MVCC journal modes.
+#[test]
+fn test_fail_commit_abandoned_at_each_io() {
+    for mvcc in [false, true] {
+        for complete_io in [false, true] {
+            for target_io in 1.. {
+                let context =
+                    format!("mvcc={mvcc}, complete_io={complete_io}, target_io={target_io}");
+                let io = Arc::new(MemoryYieldIO::new());
+                let temp_dir = tempfile::TempDir::new().unwrap();
+                let path = temp_dir.path().join("fail-commit.db");
+                let conn = open_conn(io.clone(), path.to_str().unwrap());
+                if mvcc {
+                    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+                }
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, u)")
+                    .unwrap();
+                conn.execute(
+                    "CREATE TRIGGER stop BEFORE INSERT ON t WHEN NEW.u < 0 BEGIN \
+                     SELECT RAISE(FAIL, 'stop'); END",
+                )
+                .unwrap();
+
+                let mut stmt = conn
+                    .prepare("INSERT INTO t VALUES (1, 1), (2, -1)")
+                    .unwrap();
+                let mut io_count = 0;
+                let abandoned = loop {
+                    match stmt.step() {
+                        Ok(StepResult::IO) => {
+                            io_count += 1;
+                            if io_count == target_io {
+                                if complete_io {
+                                    io.step().unwrap();
+                                }
+                                break true;
+                            }
+                            io.step().unwrap();
+                        }
+                        Ok(StepResult::Yield) => {}
+                        Err(err) => {
+                            assert!(err.to_string().contains("stop"), "{context}: {err}");
+                            break false;
+                        }
+                        Ok(other) => panic!("{context}: unexpected step result {other:?}"),
+                    }
+                };
+                drop(stmt);
+
+                let kept = ids(&conn, "SELECT id FROM t ORDER BY id");
+                if abandoned {
+                    assert!(kept.is_empty() || kept == [1], "{context}: rows {kept:?}");
+                } else {
+                    assert_eq!(kept, [1], "{context}: FAIL keeps the row before the error");
+                }
+                conn.execute("INSERT INTO t VALUES (3, 3)").unwrap();
+                let other = conn
+                    .db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                other.execute("INSERT INTO t VALUES (4, 4)").unwrap();
+                assert_eq!(integrity_check(&conn), vec!["ok"], "{context}");
+                if !abandoned {
+                    assert!(
+                        target_io > 1,
+                        "{context}: the FAIL commit waited for no I/O"
+                    );
+                    break;
+                }
+            }
+        }
     }
 }

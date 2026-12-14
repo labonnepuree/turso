@@ -328,6 +328,20 @@ pub static SCALAR_FUNCTIONS: &[FunctionDef] = &[
     FunctionDef::new("UNLIKELY")
         .args(&[ANY])
         .category(FunctionCategory::Other),
+    // These read state that earlier statements on the connection changed, so
+    // two runs of the same statement can return different values.
+    FunctionDef::new("CHANGES")
+        .returns(DataType::Integer)
+        .category(FunctionCategory::Other)
+        .non_deterministic(),
+    FunctionDef::new("TOTAL_CHANGES")
+        .returns(DataType::Integer)
+        .category(FunctionCategory::Other)
+        .non_deterministic(),
+    FunctionDef::new("LAST_INSERT_ROWID")
+        .returns(DataType::Integer)
+        .category(FunctionCategory::Other)
+        .non_deterministic(),
     // =========================================================================
     // Array functions
     // =========================================================================
@@ -396,6 +410,11 @@ pub static AGGREGATE_FUNCTIONS: &[FunctionDef] = &[
     FunctionDef::new("GROUP_CONCAT")
         .args(&[TEXT])
         .arity(1, 2)
+        .returns(DataType::Text)
+        .category(FunctionCategory::Aggregate)
+        .aggregate(),
+    FunctionDef::new("JSON_GROUP_ARRAY")
+        .args(&[ANY])
         .returns(DataType::Text)
         .category(FunctionCategory::Aggregate)
         .aggregate(),

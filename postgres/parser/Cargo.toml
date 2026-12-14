@@ -15,10 +15,11 @@ name = "turso_pg_parser"
 path = "lib.rs"
 
 [dependencies]
-pg_query = "6.1"
+pg_query = { workspace = true }
+phf = { workspace = true }
 miette = { workspace = true }
 thiserror = { workspace = true }
-turso_parser = { workspace = true }
+turso_ast = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

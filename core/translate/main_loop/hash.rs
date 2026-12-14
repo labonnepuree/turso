@@ -2,9 +2,9 @@ use super::*;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::schema::GeneratedType;
 use crate::translate::emitter::HashLabels;
-use crate::translate::expr::comparison_affinity;
+use crate::translate::expr::{comparison_affinity, emit_table_column, maybe_apply_affinity};
+use crate::translate::expr_context::ExprContext;
 use crate::translate::plan::ColumnUsedMask;
-use crate::vdbe::builder::SelfTableContext;
 
 #[derive(Debug, Clone)]
 /// Payload layout metadata recorded during hash-build planning or reuse.
@@ -60,7 +60,7 @@ pub(super) enum HashBuildPlan<'a, 'plan> {
 }
 
 impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     /// Capture the immutable inputs needed to decide whether to reuse or build.
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
@@ -97,12 +97,15 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
         for join_key in &self.hash_join_op.join_keys {
             let build_expr = join_key.get_build_expr(self.predicates);
             let probe_expr = join_key.get_probe_expr(self.predicates);
-            let affinity =
-                comparison_affinity(build_expr, probe_expr, Some(self.table_references), None);
+            let affinity = comparison_affinity(
+                build_expr,
+                probe_expr,
+                &ExprContext::new(Some(self.table_references), &self.t_ctx.resolver),
+            );
             key_affinities.push(affinity.aff_mask());
         }
 
-        let collations: Vec<CollationSeq> = self
+        let collations = self
             .hash_join_op
             .join_keys
             .iter()
@@ -117,20 +120,16 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
                         join_key.get_build_expr(self.predicates),
                     ),
                 };
-                resolve_comparison_collseq_with_symbols(
+                comparison_collation(
                     original_lhs,
                     original_rhs,
-                    self.table_references,
-                    Some(self.t_ctx.resolver.symbol_table),
+                    &ExprContext::new(Some(self.table_references), &self.t_ctx.resolver),
                 )
-                .unwrap_or(CollationSeq::Binary)
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         let use_bloom_filter = self.hash_join_op.use_bloom_filter
-            && collations
-                .iter()
-                .all(|c| matches!(*c, CollationSeq::Binary | CollationSeq::Unset));
+            && collations.iter().all(|c| *c == CollationSeq::BINARY);
 
         let build_table = &self.table_references.joined_tables()[self.hash_join_op.build_table_idx];
         let (payload_columns, payload_signature_columns, uses_materialized_keys_and_payload) =
@@ -187,12 +186,6 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
             key_affinities: key_affinities.clone(),
             use_bloom_filter,
             materialized_input_cursor: materialized_cursor_id,
-            materialized_mode: materialized_input.as_ref().map(|input| match input.mode {
-                MaterializedBuildInputMode::RowidOnly => MaterializedBuildInputModeTag::RowidOnly,
-                MaterializedBuildInputMode::KeyPayload { .. } => {
-                    MaterializedBuildInputModeTag::Payload
-                }
-            }),
         };
 
         if self
@@ -288,7 +281,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             planner.program.emit_insn(Insn::OpenRead {
                 cursor_id: planner.hash_build_cursor_id,
                 root_page: btree.root_page,
-                db: build_table.database_id,
+                db: build_table.namespace.database_id,
             });
         }
 
@@ -300,7 +293,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
         if !config.uses_materialized_keys_and_payload {
             planner
                 .program
-                .set_cursor_override(build_table.internal_id, planner.hash_build_cursor_id);
+                .set_table_cursor_override(build_table.internal_id, planner.hash_build_cursor_id);
         }
 
         planner
@@ -333,6 +326,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 planner.table_references,
                 cond,
                 skip_to_next,
+                true,
                 &planner.t_ctx.resolver,
             )?;
         }
@@ -375,31 +369,38 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                     .get(col_idx)
                     .map(|c| c.generated_type())
                 {
-                    Some(GeneratedType::Virtual { expr, .. })
+                    Some(GeneratedType::Virtual { .. })
                         if !config.uses_materialized_keys_and_payload =>
                     {
-                        planner.t_ctx.resolver.with_self_table_context(
+                        emit_table_column(
                             planner.program,
-                            Some(&SelfTableContext::ForSelect {
-                                table_ref_id: build_table.internal_id,
-                                referenced_tables: planner.table_references.clone(),
-                            }),
-                            |program, _| -> Result<()> {
-                                translate_expr(
-                                    program,
-                                    Some(planner.table_references),
-                                    expr,
-                                    payload_reg + i,
-                                    &planner.t_ctx.resolver,
-                                )?;
-                                Ok(())
-                            },
-                        )?;
-
-                        planner.program.emit_column_affinity(
+                            payload_source_cursor_id,
+                            build_table.internal_id,
+                            planner.table_references,
+                            &build_table.columns()[col_idx],
+                            col_idx,
                             payload_reg + i,
-                            build_table.columns()[col_idx].affinity(),
-                        );
+                            &planner.t_ctx.resolver,
+                        )?;
+                    }
+                    Some(_) if !config.uses_materialized_keys_and_payload => {
+                        emit_stored_column(
+                            planner.program,
+                            payload_source_cursor_id,
+                            col_idx,
+                            payload_reg + i,
+                            &planner.t_ctx.resolver,
+                        )?;
+                        let column = &build_table.columns()[col_idx];
+                        if planner
+                            .t_ctx
+                            .resolver
+                            .schema()
+                            .get_type_def(&column.ty_str, build_table.table.is_strict())
+                            .is_none()
+                        {
+                            maybe_apply_affinity(column.ty(), payload_reg + i, planner.program);
+                        }
                     }
                     _ => planner.program.emit_column_or_rowid(
                         payload_source_cursor_id,
@@ -434,7 +435,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
         if !config.uses_materialized_keys_and_payload {
             planner
                 .program
-                .clear_cursor_override(build_table.internal_id);
+                .clear_table_cursor_override(build_table.internal_id);
         }
 
         planner.program.emit_insn(Insn::HashBuild {
@@ -493,7 +494,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
 /// unmatched, so they would be emitted as spurious null-extended rows.
 ///
 /// OUTER JOIN predicates stay on the right-table loop recorded in
-/// `from_outer_join`; applying them while building the hash table would drop
+/// `origin`; applying them while building the hash table would drop
 /// unmatched build rows before null-extension. Terms with outer-query
 /// references run where those references are in scope.
 pub(super) fn build_prefilter_where_terms(
@@ -509,7 +510,7 @@ pub(super) fn build_prefilter_where_terms(
     let build_only_mask: TableMask = [hash_join_op.build_table_idx].into_iter().try_collect()?;
     let mut term_indices = Vec::new();
     for (cond_idx, cond) in predicates.iter().enumerate() {
-        if cond.from_outer_join.is_some() {
+        if cond.origin.is_outer_join() {
             continue;
         }
         let mask = table_mask_from_expr(&cond.expr, table_references, subqueries)?;
@@ -518,7 +519,7 @@ pub(super) fn build_prefilter_where_terms(
         {
             continue;
         }
-        if expr_references_outer_query(&cond.expr, table_references) {
+        if expr_reads_an_outer_query(&cond.expr, table_references, subqueries)? {
             continue;
         }
         term_indices.push(cond_idx);
@@ -565,7 +566,7 @@ pub(super) struct HashProbeSetupEmitter<'a, 'plan> {
 }
 
 impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
         t_ctx: &'a mut TranslateCtx<'plan>,
@@ -634,7 +635,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                 self.program.emit_insn(Insn::OpenRead {
                     cursor_id,
                     root_page: btree.root_page,
-                    db: build_table.database_id,
+                    db: build_table.namespace.database_id,
                 });
                 cursor_id
             })
@@ -659,11 +660,10 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         let hash_table_id: usize = build_table.internal_id.into();
         let num_keys = self.hash_join_op.join_keys.len();
 
-        // A prior probe pass must not hide unmatched build rows in this pass.
-        if self.hash_join_op.join_type.keeps_unmatched_build_rows() {
-            self.program
-                .emit_insn(Insn::HashResetMatched { hash_table_id });
-        }
+        // The build runs once; every pass through this loop probes it again and
+        // must not see probe rows, grace progress or matched marks of a prior pass.
+        self.program
+            .emit_insn(Insn::HashProbeInit { hash_table_id });
 
         self.program.emit_insn(Insn::Rewind {
             cursor_id: self.probe_cursor_id,
@@ -828,11 +828,11 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         if build_table_cursor_id.is_some() && !payload_has_build_rowid && !build_table_is_live {
             self.t_ctx
                 .resolver
-                .cache_expr_reg(Cow::Owned(rowid_expr), match_reg, false, None);
+                .cache_expr_reg(Cow::Owned(rowid_expr), match_reg);
         }
         if let Some(payload_reg) = payload_dest_reg {
             for (i, payload) in payload_columns.iter().enumerate() {
-                let (payload_table_id, expr, is_column) = match payload {
+                let (payload_table_id, expr) = match payload {
                     MaterializedColumnRef::Column {
                         table_id,
                         column_idx,
@@ -845,7 +845,6 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                             column: *column_idx,
                             is_rowid_alias: *is_rowid_alias,
                         },
-                        true,
                     ),
                     MaterializedColumnRef::RowId { table_id } => (
                         *table_id,
@@ -853,27 +852,14 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                             database: None,
                             table: *table_id,
                         },
-                        false,
                     ),
                 };
                 if self.live_table_ids.contains(&payload_table_id) {
                     continue;
                 }
-                if is_column {
-                    self.t_ctx.resolver.cache_scalar_expr_reg(
-                        Cow::Owned(expr),
-                        payload_reg + i,
-                        true,
-                        self.table_references,
-                    )?;
-                } else {
-                    self.t_ctx.resolver.cache_expr_reg(
-                        Cow::Owned(expr),
-                        payload_reg + i,
-                        false,
-                        None,
-                    );
-                }
+                self.t_ctx
+                    .resolver
+                    .cache_expr_reg(Cow::Owned(expr), payload_reg + i);
             }
         } else if let Some(build_table_cursor_id) =
             build_table_cursor_id.filter(|_| !build_table_is_live)

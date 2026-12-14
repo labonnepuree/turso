@@ -180,7 +180,7 @@ fn test_txn_error_doesnt_rollback_txn(tmp_db: TempDatabase) -> Result<()> {
     // should fail
     assert!(conn
         .execute("begin")
-        .inspect_err(|e| assert!(matches!(e, LimboError::TxError(_))))
+        .inspect_err(|e| assert!(matches!(e, LimboError::TransactionAlreadyActive)))
         .is_err());
     conn.execute("insert into t values (1)")?;
     conn.execute("commit")?;
@@ -188,6 +188,286 @@ fn test_txn_error_doesnt_rollback_txn(tmp_db: TempDatabase) -> Result<()> {
     if let StepResult::Row = stmt.step()? {
         let row = stmt.row().unwrap();
         assert_eq!(*row.get::<&Value>(0).unwrap(), Value::from_i64(2));
+    }
+
+    Ok(())
+}
+
+/// A CREATE TABLE AS SELECT that stores the table and changes the schema,
+/// then fails on the overflow of abs().
+const FAILING_DDL: &str = "CREATE TABLE gone AS SELECT abs(-9223372036854775807 - 1) AS v";
+
+/// Runs [`FAILING_DDL`] and checks its error.
+fn run_failing_ddl(conn: &Arc<Connection>) {
+    let err = conn.execute(FAILING_DDL).unwrap_err();
+    assert!(err.to_string().contains("integer overflow"), "{err}");
+}
+
+/// The names of the tables that `conn` has, by name.
+fn table_names(conn: &Arc<Connection>) -> Vec<String> {
+    let rows: Vec<(String,)> = conn.exec_rows(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' \
+         AND name NOT LIKE '\\_\\_turso\\_internal\\_%' ESCAPE '\\' ORDER BY name",
+    );
+    rows.into_iter().map(|(name,)| name).collect()
+}
+
+/// Asserts that `conn` has exactly the tables `expected`, that each one
+/// can be read, and that the failed table can not.
+fn assert_tables(conn: &Arc<Connection>, expected: &[&str]) {
+    assert_eq!(table_names(conn), expected);
+    for name in expected {
+        conn.execute(format!("SELECT * FROM {name}")).unwrap();
+    }
+    let err = conn.execute("SELECT * FROM gone").unwrap_err();
+    assert!(err.to_string().contains("no such table"), "{err}");
+}
+
+/// A DDL statement that fails after it changed the schema, in autocommit
+/// mode, leaves no table. A connection made before the statement shares the
+/// schema and sees the same.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE kept (x);")]
+fn test_failed_ddl_statement_in_autocommit_leaves_schema(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    assert_tables(&other, &["kept"]);
+    run_failing_ddl(&conn);
+    assert_tables(&conn, &["kept"]);
+    assert_tables(&other, &["kept"]);
+    conn.execute("CREATE TABLE made (y)").unwrap();
+    assert_tables(&other, &["kept", "made"]);
+    assert_eq!(
+        query_scalar_text(&other, "PRAGMA integrity_check").unwrap(),
+        "ok"
+    );
+}
+
+/// A DDL statement that fails after it changed the schema, inside a
+/// transaction, is rolled back alone: the connection loses the new table,
+/// and the transaction goes on and commits.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE kept (x);")]
+fn test_failed_ddl_statement_in_transaction_restores_schema(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    assert_tables(&other, &["kept"]);
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO kept VALUES (1)")?;
+    conn.execute("CREATE TABLE early (y)")?;
+    run_failing_ddl(&conn);
+    assert_tables(&conn, &["early", "kept"]);
+    conn.execute("INSERT INTO kept VALUES (2)")?;
+    conn.execute("CREATE TABLE made (y)")?;
+    assert_tables(&other, &["kept"]);
+    conn.execute("COMMIT")?;
+
+    assert_tables(&other, &["early", "kept", "made"]);
+    assert_eq!(query_scalar_i64(&other, "SELECT sum(x) FROM kept")?, 3);
+    assert_eq!(query_scalar_text(&other, "PRAGMA integrity_check")?, "ok");
+    Ok(())
+}
+
+/// The same, with a ROLLBACK at the end: the transaction's other DDL goes
+/// too.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE kept (x);")]
+fn test_failed_ddl_statement_in_transaction_then_rollback(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    assert_tables(&other, &["kept"]);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE TABLE early (y)").unwrap();
+    run_failing_ddl(&conn);
+    assert_tables(&conn, &["early", "kept"]);
+    conn.execute("ROLLBACK").unwrap();
+    assert_tables(&conn, &["kept"]);
+    assert_tables(&other, &["kept"]);
+    conn.execute("CREATE TABLE made (y)").unwrap();
+    assert_tables(&other, &["kept", "made"]);
+    assert_eq!(
+        query_scalar_text(&other, "PRAGMA integrity_check").unwrap(),
+        "ok"
+    );
+}
+
+/// A DDL statement that fails inside a SAVEPOINT is rolled back alone. The
+/// savepoint keeps the DDL before it until RELEASE, and ROLLBACK TO undoes
+/// that DDL, also inside a nested savepoint.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE kept (x);")]
+fn test_failed_ddl_statement_in_savepoint(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    assert_tables(&other, &["kept"]);
+
+    conn.execute("SAVEPOINT outer_sp").unwrap();
+    conn.execute("CREATE TABLE early (y)").unwrap();
+    conn.execute("SAVEPOINT inner_sp").unwrap();
+    conn.execute("CREATE TABLE inner_t (y)").unwrap();
+    run_failing_ddl(&conn);
+    assert_tables(&conn, &["early", "inner_t", "kept"]);
+    conn.execute("ROLLBACK TO inner_sp").unwrap();
+    assert_tables(&conn, &["early", "kept"]);
+    run_failing_ddl(&conn);
+    assert_tables(&conn, &["early", "kept"]);
+    conn.execute("RELEASE inner_sp").unwrap();
+    assert_tables(&other, &["kept"]);
+    conn.execute("RELEASE outer_sp").unwrap();
+    assert_tables(&conn, &["early", "kept"]);
+    assert_tables(&other, &["early", "kept"]);
+
+    conn.execute("SAVEPOINT sp").unwrap();
+    conn.execute("CREATE TABLE undone (y)").unwrap();
+    run_failing_ddl(&conn);
+    assert_tables(&conn, &["early", "kept", "undone"]);
+    conn.execute("ROLLBACK TO sp").unwrap();
+    assert_tables(&conn, &["early", "kept"]);
+    conn.execute("RELEASE sp").unwrap();
+    assert_tables(&conn, &["early", "kept"]);
+    assert_tables(&other, &["early", "kept"]);
+    assert_eq!(
+        query_scalar_text(&other, "PRAGMA integrity_check").unwrap(),
+        "ok"
+    );
+}
+
+/// A DDL statement that fails while another statement of the connection
+/// reads, inside a transaction: the reader goes on, and the schema loses
+/// only the failed table.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE kept (x);")]
+fn test_failed_ddl_statement_while_another_statement_reads(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    conn.execute("INSERT INTO kept VALUES (1), (2), (3)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    let mut reader = conn
+        .query("SELECT x FROM kept ORDER BY x")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reader.step().unwrap(), StepResult::Row));
+    run_failing_ddl(&conn);
+    let mut values = vec![reader.row().unwrap().get::<i64>(0).unwrap()];
+    loop {
+        match reader.step().unwrap() {
+            StepResult::Row => values.push(reader.row().unwrap().get::<i64>(0).unwrap()),
+            StepResult::Done => break,
+            StepResult::IO | StepResult::Yield => tmp_db.io.step().unwrap(),
+            other => panic!("unexpected step result {other:?}"),
+        }
+    }
+    drop(reader);
+    assert_eq!(values, vec![1, 2, 3]);
+    assert_tables(&conn, &["kept"]);
+    conn.execute("CREATE TABLE made (y)").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_tables(&other, &["kept", "made"]);
+    assert_eq!(
+        query_scalar_text(&other, "PRAGMA integrity_check").unwrap(),
+        "ok"
+    );
+}
+
+/// Statements prepared before a DDL statement fails inside a transaction
+/// run after it against the schema without the failed table: a DDL
+/// statement and a COMMIT that run first after the failure.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE kept (x);")]
+fn test_failed_ddl_statement_then_statements_prepared_before(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    assert_tables(&other, &["kept"]);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE TABLE early (y)").unwrap();
+    let mut create = conn.prepare("CREATE TABLE made (y)").unwrap();
+    let mut commit = conn.prepare("COMMIT").unwrap();
+    run_failing_ddl(&conn);
+    create.run_ignore_rows().unwrap();
+    commit.run_ignore_rows().unwrap();
+    assert_tables(&conn, &["early", "kept", "made"]);
+    assert_tables(&other, &["early", "kept", "made"]);
+    assert_eq!(
+        query_scalar_text(&other, "PRAGMA integrity_check").unwrap(),
+        "ok"
+    );
+}
+
+/// A COMMIT right after a DDL statement failed inside a transaction keeps
+/// the transaction's other DDL and not the failed table.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE kept (x);")]
+fn test_failed_ddl_statement_then_commit(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    assert_tables(&other, &["kept"]);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE TABLE early (y)").unwrap();
+    run_failing_ddl(&conn);
+    conn.execute("COMMIT").unwrap();
+    assert_tables(&other, &["early", "kept"]);
+    assert_tables(&conn, &["early", "kept"]);
+    let third = tmp_db.connect_limbo();
+    assert_tables(&third, &["early", "kept"]);
+}
+
+fn query_scalar_i64(conn: &Arc<Connection>, sql: &str) -> Result<i64> {
+    let mut stmt = conn.query(sql)?.unwrap();
+    match stmt.step()? {
+        StepResult::Row => {
+            let row = stmt.row().unwrap();
+            match row.get::<&Value>(0).unwrap() {
+                Value::Numeric(turso_core::Numeric::Integer(v)) => Ok(*v),
+                v => panic!("expected integer, got {v:?}"),
+            }
+        }
+        _ => panic!("expected row from {sql}"),
+    }
+}
+
+fn query_scalar_text(conn: &Arc<Connection>, sql: &str) -> Result<String> {
+    let mut stmt = conn.query(sql)?.unwrap();
+    match stmt.step()? {
+        StepResult::Row => {
+            let row = stmt.row().unwrap();
+            match row.get::<&Value>(0).unwrap() {
+                Value::Text(v) => Ok(v.as_str().to_string()),
+                v => panic!("expected text, got {v:?}"),
+            }
+        }
+        _ => panic!("expected row from {sql}"),
+    }
+}
+
+#[turso_macros::test]
+fn test_database_full_rolls_back_explicit_transaction(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("PRAGMA page_size = 1024")?;
+    conn.execute("PRAGMA auto_vacuum = 0")?;
+    conn.execute("CREATE TABLE filler (fill)")?;
+    conn.execute("PRAGMA max_page_count = 50")?;
+
+    let initial_page_count = query_scalar_i64(&conn, "PRAGMA page_count")?;
+
+    for _ in 0..3 {
+        conn.execute("BEGIN")?;
+
+        loop {
+            match conn.execute("INSERT INTO filler (fill) VALUES (randomblob(5000))") {
+                Ok(_) => {}
+                Err(LimboError::DatabaseFull) => break,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let integrity = query_scalar_text(&conn, "PRAGMA integrity_check")?;
+        assert_eq!(
+            integrity, "ok",
+            "integrity_check failed after DatabaseFull rollback"
+        );
+
+        let page_count = query_scalar_i64(&conn, "PRAGMA page_count")?;
+        assert_eq!(
+            page_count, initial_page_count,
+            "page count must revert to pre-BEGIN value after DatabaseFull rollback"
+        );
+
+        let _ = conn.execute("COMMIT");
     }
 
     Ok(())
@@ -228,6 +508,212 @@ fn test_transaction_visibility(tmp_db: TempDatabase) {
 }
 
 #[turso_macros::test]
+fn test_delete_all_keeps_existing_reader_snapshots(tmp_db: TempDatabase) {
+    let table_reader = tmp_db.connect_limbo();
+    let index_reader = tmp_db.connect_limbo();
+    let writer = tmp_db.connect_limbo();
+
+    writer.execute("PRAGMA journal_mode = 'wal'").unwrap();
+    writer
+        .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)")
+        .unwrap();
+    writer
+        .execute("CREATE INDEX items_value ON items(value)")
+        .unwrap();
+    writer
+        .execute(
+            "WITH RECURSIVE c(x) AS (
+                VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 300
+             ) INSERT INTO items SELECT x, printf('value-%04d', x) FROM c",
+        )
+        .unwrap();
+
+    table_reader.execute("BEGIN").unwrap();
+    index_reader.execute("BEGIN").unwrap();
+    let mut table_scan = table_reader
+        .prepare("SELECT id FROM items ORDER BY id")
+        .unwrap();
+    let mut index_scan = index_reader
+        .prepare("SELECT id FROM items INDEXED BY items_value ORDER BY value")
+        .unwrap();
+
+    let mut table_ids = Vec::new();
+    let mut index_ids = Vec::new();
+    for (statement, ids) in [
+        (&mut table_scan, &mut table_ids),
+        (&mut index_scan, &mut index_ids),
+    ] {
+        loop {
+            match statement.step().unwrap() {
+                StepResult::Row => {
+                    ids.push(statement.row().unwrap().get::<i64>(0).unwrap());
+                    break;
+                }
+                StepResult::IO | StepResult::Yield => tmp_db.io.step().unwrap(),
+                other => panic!("reader did not yield its first row: {other:?}"),
+            }
+        }
+    }
+
+    writer.execute("DELETE FROM items").unwrap();
+
+    for (statement, ids) in [
+        (&mut table_scan, &mut table_ids),
+        (&mut index_scan, &mut index_ids),
+    ] {
+        loop {
+            match statement.step().unwrap() {
+                StepResult::Row => ids.push(statement.row().unwrap().get::<i64>(0).unwrap()),
+                StepResult::IO | StepResult::Yield => tmp_db.io.step().unwrap(),
+                StepResult::Done => break,
+                other => panic!("reader failed after whole-table DELETE: {other:?}"),
+            }
+        }
+    }
+
+    let expected = (1..=300).collect::<Vec<_>>();
+    assert_eq!(table_ids, expected, "table reader lost its WAL snapshot");
+    assert_eq!(index_ids, expected, "index reader lost its WAL snapshot");
+    drop(table_scan);
+    drop(index_scan);
+    table_reader.execute("COMMIT").unwrap();
+    index_reader.execute("COMMIT").unwrap();
+
+    let fresh_reader = tmp_db.connect_limbo();
+    let rows: Vec<(i64,)> = fresh_reader.exec_rows("SELECT id FROM items");
+    assert!(
+        rows.is_empty(),
+        "new readers must observe the committed DELETE"
+    );
+    let integrity: Vec<(String,)> = fresh_reader.exec_rows("PRAGMA integrity_check");
+    assert_eq!(integrity, vec![("ok".to_string(),)]);
+}
+
+#[turso_macros::test]
+fn test_delete_all_while_same_connection_scans_table(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t1(a, b)").unwrap();
+    conn.execute("CREATE TABLE t2(c, d)").unwrap();
+    conn.execute("INSERT INTO t1 VALUES(1, 2)").unwrap();
+    conn.execute("INSERT INTO t2 VALUES(3, 4), (5, 6)").unwrap();
+
+    let mut scan = conn
+        .prepare("SELECT CASE WHEN c = 5 THEN b ELSE NULL END AS b, c, d FROM t1, t2")
+        .unwrap();
+    let mut rows = Vec::new();
+    loop {
+        match scan.step().unwrap() {
+            StepResult::Row => {
+                conn.execute("DELETE FROM t1").unwrap();
+                rows.push(
+                    scan.row()
+                        .unwrap()
+                        .get_values()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+            }
+            StepResult::IO | StepResult::Yield => tmp_db.io.step().unwrap(),
+            StepResult::Done => break,
+            other => panic!("scan failed after whole-table DELETE: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Null, Value::from_i64(3), Value::from_i64(4)],
+            vec![Value::Null, Value::from_i64(5), Value::from_i64(6)],
+        ]
+    );
+}
+
+#[turso_macros::test]
+fn test_scan_continues_after_delete_of_leaf_last_row_and_split(tmp_db: TempDatabase) {
+    let id = |id: i64| Value::from_i64(id);
+    assert_eq!(
+        scan_join_deleting_then_splitting(&tmp_db, 60),
+        vec![
+            (id(10), 1),
+            (id(10), 2),
+            (id(20), 1),
+            (id(20), 2),
+            (id(30), 1),
+            (id(30), 2),
+            (id(40), 1),
+            (id(40), 2),
+            (id(50), 1),
+            (id(50), 2),
+            (id(60), 1),
+            (Value::Null, 2),
+            (id(58), 1),
+            (id(58), 2),
+            (id(59), 1),
+            (id(59), 2),
+            (id(70), 1),
+            (id(70), 2),
+        ]
+    );
+}
+
+#[turso_macros::test]
+fn test_scan_continues_after_delete_of_leaf_middle_row_and_split(tmp_db: TempDatabase) {
+    let outer_ids: Vec<Value> = scan_join_deleting_then_splitting(&tmp_db, 30)
+        .into_iter()
+        .filter(|(_, x)| *x == 1)
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        outer_ids,
+        [10, 20, 30, 40, 50, 58, 59, 60, 70].map(Value::from_i64)
+    );
+}
+
+fn scan_join_deleting_then_splitting(tmp_db: &TempDatabase, deleted_id: i64) -> Vec<(Value, i64)> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, v BLOB)")
+        .unwrap();
+    conn.execute("CREATE TABLE t2(x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t2 VALUES (1), (2)").unwrap();
+    for id in [10, 20, 30, 40, 50, 60, 70] {
+        conn.execute(format!("INSERT INTO t1 VALUES ({id}, zeroblob(600))"))
+            .unwrap();
+    }
+
+    conn.execute("BEGIN").unwrap();
+    let mut scan = conn.prepare("SELECT t1.id, t2.x FROM t1, t2").unwrap();
+    let mut rows = Vec::new();
+    let mut deleted = false;
+    let mut inserted = false;
+    loop {
+        match scan.step().unwrap() {
+            StepResult::Row => {
+                let row = scan.row().unwrap();
+                let id = row.get_value(0).clone();
+                let x = row.get::<i64>(1).unwrap();
+                rows.push((id.clone(), x));
+                if !deleted && id == Value::from_i64(deleted_id) && x == 1 {
+                    conn.execute(format!("DELETE FROM t1 WHERE id = {deleted_id}"))
+                        .unwrap();
+                    deleted = true;
+                } else if deleted && !inserted {
+                    conn.execute("INSERT INTO t1 VALUES (58, zeroblob(600)), (59, zeroblob(600))")
+                        .unwrap();
+                    inserted = true;
+                }
+            }
+            StepResult::IO | StepResult::Yield => tmp_db.io.step().unwrap(),
+            StepResult::Done => break,
+            other => panic!("scan failed after DELETE and INSERT: {other:?}"),
+        }
+    }
+    drop(scan);
+    conn.execute("COMMIT").unwrap();
+    rows
+}
+
+#[turso_macros::test]
 /// A constraint error does not rollback the transaction, it rolls back the statement.
 fn test_constraint_error_aborts_only_stmt_not_entire_transaction(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
@@ -263,6 +749,34 @@ fn test_constraint_error_aborts_only_stmt_not_entire_transaction(tmp_db: TempDat
             vec![Value::from_i64(4)]
         ]
     );
+}
+
+#[turso_macros::test]
+/// A failed read statement must not roll back the open transaction. SQLite
+/// keeps the transaction and its savepoints after a runtime error, so
+/// ROLLBACK TO can recover and COMMIT can persist the surviving writes.
+fn test_read_error_keeps_transaction_and_savepoints(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("SAVEPOINT s").unwrap();
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+
+    let result = conn.execute("SELECT abs(-9223372036854775808)");
+    assert!(matches!(result, Err(LimboError::IntegerOverflow)));
+    assert!(
+        !conn.get_auto_commit(),
+        "a failed read statement must leave the transaction open"
+    );
+
+    conn.execute("ROLLBACK TO s").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let stmt = conn.query("SELECT a FROM t").unwrap().unwrap();
+    let rows = helper_read_all_rows(stmt);
+    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
 }
 
 #[turso_macros::test]
@@ -1703,6 +2217,38 @@ fn test_savepoint_rollback_across_wal_restart() {
 }
 
 #[turso_macros::test]
+fn test_insert_after_database_full_in_transaction(tmp_db: TempDatabase) {
+    insert_after_database_full(&tmp_db, "BEGIN", "COMMIT");
+}
+
+#[turso_macros::test]
+fn test_insert_after_database_full_in_savepoint(tmp_db: TempDatabase) {
+    insert_after_database_full(&tmp_db, "SAVEPOINT s1", "RELEASE s1");
+}
+
+fn insert_after_database_full(tmp_db: &TempDatabase, begin: &str, end: &str) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    conn.execute("PRAGMA max_page_count = 3").unwrap();
+    conn.execute(begin).unwrap();
+    let result =
+        conn.execute("INSERT INTO t1(rowid, a) VALUES (2, zeroblob(3000)), (1, zeroblob(3000))");
+    assert!(
+        matches!(result, Err(LimboError::DatabaseFull)),
+        "expected database full, got: {result:?}"
+    );
+    conn.execute("PRAGMA max_page_count = 10").unwrap();
+    conn.execute("INSERT INTO t1(rowid, a) VALUES (3, zeroblob(3000)), (4, zeroblob(3000))")
+        .unwrap();
+    conn.execute(end).unwrap();
+
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t1");
+    assert_eq!(rows, vec![(2,)]);
+    let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(integrity, vec![("ok".to_string(),)]);
+}
+
+#[turso_macros::test]
 /// INSERT OR FAIL should keep changes made by the statement before the error.
 /// Unlike ABORT (the default), FAIL does not roll back successful inserts within the same statement.
 fn test_insert_or_fail_keeps_prior_changes(tmp_db: TempDatabase) {
@@ -1728,6 +2274,42 @@ fn test_insert_or_fail_keeps_prior_changes(tmp_db: TempDatabase) {
             vec![Value::from_i64(3)], // This row should exist due to FAIL semantics
         ]
     );
+}
+
+#[turso_macros::test]
+/// The rows that INSERT OR FAIL and UPDATE OR FAIL keep count in both changes()
+/// and total_changes(), in autocommit mode and inside a transaction.
+fn test_or_fail_counts_kept_rows_in_total_changes(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    let counts = |conn: &Arc<Connection>| -> Vec<(i64, i64)> {
+        conn.exec_rows("SELECT changes(), total_changes()")
+    };
+
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'first'), (2, 'second')")
+        .unwrap();
+
+    let result = conn.execute("INSERT OR FAIL INTO t VALUES (3, 'third'), (1, 'conflict')");
+    assert!(matches!(result, Err(LimboError::Constraint(_))));
+    assert_eq!(counts(&conn), vec![(1, 3)]);
+
+    conn.execute("BEGIN").unwrap();
+    let result =
+        conn.execute("INSERT OR FAIL INTO t VALUES (4, 'fourth'), (5, 'fifth'), (1, 'conflict')");
+    assert!(matches!(result, Err(LimboError::Constraint(_))));
+    assert_eq!(counts(&conn), vec![(2, 5)]);
+    conn.execute("COMMIT").unwrap();
+
+    conn.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, val INTEGER UNIQUE)")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES (1, 10), (2, 20), (3, 30)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    let result = conn.execute("UPDATE OR FAIL u SET val = 40 WHERE id IN (1, 3)");
+    assert!(matches!(result, Err(LimboError::Constraint(_))));
+    assert_eq!(counts(&conn), vec![(1, 9)]);
+    conn.execute("COMMIT").unwrap();
 }
 
 #[turso_macros::test]
@@ -2239,4 +2821,59 @@ fn test_concurrent_autoincrement_no_database_busy(tmp_db: TempDatabase) {
         r1[0].0, r2[0].0,
         "Two autoincrement inserts got the same rowid"
     );
+}
+
+/// BEGIN IMMEDIATE emits a write Transaction for temp, but must not create the
+/// per-connection temp database just to lock it (SQLite treats it as a no-op
+/// while temp is not open). Creating it costs a temp file and an fsync on
+/// every new connection.
+#[turso_macros::test]
+fn test_begin_immediate_does_not_create_temp_database(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (x)").unwrap();
+    for sql in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+        conn.execute(sql).unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        conn.execute("COMMIT").unwrap();
+    }
+    let dbs: Vec<(i64, String, String)> = conn.exec_rows("PRAGMA database_list");
+    assert!(
+        dbs.iter().all(|(_, name, _)| name != "temp"),
+        "temp database should not be initialized: {dbs:?}"
+    );
+}
+
+/// When BEGIN IMMEDIATE skips the not-yet-created temp database, temp objects
+/// created later in the same transaction must still commit and roll back with it.
+#[turso_macros::test]
+fn test_begin_immediate_lazily_created_temp_follows_transaction(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (x)").unwrap();
+
+    // Temp created inside an IMMEDIATE transaction, then rolled back.
+    conn.execute("BEGIN IMMEDIATE").unwrap();
+    conn.execute("CREATE TEMP TABLE tt (x)").unwrap();
+    conn.execute("INSERT INTO tt VALUES (1)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    let rows: Vec<(String,)> =
+        conn.exec_rows("SELECT name FROM temp.sqlite_schema WHERE name = 'tt'");
+    assert!(rows.is_empty(), "temp table survived rollback: {rows:?}");
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
+    assert_eq!(rows, vec![(0,)]);
+
+    // Temp created inside an IMMEDIATE transaction, then committed.
+    conn.execute("BEGIN IMMEDIATE").unwrap();
+    conn.execute("CREATE TEMP TABLE tt (x)").unwrap();
+    conn.execute("INSERT INTO tt VALUES (1)").unwrap();
+    conn.execute("COMMIT").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM tt");
+    assert_eq!(rows, vec![(1,)]);
+
+    // Temp now exists, so BEGIN IMMEDIATE locks it and a rollback reverts it.
+    conn.execute("BEGIN IMMEDIATE").unwrap();
+    conn.execute("INSERT INTO tt VALUES (2)").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM tt");
+    assert_eq!(rows, vec![(1,)]);
 }

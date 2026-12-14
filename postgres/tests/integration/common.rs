@@ -2,7 +2,7 @@ use rand::{rng, RngCore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
-use turso_core::{Clock, Database, IO};
+use turso_core::{Clock, ConnectOpts, Database, SessionRole, IO};
 use turso_pg::Connection;
 
 /// Temp directories holding test databases, deleted when the test process exits.
@@ -29,14 +29,11 @@ pub struct TempDatabase {
     pub db: Arc<Database>,
 }
 
-unsafe impl Send for TempDatabase {}
-
 #[derive(Debug, Default, Clone)]
 pub struct TempDatabaseBuilder {
     db_name: Option<String>,
     opts: Option<turso_core::DatabaseOpts>,
     init_sql: Option<String>,
-    enable_mvcc: bool,
     enable_views: bool,
 }
 
@@ -121,7 +118,6 @@ impl TempDatabaseBuilder {
             db_name: None,
             opts: None,
             init_sql: None,
-            enable_mvcc: false,
             enable_views: false,
         }
     }
@@ -142,8 +138,8 @@ impl TempDatabaseBuilder {
         self
     }
 
-    pub fn with_mvcc(mut self, enable: bool) -> Self {
-        self.enable_mvcc = enable;
+    #[allow(dead_code)]
+    pub fn with_mvcc(self, _enable: bool) -> Self {
         self
     }
 
@@ -157,10 +153,7 @@ impl TempDatabaseBuilder {
         let mut opts = self
             .opts
             .unwrap_or_else(|| turso_core::DatabaseOpts::new().with_encryption(true));
-        opts = opts
-            .with_vacuum(true)
-            .with_without_rowid(true)
-            .with_custom_types(true);
+        opts = opts.with_without_rowid(true).with_custom_types(true);
 
         if self.enable_views {
             opts = opts.with_views(true);
@@ -192,12 +185,6 @@ impl TempDatabaseBuilder {
         )
         .unwrap();
 
-        if self.enable_mvcc {
-            let conn = db.connect().unwrap();
-            conn.pragma_update("journal_mode", "'mvcc'")
-                .expect("enable mvcc");
-        }
-
         TempDatabase {
             path: db_path,
             io,
@@ -213,10 +200,35 @@ impl TempDatabase {
     }
 
     pub fn connect_limbo(&self) -> Arc<turso_core::Connection> {
-        self.db.connect().unwrap()
+        self.db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap()
     }
 
     pub fn connect_postgres(&self) -> Connection {
-        Connection::new(self.connect_limbo())
+        Connection::connect(&self.db).unwrap()
+    }
+
+    /// Closes the database and opens the same file again.
+    #[allow(dead_code)]
+    pub fn reopen(self) -> TempDatabase {
+        let TempDatabase { path, io, db } = self;
+        assert_eq!(
+            Arc::strong_count(&db),
+            1,
+            "close every connection before reopening, or the cached database is reused"
+        );
+        drop(db);
+        let opts = turso_core::DatabaseOpts::new()
+            .with_encryption(true)
+            .with_custom_types(true);
+        let db = turso_pg::open_database_with_io(
+            io.clone(),
+            path.to_str().unwrap(),
+            turso_core::OpenFlags::default(),
+            opts,
+        )
+        .unwrap();
+        TempDatabase { path, io, db }
     }
 }

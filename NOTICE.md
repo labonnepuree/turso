@@ -8,6 +8,20 @@ Please visit our GitHub for more information:
 Dependencies
 ============
 
+This project depends on rustls, rustls-native-certs, and tokio-rustls, distributed by the rustls project:
+
+* License: licenses/bindings/rust/rustls-mit-license.md (MIT License)
+* License: licenses/bindings/rust/rustls-native-certs-mit-license.md (MIT License)
+* License: licenses/bindings/rust/tokio-rustls-mit-license.md (MIT License)
+* Homepage: https://github.com/rustls/rustls
+* Homepage: https://github.com/rustls/rustls-native-certs
+* Homepage: https://github.com/rustls/tokio-rustls
+
+This project depends on rustls-platform-verifier, distributed by the rustls project:
+
+* License: licenses/serverless/rust/rustls-platform-verifier-mit-license.md (MIT License)
+* Homepage: https://github.com/rustls/rustls-platform-verifier
+
 This product depends on Error Prone, distributed by the Error Prone project:
 
 * License: licenses/bindings/java/assertj-license.md (Apache License v2.0)
@@ -47,17 +61,34 @@ This project includes a vendored copy of crossbeam-skiplist (in `core/skiplist`)
 * License: licenses/core/crossbeam-skiplist-mit-license.md (MIT License)
 * Homepage: https://github.com/crossbeam-rs/crossbeam
 
+This project depends on anodized, distributed by the Anodized Project Contributors:
+
+* License: licenses/core/anodized-apache-license.md (Apache License v2.0)
+* License: licenses/core/anodized-mit-license.md (MIT License)
+* Homepage: https://github.com/anodized-rs/anodized
+
 This project depends on pastey, distributed by the pastey authors:
 
 * License: licenses/core/pastey-apache-license.md (Apache License v2.0)
 * License: licenses/core/pastey-mit-license.md (MIT License)
 * Homepage: https://github.com/AS1100K/pastey
 
+This project depends on tantivy-common, distributed by the Tantivy project authors:
+
+* License: licenses/core/tantivy-common-mit-license.md (MIT License)
+* Homepage: https://github.com/quickwit-oss/tantivy
+
 This project depends on windows-sys, distributed by the Microsoft:
 
 * License: licenses/core/windows-apache.license.md (Apache License v2.0)
 * License: licenses/core/windows-mit-license.md (MIT License)
 * Homepage: https://github.com/microsoft/windows-rs
+
+The sdk-kit build script depends on find-msvc-tools, distributed by the rust-lang project:
+
+* License: licenses/sdk-kit/find-msvc-tools-apache-license.md (Apache License v2.0)
+* License: licenses/sdk-kit/find-msvc-tools-mit-license.md (MIT License)
+* Homepage: https://github.com/rust-lang/cc-rs
 
 This project depends on SQLAlchemy, distributed by the SQLAlchemy authors:
 
@@ -73,3 +104,56 @@ The FTS profiler depends on spin, distributed by the spin-rs authors:
 
 * License: licenses/perf/spin-mit-license.md (MIT License)
 * Homepage: https://github.com/mvdnes/spin-rs
+
+The PostgreSQL frontend depends on Chumsky, distributed by the Chumsky authors:
+
+* License: licenses/chumsky-mit-license.md (MIT License)
+* Homepage: https://codeberg.org/zesterer/chumsky
+
+The generator of the PostgreSQL catalog tables uses prettyplease, distributed
+by David Tolnay:
+
+* License: licenses/prettyplease-mit-license.md (MIT License)
+* Homepage: https://github.com/dtolnay/prettyplease
+
+The PostgreSQL dump fuzzer uses Hegel, distributed by Antithesis, LLC:
+
+* License: licenses/testing/hegeltest-mit-license.md (MIT License)
+* Homepage: https://github.com/hegeldev/hegel-rust
+
+The PostgreSQL dump fuzzer uses comfy-table, distributed by its authors:
+
+* License: licenses/testing/comfy-table-mit-license.md (MIT License)
+* Homepage: https://github.com/nukesor/comfy-table
+
+postgres/catalog/upstream/postgres.bki is the file that PostgreSQL's genbki.pl
+generates from the catalog data files of the PostgreSQL source tree.
+postgres/catalog/upstream/initdb.bki has the rows of the system catalogs of a
+cluster that PostgreSQL's initdb made. postgres/catalog/src/generated.rs is
+generated from those two files:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org/
+
+The numeric type in core/numeric/decimal.rs and core/numeric/decimal/ is a
+port to Rust of parts of src/backend/utils/adt/numeric.c of PostgreSQL:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org/
+
+The PostgreSQL frontend vendors the default bool, integer, float, and bytea
+text-formatting routines from pgwire 0.36.3 in
+postgres/frontend/copy/pgwire_text.rs, with local buffer and API adaptations:
+
+* License: licenses/pgwire-mit-license.md (MIT License)
+* Homepage: https://github.com/sunng87/pgwire
+
+The PostgreSQL frontend depends on hex, distributed by its authors:
+
+* License: licenses/hex-mit-license.md (MIT License)
+* Homepage: https://github.com/KokaKiwi/rust-hex
+
+The PostgreSQL frontend depends on Ryū, distributed by its authors:
+
+* License: licenses/ryu-boost-license.md (Boost Software License 1.0)
+* Homepage: https://github.com/dtolnay/ryu

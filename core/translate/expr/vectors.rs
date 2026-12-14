@@ -25,7 +25,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Register(_) => 1,
+        Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => 1,
         Expr::Case {
             base,
             when_then_pairs,
@@ -77,6 +77,16 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
                 if evs_arg != 1 {
                     crate::bail_parse_error!("row value misused");
                 }
+            }
+            1
+        }
+        Expr::MergedColumn(columns) => {
+            // A merged USING column holds plain table columns, so it is never a row value.
+            for column in columns {
+                turso_assert!(
+                    expr_vector_size(column)? == 1,
+                    "a merged column must hold single values"
+                );
             }
             1
         }
@@ -150,7 +160,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Variable(_) => 1,
+        Expr::Parameter(_) => 1,
         Expr::SubqueryResult { query_type, .. } => match query_type {
             SubqueryType::Exists { .. } => 1,
             SubqueryType::In { .. } => 1,

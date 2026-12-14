@@ -6,6 +6,7 @@
 <p align="center">
   An in-process SQL database, compatible with SQLite, and now with a Postgres frontend too.
 </p>
+<p align="center"><b>English</b> | <a href="./README.zh-CN.md">简体中文</a> | <a href="./README.fi.md">Suomi</a></p>
 
 <p align="center">
   <a title="Build Status" target="_blank" href="https://github.com/tursodatabase/turso/actions/workflows/rust.yml"><img src="https://img.shields.io/github/actions/workflow/status/tursodatabase/turso/rust.yml?style=flat-square"></a>
@@ -14,6 +15,7 @@
   <a title="JavaScript" target="_blank" href="https://www.npmjs.com/package/@tursodatabase/database"><img alt="NPM" src="https://img.shields.io/npm/v/@tursodatabase/database"></a>
   <a title="Python" target="_blank" href="https://pypi.org/project/pyturso/"><img alt="PyPI" src="https://img.shields.io/pypi/v/pyturso"></a>
   <a title="Java" target="_blank" href="https://central.sonatype.com/artifact/tech.turso/turso"><img alt="Maven Central" src="https://img.shields.io/maven-central/v/tech.turso/turso"></a>
+  <a title=".NET" target="_blank" href="https://www.nuget.org/packages/Turso.Data.Sqlite.Provider"><img alt="NuGet" src="https://img.shields.io/nuget/v/Turso.Data.Sqlite.Provider"></a>
   <a title="MIT" target="_blank" href="https://github.com/tursodatabase/turso/blob/main/LICENSE.md"><img src="http://img.shields.io/badge/license-MIT-orange.svg?style=flat-square"></a>
   <br>
   <a title="GitHub Pull Requests" target="_blank" href="https://github.com/tursodatabase/turso/pulls"><img src="https://img.shields.io/github/issues-pr-closed/tursodatabase/turso.svg?style=flat-square&color=FF9966"></a>
@@ -479,8 +481,6 @@ Thanks to all the partners of Turso!
 <a href="https://antithesis.com/"><img src="assets/antithesis.jpg" width="400"></a>
 
 <a href="https://blacksmith.sh"><img src="assets/blacksmith.svg" width="400"></a>
-
-<a href="https://nyrkio.com/"><img src="assets/turso-nyrkio.png" width="400"></a>
 
 ## Contributors
 

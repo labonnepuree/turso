@@ -1,785 +1,182 @@
-use crate::sync::Arc;
-use crate::{turso_assert, turso_assert_greater_than_or_equal};
-
 use super::plan::NamedWindowBound;
 use super::{
     expr::{walk_expr, walk_expr_mut},
     plan::{
-        Aggregate, ColumnMask, ColumnUsedMask, Distinctness, EvalAt, IterationDirection, JoinInfo,
-        JoinOrderMember, JoinType as PlanJoinType, JoinedTable, Operation, OuterQueryReference,
-        Plan, QueryDestination, ResultSetColumn, Scan, TableReferences, WhereTerm,
+        Aggregate, Distinctness, EvalAt, JoinInfo, JoinOrderMember, JoinOrigin, Operation,
+        ResultSetColumn, TableReferences, WhereTerm, WhereTermOrigin,
     },
-    select::{prepare_select_plan, prepare_select_plan_from_arms},
 };
+use crate::ast::{self, Expr, Over, TableInternalId};
+use crate::dialect::ClauseKind;
 use crate::translate::plan::BitSet;
+use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
     expr::{
-        expr_contains_nondeterministic_scalar_function, expr_vector_size, unwrap_parens,
-        BindingBehavior, WalkControl,
+        expr_contains_function_that_changes_within_statement,
+        expr_contains_nondeterministic_scalar_function, expr_vector_size, BindScope, WalkControl,
     },
-    plan::{NonFromClauseSubquery, SubqueryState},
+    plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
+    select::{bare_name, clause_visibility},
 };
 use crate::{
     ast::Limit,
     function::Func,
-    schema::Table,
     util::{exprs_are_equivalent, normalize_ident},
     Result,
 };
 use crate::{
-    function::{AccumulatorFunc, AggFunc, ExtFunc, WindowFunc},
-    translate::expr::bind_and_rewrite_expr,
-};
-use crate::{
-    translate::plan::{Window, WindowFunction},
+    function::{AccumulatorFunc, AggFunc, WindowFunc},
+    sync::Arc,
+    translate::expr::bind_names_and_subqueries,
     vdbe::builder::ProgramBuilder,
 };
-use smallvec::SmallVec;
-use turso_parser::ast::{
-    self, As, Expr, FromClause, JoinType, Materialized, Over, QualifiedName, Select,
-    TableInternalId, With,
-};
-
-/// Data needed to plan each reference to a CTE separately.
-///
-/// Separate plans prevent two references from accidentally sharing table IDs
-/// or cursor IDs unless the CTE is deliberately materialized once.
-struct CteDefinition {
-    /// Identifies materialized results shared by references to this CTE.
-    cte_id: usize,
-    /// Normalized CTE name.
-    name: String,
-    /// SELECT syntax used to build a plan for each reference.
-    select: Select,
-    /// Explicit column names from `WITH t(a, b) AS (...)`.
-    explicit_columns: Vec<String>,
-    /// Other CTE definitions referenced by this CTE.
-    referenced_cte_indices: SmallVec<[usize; 2]>,
-    /// True when `AS MATERIALIZED` requires one stored result.
-    materialize_hint: bool,
-    /// The CTE body contains a reference to its own name.
-    references_itself: bool,
-}
-
-fn collect_cte_definitions(with: With, program: &mut ProgramBuilder) -> Result<Vec<CteDefinition>> {
-    let mut definitions = Vec::with_capacity(with.ctes.len());
-    let mut referenced_table_names_by_cte = Vec::with_capacity(with.ctes.len());
-
-    for cte in with.ctes {
-        let name = normalize_ident(cte.tbl_name.as_str());
-        if definitions
-            .iter()
-            .any(|definition: &CteDefinition| definition.name == name)
-        {
-            crate::bail_parse_error!("duplicate WITH table name: {}", cte.tbl_name.as_str());
-        }
-
-        let mut referenced_table_names = Vec::new();
-        collect_from_clause_table_refs(&cte.select, &mut referenced_table_names);
-        let references_itself = RecursiveRefCounter { cte_name: &name }
-            .count_select(&cte.select, &mut RecursiveRefScope::new())
-            > 0;
-        referenced_table_names_by_cte.push(referenced_table_names);
-        definitions.push(CteDefinition {
-            cte_id: program.alloc_cte_id(),
-            name,
-            select: cte.select,
-            explicit_columns: cte
-                .columns
-                .iter()
-                .map(|column| normalize_ident(column.col_name.as_str()))
-                .collect(),
-            referenced_cte_indices: SmallVec::new(),
-            materialize_hint: cte.materialized == Materialized::Yes,
-            references_itself,
-        });
-    }
-
-    for (cte_index, referenced_table_names) in referenced_table_names_by_cte.iter().enumerate() {
-        definitions[cte_index].referenced_cte_indices = definitions
-            .iter()
-            .enumerate()
-            .filter(|(candidate_index, definition)| {
-                *candidate_index != cte_index && referenced_table_names.contains(&definition.name)
-            })
-            .map(|(candidate_index, _)| candidate_index)
-            .collect();
-    }
-    Ok(definitions)
-}
-
-/// Collect all table names referenced in a SELECT's FROM clause.
-/// Used to determine which earlier CTEs a CTE directly depends on.
-fn collect_from_clause_table_refs(select: &Select, out: &mut Vec<String>) {
-    collect_from_select_body(&select.body, out);
-    collect_subquery_table_refs_in_select_exprs(select, out);
-}
-
-fn collect_from_select_body(body: &ast::SelectBody, out: &mut Vec<String>) {
-    collect_from_one_select(&body.select, out);
-    for compound in &body.compounds {
-        collect_from_one_select(&compound.select, out);
-    }
-}
-
-fn collect_from_one_select(one: &ast::OneSelect, out: &mut Vec<String>) {
-    match one {
-        ast::OneSelect::Select { from, .. } => {
-            if let Some(from_clause) = from {
-                collect_from_select_table(&from_clause.select, out);
-                for join in &from_clause.joins {
-                    collect_from_select_table(&join.table, out);
-                }
-            }
-        }
-        ast::OneSelect::Values(_) => {}
-    }
-}
-
-/// Counts references to a recursive CTE's own name the way SQLite's name
-/// resolution does:
-/// - a nested `WITH` that redefines the name shadows it for that subtree, and
-/// - references inside a nested CTE body only count when that CTE is itself
-///   referenced (an unused nested CTE that mentions the recursive table does
-///   not make the query recursive), weighted by how many references its body
-///   contains.
-struct RecursiveRefCounter<'a> {
-    cte_name: &'a str,
-}
-
-/// Names visible at the current point, innermost last. Each entry carries the
-/// number of recursive references that using the name implies: 0 for a name
-/// that shadows the recursive table, and the body's own reference count for
-/// any other nested CTE.
-type RecursiveRefScope = Vec<(String, usize)>;
-
-impl RecursiveRefCounter<'_> {
-    /// The number of recursive references implied by referring to `name`.
-    fn name_weight(&self, name: &str, scope: &RecursiveRefScope) -> usize {
-        for (scope_name, weight) in scope.iter().rev() {
-            if scope_name == name {
-                return *weight;
-            }
-        }
-        usize::from(name == self.cte_name)
-    }
-
-    /// Brings the CTEs of a nested `WITH` into scope with their reference
-    /// weights. The caller is responsible for truncating `scope` afterwards.
-    fn push_nested_ctes(&self, with: Option<&With>, scope: &mut RecursiveRefScope) {
-        let Some(with) = with else {
-            return;
-        };
-        for cte in &with.ctes {
-            let name = normalize_ident(cte.tbl_name.as_str());
-            // The CTE's own name is visible inside its body, where it refers
-            // to the nested CTE itself rather than the recursive table.
-            scope.push((name, 0));
-            let weight = self.count_select(&cte.select, scope);
-            scope.last_mut().expect("scope entry pushed above").1 = weight;
-        }
-    }
-
-    fn count_select(&self, select: &Select, scope: &mut RecursiveRefScope) -> usize {
-        let scope_base = scope.len();
-        self.push_nested_ctes(select.with.as_ref(), scope);
-        let mut count = self.count_one_select(&select.body.select, scope);
-        for compound in &select.body.compounds {
-            count += self.count_one_select(&compound.select, scope);
-        }
-        for sorted in &select.order_by {
-            count += self.count_expr(&sorted.expr, scope);
-        }
-        if let Some(limit) = &select.limit {
-            count += self.count_expr(&limit.expr, scope);
-            if let Some(offset) = &limit.offset {
-                count += self.count_expr(offset, scope);
-            }
-        }
-        scope.truncate(scope_base);
-        count
-    }
-
-    fn count_one_select(&self, one: &ast::OneSelect, scope: &mut RecursiveRefScope) -> usize {
-        match one {
-            ast::OneSelect::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                window_clause,
-                ..
-            } => {
-                let mut count = 0;
-                if let Some(from) = from {
-                    count += self.count_from_table(&from.select, scope);
-                    for join in &from.joins {
-                        count += self.count_from_table(&join.table, scope);
-                        if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                            count += self.count_expr(expr, scope);
-                        }
-                    }
-                }
-                for column in columns {
-                    if let ast::ResultColumn::Expr(expr, _) = column {
-                        count += self.count_expr(expr, scope);
-                    }
-                }
-                if let Some(expr) = where_clause {
-                    count += self.count_expr(expr, scope);
-                }
-                if let Some(group_by) = group_by {
-                    for expr in &group_by.exprs {
-                        count += self.count_expr(expr, scope);
-                    }
-                    if let Some(having) = &group_by.having {
-                        count += self.count_expr(having, scope);
-                    }
-                }
-                for window_def in window_clause {
-                    count += self.count_window(&window_def.window, scope);
-                }
-                count
-            }
-            ast::OneSelect::Values(rows) => rows
-                .iter()
-                .flatten()
-                .map(|expr| self.count_expr(expr, scope))
-                .sum(),
-        }
-    }
-
-    fn count_from_table(&self, table: &ast::SelectTable, scope: &mut RecursiveRefScope) -> usize {
-        match table {
-            ast::SelectTable::Table(name, _, _) => {
-                if name.db_name.is_none() {
-                    self.name_weight(&normalize_ident(name.name.as_str()), scope)
-                } else {
-                    0
-                }
-            }
-            ast::SelectTable::TableCall(name, args, _) => {
-                let mut count = if name.db_name.is_none() {
-                    self.name_weight(&normalize_ident(name.name.as_str()), scope)
-                } else {
-                    0
-                };
-                for arg in args {
-                    count += self.count_expr(arg, scope);
-                }
-                count
-            }
-            ast::SelectTable::Select(subselect, _) => self.count_select(subselect, scope),
-            ast::SelectTable::Sub(from, _) => {
-                let mut count = self.count_from_table(&from.select, scope);
-                for join in &from.joins {
-                    count += self.count_from_table(&join.table, scope);
-                    if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                        count += self.count_expr(expr, scope);
-                    }
-                }
-                count
-            }
-        }
-    }
-
-    fn count_window(&self, window: &ast::Window, scope: &mut RecursiveRefScope) -> usize {
-        let mut count = 0;
-        for expr in &window.partition_by {
-            count += self.count_expr(expr, scope);
-        }
-        for sorted in &window.order_by {
-            count += self.count_expr(&sorted.expr, scope);
-        }
-        if let Some(frame_clause) = &window.frame_clause {
-            for bound in std::iter::once(&frame_clause.start).chain(frame_clause.end.as_ref()) {
-                if let ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) = bound {
-                    count += self.count_expr(expr, scope);
-                }
-            }
-        }
-        count
-    }
-
-    fn count_expr(&self, expr: &Expr, scope: &mut RecursiveRefScope) -> usize {
-        let mut count = 0;
-        let _ = walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
-            match node {
-                Expr::Exists(select) | Expr::Subquery(select) => {
-                    count += self.count_select(select, scope);
-                    Ok(WalkControl::SkipChildren)
-                }
-                Expr::InSelect { rhs, .. } => {
-                    count += self.count_select(rhs, scope);
-                    // The walker does not descend into the subquery, only the
-                    // left-hand side expression.
-                    Ok(WalkControl::Continue)
-                }
-                _ => Ok(WalkControl::Continue),
-            }
-        });
-        count
-    }
-
-    /// Returns `(top_level_from_count, total_count)` for one arm of a
-    /// recursive CTE body: direct references to the recursive table in the
-    /// arm's FROM clause, and all references reachable from the arm.
-    fn count_arm(&self, one: &ast::OneSelect, scope: &mut RecursiveRefScope) -> (usize, usize) {
-        fn count_direct_in_from_table(
-            counter: &RecursiveRefCounter,
-            table: &ast::SelectTable,
-            scope: &RecursiveRefScope,
-        ) -> usize {
-            match table {
-                ast::SelectTable::Table(name, _, _) | ast::SelectTable::TableCall(name, _, _) => {
-                    if name.db_name.is_some() {
-                        return 0;
-                    }
-                    let name = normalize_ident(name.name.as_str());
-                    // A direct reference only counts when nothing shadows the
-                    // recursive table's name.
-                    usize::from(
-                        name == counter.cte_name
-                            && !scope.iter().any(|(scope_name, _)| *scope_name == name),
-                    )
-                }
-                ast::SelectTable::Select(_, _) => 0,
-                ast::SelectTable::Sub(from, _) => {
-                    count_direct_in_from_table(counter, &from.select, scope)
-                        + from
-                            .joins
-                            .iter()
-                            .map(|join| count_direct_in_from_table(counter, &join.table, scope))
-                            .sum::<usize>()
-                }
-            }
-        }
-
-        let top_level_from_count = if let ast::OneSelect::Select {
-            from: Some(from), ..
-        } = one
-        {
-            count_direct_in_from_table(self, &from.select, scope)
-                + from
-                    .joins
-                    .iter()
-                    .map(|join| count_direct_in_from_table(self, &join.table, scope))
-                    .sum::<usize>()
-        } else {
-            0
-        };
-        let total_count = self.count_one_select(one, scope);
-        (top_level_from_count, total_count)
-    }
-}
-
-fn collect_from_select_table(table: &ast::SelectTable, out: &mut Vec<String>) {
-    match table {
-        ast::SelectTable::Table(qualified_name, _, _) => {
-            if qualified_name.db_name.is_none() {
-                out.push(normalize_ident(qualified_name.name.as_str()));
-            }
-        }
-        ast::SelectTable::TableCall(qualified_name, args, _) => {
-            if qualified_name.db_name.is_none() {
-                out.push(normalize_ident(qualified_name.name.as_str()));
-            }
-            for arg in args {
-                collect_subquery_table_refs_in_expr(arg, out);
-            }
-        }
-        ast::SelectTable::Select(subselect, _) => {
-            collect_from_clause_table_refs(subselect, out);
-        }
-        ast::SelectTable::Sub(from_clause, _) => {
-            collect_from_select_table(&from_clause.select, out);
-            for join in &from_clause.joins {
-                collect_from_select_table(&join.table, out);
-                if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                    collect_subquery_table_refs_in_expr(expr, out);
-                }
-            }
-        }
-    }
-}
-
-/// Collect table references from subqueries embedded in expressions.
-fn collect_subquery_table_refs_in_select_exprs(select: &Select, out: &mut Vec<String>) {
-    collect_subquery_table_refs_in_one_select(&select.body.select, out);
-    for compound in &select.body.compounds {
-        collect_subquery_table_refs_in_one_select(&compound.select, out);
-    }
-
-    for sorted in &select.order_by {
-        collect_subquery_table_refs_in_expr(&sorted.expr, out);
-    }
-
-    if let Some(limit) = &select.limit {
-        collect_subquery_table_refs_in_expr(&limit.expr, out);
-        if let Some(offset) = &limit.offset {
-            collect_subquery_table_refs_in_expr(offset, out);
-        }
-    }
-}
-
-fn collect_subquery_table_refs_in_one_select(one: &ast::OneSelect, out: &mut Vec<String>) {
-    match one {
-        ast::OneSelect::Select {
-            columns,
-            where_clause,
-            group_by,
-            ..
-        } => {
-            for column in columns {
-                if let ast::ResultColumn::Expr(expr, _) = column {
-                    collect_subquery_table_refs_in_expr(expr, out);
-                }
-            }
-            if let Some(expr) = where_clause {
-                collect_subquery_table_refs_in_expr(expr, out);
-            }
-            if let Some(group_by) = group_by {
-                for expr in &group_by.exprs {
-                    collect_subquery_table_refs_in_expr(expr, out);
-                }
-                if let Some(having) = &group_by.having {
-                    collect_subquery_table_refs_in_expr(having, out);
-                }
-            }
-            if let ast::OneSelect::Select {
-                from: Some(from), ..
-            } = one
-            {
-                for join in &from.joins {
-                    if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                        collect_subquery_table_refs_in_expr(expr, out);
-                    }
-                }
-            }
-        }
-        ast::OneSelect::Values(rows) => {
-            for row in rows {
-                for expr in row {
-                    collect_subquery_table_refs_in_expr(expr, out);
-                }
-            }
-        }
-    }
-}
-
-fn collect_subquery_table_refs_in_expr(expr: &Expr, out: &mut Vec<String>) {
-    let _ = walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
-        match node {
-            Expr::Exists(select) | Expr::Subquery(select) => {
-                collect_from_clause_table_refs(select, out);
-                Ok(WalkControl::SkipChildren)
-            }
-            Expr::InSelect { rhs, .. } => {
-                collect_from_clause_table_refs(rhs, out);
-                Ok(WalkControl::SkipChildren)
-            }
-            _ => Ok(WalkControl::Continue),
-        }
-    });
-}
 
 /// Valid ways to refer to the rowid of a btree table.
 pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
-/// This function walks the expression tree and identifies aggregate
-/// and window functions.
-///
-/// # Window functions
-/// - If `windows` is `Some`, window functions will be resolved against the
-///   provided set of windows or added to it if not present.
-/// - If `windows` is `None`, any encountered window function is treated
-///   as a misuse and results in a parse error.
-///
-/// # Aggregates
-/// Aggregate functions are always allowed. They are collected in `aggs`.
-///
-/// # Returns
-/// - `Ok(true)` if at least one aggregate function was found.
-/// - `Ok(false)` if no aggregates were found.
-/// - `Err(..)` if an invalid function usage is detected (e.g., window
-///   function encountered while `windows` is `None`).
-pub fn resolve_window_and_aggregate_functions(
-    top_level_expr: &Expr,
-    resolver: &Resolver,
+/// Adds the aggregate call `expr`, which has no OVER clause, to `aggs` unless
+/// an equivalent call is there, as SQLite's analyzeAggregate adds it to the
+/// AggInfo of its query.
+pub(crate) fn add_aggregate(
     aggs: &mut Vec<Aggregate>,
-    mut windows: Option<&mut Vec<Window>>,
-    named_windows: &mut [crate::translate::plan::NamedWindowDef],
-) -> Result<bool> {
-    let mut contains_aggregates = false;
-    walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
-        match expr {
-            Expr::FunctionCall {
-                name,
-                args,
-                distinctness,
-                filter_over,
-                order_by,
-                within_group,
-            } => {
-                let ordered_set_func = ordered_set_agg_func(&normalize_ident(name.as_str()));
-
-                if !within_group.is_empty() {
-                    let new_agg = build_ordered_set_aggregate(
-                        name,
-                        args,
-                        distinctness.as_ref(),
-                        order_by,
-                        within_group,
-                        filter_over,
-                        ordered_set_func,
-                    )?;
-                    add_aggregate_if_not_exists(
-                        aggs,
-                        expr,
-                        &new_agg.args,
-                        Distinctness::NonDistinct,
-                        new_agg.func,
-                        filter_over.filter_clause.as_deref().cloned(),
-                    )?;
-                    contains_aggregates = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-
-                // Ordered-set aggregates are only meaningful with WITHIN GROUP. mode() in
-                // particular has no plain-aggregate form, so reject it early with a clear error.
-                if matches!(ordered_set_func, Some(AggFunc::Mode)) {
-                    crate::bail_parse_error!(
-                        "mode() requires a WITHIN GROUP (ORDER BY ...) clause"
-                    );
-                }
-
-                if !order_by.is_empty() {
-                    crate::bail_parse_error!(
-                        "ORDER BY clause is not supported yet in aggregate functions"
-                    );
-                }
-                let args_count = args.len();
-                let distinctness = Distinctness::from_ast(distinctness.as_ref());
-
-                match Func::resolve_function(name.as_str(), args_count)? {
-                    Some(Func::Agg(f)) => {
-                        if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                            link_with_window(
-                                windows.as_deref_mut(),
-                                named_windows,
-                                resolver,
-                                expr,
-                                AccumulatorFunc::Agg(f),
-                                over_clause,
-                                filter_over.filter_clause.as_deref(),
-                                distinctness,
-                            )?;
-                        } else {
-                            add_aggregate_if_not_exists(
-                                aggs,
-                                expr,
-                                args,
-                                distinctness,
-                                f,
-                                filter_over.filter_clause.as_deref().cloned(),
-                            )?;
-                            contains_aggregates = true;
-                        }
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    Some(Func::Window(f)) => {
-                        if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                            link_with_window(
-                                windows.as_deref_mut(),
-                                named_windows,
-                                resolver,
-                                expr,
-                                AccumulatorFunc::Window(f),
-                                over_clause,
-                                filter_over.filter_clause.as_deref(),
-                                distinctness,
-                            )?;
-                        } else {
-                            crate::bail_parse_error!("misuse of window function {}()", f);
-                        }
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    None => {
-                        if let Some(f) = resolver
-                            .symbol_table
-                            .resolve_function(name.as_str(), args_count)
-                        {
-                            let func = AggFunc::External(f.func.clone().into());
-                            if let ExtFunc::Aggregate { .. } = f.as_ref().func {
-                                if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                                    link_with_window(
-                                        windows.as_deref_mut(),
-                                        named_windows,
-                                        resolver,
-                                        expr,
-                                        AccumulatorFunc::Agg(func),
-                                        over_clause,
-                                        filter_over.filter_clause.as_deref(),
-                                        distinctness,
-                                    )?;
-                                } else {
-                                    add_aggregate_if_not_exists(
-                                        aggs,
-                                        expr,
-                                        args,
-                                        distinctness,
-                                        func,
-                                        filter_over.filter_clause.as_deref().cloned(),
-                                    )?;
-                                    contains_aggregates = true;
-                                }
-                                return Ok(WalkControl::SkipChildren);
-                            }
-                        }
-                    }
-                    _ => {
-                        if filter_over.over_clause.is_some() {
-                            crate::bail_parse_error!(
-                                "{} may not be used as a window function",
-                                name.as_str()
-                            );
-                        }
-                    }
-                }
-            }
-            Expr::FunctionCallStar { name, filter_over } => {
-                match Func::resolve_function(name.as_str(), 0)? {
-                    Some(Func::Agg(f)) => {
-                        if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                            link_with_window(
-                                windows.as_deref_mut(),
-                                named_windows,
-                                resolver,
-                                expr,
-                                AccumulatorFunc::Agg(f),
-                                over_clause,
-                                filter_over.filter_clause.as_deref(),
-                                Distinctness::NonDistinct,
-                            )?;
-                        } else {
-                            add_aggregate_if_not_exists(
-                                aggs,
-                                expr,
-                                &[],
-                                Distinctness::NonDistinct,
-                                f,
-                                filter_over.filter_clause.as_deref().cloned(),
-                            )?;
-                            contains_aggregates = true;
-                        }
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    Some(Func::Window(f)) => {
-                        if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                            link_with_window(
-                                windows.as_deref_mut(),
-                                named_windows,
-                                resolver,
-                                expr,
-                                AccumulatorFunc::Window(f),
-                                over_clause,
-                                filter_over.filter_clause.as_deref(),
-                                Distinctness::NonDistinct,
-                            )?;
-                        } else {
-                            crate::bail_parse_error!("misuse of window function {}()", f);
-                        }
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    Some(func) => {
-                        if filter_over.over_clause.is_some() {
-                            crate::bail_parse_error!(
-                                "{} may not be used as a window function",
-                                name.as_str()
-                            );
-                        }
-
-                        // Check if the function supports (*) syntax using centralized logic
-                        if func.supports_star_syntax() {
-                            return Ok(WalkControl::Continue);
-                        } else {
-                            crate::bail_parse_error!(
-                                "wrong number of arguments to function {}()",
-                                name.as_str()
-                            );
-                        }
-                    }
-                    None => {
-                        if let Some(f) = resolver.symbol_table.resolve_function(name.as_str(), 0) {
-                            let func = AggFunc::External(f.func.clone().into());
-                            if let ExtFunc::Aggregate { .. } = f.as_ref().func {
-                                if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                                    link_with_window(
-                                        windows.as_deref_mut(),
-                                        named_windows,
-                                        resolver,
-                                        expr,
-                                        AccumulatorFunc::Agg(func),
-                                        over_clause,
-                                        filter_over.filter_clause.as_deref(),
-                                        Distinctness::NonDistinct,
-                                    )?;
-                                } else {
-                                    add_aggregate_if_not_exists(
-                                        aggs,
-                                        expr,
-                                        &[],
-                                        Distinctness::NonDistinct,
-                                        func,
-                                        filter_over.filter_clause.as_deref().cloned(),
-                                    )?;
-                                    contains_aggregates = true;
-                                }
-                                return Ok(WalkControl::SkipChildren);
-                            }
-                        } else {
-                            crate::bail_parse_error!("no such function: {}", name.as_str());
-                        }
-                    }
-                }
-            }
-            _ => {}
+    expr: &Expr,
+    resolver: &Resolver,
+) -> Result<()> {
+    let (name, args, distinctness, filter_over, order_by, within_group) = match expr {
+        Expr::FunctionCall {
+            name,
+            args,
+            distinctness,
+            filter_over,
+            order_by,
+            within_group,
+            schema_expr: _schema_expr,
+        } => (
+            name,
+            args.as_slice(),
+            distinctness.as_ref(),
+            filter_over,
+            order_by.as_slice(),
+            within_group.as_slice(),
+        ),
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, &[][..], None, filter_over, &[][..], &[][..]),
+        _ => unreachable!("an aggregate call is a function call"),
+    };
+    let filter_expr = filter_over.filter_clause.as_deref().cloned();
+    if !within_group.is_empty() {
+        let ordered_set = build_ordered_set_aggregate(
+            name,
+            args,
+            distinctness,
+            order_by,
+            within_group,
+            filter_over,
+        )?;
+        return add_aggregate_if_not_exists(
+            aggs,
+            expr,
+            &ordered_set.args,
+            Distinctness::NonDistinct,
+            ordered_set.func,
+            filter_expr,
+        );
+    }
+    let func = match resolver.resolve_function(name.as_str(), args.len())? {
+        Some(Func::Agg(f)) => f,
+        Some(Func::External(f)) if f.func.is_aggregate() => {
+            AggFunc::External(f.func.clone().into())
         }
-
-        Ok(WalkControl::Continue)
-    })?;
-
-    Ok(contains_aggregates)
+        _ => unreachable!("aggregate_call_name found an aggregate"),
+    };
+    add_aggregate_if_not_exists(
+        aggs,
+        expr,
+        args,
+        Distinctness::from_ast(distinctness),
+        func,
+        filter_expr,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn link_with_window(
+/// Links the window function call `expr` to its window in `windows`, as
+/// SQLite's sqlite3WindowLink. `windows` is `None` in a clause that cannot
+/// call a window function (SQLite's NC_AllowWin is not set). Does nothing
+/// when `expr` is not a call of a known window or aggregate function.
+pub(crate) fn link_window_function(
     windows: Option<&mut Vec<Window>>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
     resolver: &Resolver,
     expr: &Expr,
-    func: AccumulatorFunc,
-    over_clause: &Over,
-    filter_clause: Option<&Expr>,
-    distinctness: Distinctness,
 ) -> Result<()> {
-    if distinctness.is_distinct() {
+    let (name, args_count, distinctness, filter_over, order_by, within_group) = match expr {
+        Expr::FunctionCall {
+            name,
+            args,
+            distinctness,
+            filter_over,
+            order_by,
+            within_group,
+            schema_expr: _schema_expr,
+        } => (
+            name,
+            args.len(),
+            distinctness.as_ref(),
+            filter_over,
+            order_by.as_slice(),
+            within_group.as_slice(),
+        ),
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, 0, None, filter_over, &[][..], &[][..]),
+        _ => return Ok(()),
+    };
+    if !within_group.is_empty() {
+        // The builder reports the first error that SQL with WITHIN GROUP and
+        // OVER has. For a function that is not an ordered-set aggregate, such
+        // as sum(), that is "WITHIN GROUP is not supported", not the OVER error.
+        build_ordered_set_aggregate(name, &[], distinctness, order_by, within_group, filter_over)?;
+        unreachable!("an ordered-set aggregate cannot have an OVER clause");
+    }
+    let func = match resolver.resolve_function(name.as_str(), args_count)? {
+        Some(Func::Agg(f)) => AccumulatorFunc::Agg(f),
+        Some(Func::Window(f)) => AccumulatorFunc::Window(f),
+        Some(Func::External(f)) if f.func.is_aggregate() => {
+            AccumulatorFunc::Agg(AggFunc::External(f.func.clone().into()))
+        }
+        _ => return Ok(()),
+    };
+    let Some(over_clause) = filter_over.over_clause.as_deref() else {
+        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+    };
+    if !order_by.is_empty() {
+        crate::bail_parse_error!(
+            "ORDER BY may not be used with non-aggregate {}()",
+            name.as_str()
+        );
+    }
+    if distinctness.is_some() {
         crate::bail_parse_error!("DISTINCT is not supported for window functions");
     }
-    if let AccumulatorFunc::Agg(AggFunc::External(_)) = &func {
-        let name = match expr {
-            Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. } => name.as_str(),
-            _ => "extension aggregate",
-        };
+    if windows.is_none() {
+        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+    }
+    if matches!(func, AccumulatorFunc::Agg(AggFunc::External(_))) {
         crate::bail_parse_error!(
-            "{name}() is an extension aggregate and cannot be used as a window function"
+            "{}() is an extension aggregate and cannot be used as a window function",
+            name.as_str()
         );
     }
     // FILTER decides which input rows contribute to a running aggregate, so
     // it is only meaningful for aggregating window functions. Non-aggregate
     // ones (`row_number`/`lag`/`lead`) have nothing to filter.
-    if matches!(func, AccumulatorFunc::Window(_)) && filter_clause.is_some() {
+    if matches!(func, AccumulatorFunc::Window(_)) && filter_over.filter_clause.is_some() {
         crate::bail_parse_error!("FILTER clause may only be used with aggregate window functions");
     }
     expr_vector_size(expr)?;
@@ -867,12 +264,6 @@ fn link_with_window(
             original_expr: expr.clone(),
             rewritten: None,
         });
-    } else {
-        let func_name = match &func {
-            AccumulatorFunc::Agg(f) => f.as_str().to_string(),
-            AccumulatorFunc::Window(f) => f.to_string(),
-        };
-        crate::bail_parse_error!("misuse of window function {}()", func_name);
     }
     Ok(())
 }
@@ -888,8 +279,8 @@ fn resolve_effective_frame(
     func: &AccumulatorFunc,
     user_frame: Option<crate::translate::plan::Frame>,
 ) -> Result<crate::translate::plan::Frame> {
-    use crate::translate::plan::{Frame, FrameBoundary};
-    use turso_parser::ast::FrameMode;
+    use crate::ast::{FrameBound, FrameMode};
+    use crate::translate::plan::Frame;
 
     // Built-ins with a coerced frame ignore the user clause entirely
     // (`Some(_)` from `coerced_frame()`). The rest honor it.
@@ -902,8 +293,8 @@ fn resolve_effective_frame(
     let Some(frame) = user_frame else {
         return Ok(Frame {
             mode: FrameMode::Range,
-            start: FrameBoundary::UnboundedPreceding,
-            end: FrameBoundary::CurrentRow,
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::CurrentRow,
             exclude: None,
         });
     };
@@ -944,10 +335,7 @@ fn resolve_effective_frame(
         );
     // Anything but an UNBOUNDED PRECEDING start makes the frame shrink
     // from the left, firing xInverse.
-    let moving_start = !matches!(
-        frame.start,
-        crate::translate::plan::FrameBoundary::UnboundedPreceding
-    );
+    let moving_start = !matches!(frame.start, FrameBound::UnboundedPreceding);
     if moving_start && frame.exclude.is_none() && !supports_sliding {
         crate::bail_parse_error!(
             "{}() does not yet support window frames with a moving start; \
@@ -1126,9 +514,8 @@ fn build_ordered_set_aggregate(
     order_by: &[ast::SortedColumn],
     within_group: &[ast::SortedColumn],
     filter_over: &ast::FunctionTail,
-    ordered_set_func: Option<AggFunc>,
 ) -> Result<OrderedSetAggregate> {
-    let Some(func) = ordered_set_func else {
+    let Some(func) = ordered_set_agg_func(&normalize_ident(name.as_str())) else {
         crate::bail_parse_error!(
             "WITHIN GROUP is not supported for function {}()",
             name.as_str()
@@ -1180,1078 +567,130 @@ fn build_ordered_set_aggregate(
     })
 }
 
-/// Plans one use of a CTE.
-///
-/// Each use gets separate table and cursor IDs unless it shares materialized rows.
-#[allow(clippy::too_many_arguments)]
-fn plan_cte(
-    cte_definition_index: usize,
-    cte_definitions: &[CteDefinition],
-    base_outer_query_refs: &[OuterQueryReference],
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<crate::Connection>,
-    validate_explicit_column_count: bool,
-) -> Result<JoinedTable> {
-    let cte_definition = &cte_definitions[cte_definition_index];
-    if program.is_cte_being_defined(&cte_definition.name) {
-        crate::bail_parse_error!("circular reference: {}", cte_definition.name);
-    }
-
-    // Plan only the other CTEs this definition names. Planning every preceding
-    // CTE here would repeatedly plan the same transitive dependencies.
-    program.push_cte_being_defined(cte_definition.name.clone());
-    let outer_query_refs: Result<Vec<OuterQueryReference>> = (|| {
-        let mut outer_query_refs = base_outer_query_refs.to_vec();
-        for &referenced_cte_index in &cte_definition.referenced_cte_indices {
-            let referenced_cte_name = &cte_definitions[referenced_cte_index].name;
-            if outer_query_refs
-                .iter()
-                .any(|reference| &reference.identifier == referenced_cte_name)
-            {
-                continue;
-            }
-            let referenced_cte_table = plan_cte(
-                referenced_cte_index,
-                cte_definitions,
-                base_outer_query_refs,
-                resolver,
-                program,
-                connection,
-                false,
-            )?;
-            outer_query_refs.push(OuterQueryReference {
-                identifier: referenced_cte_table.identifier.clone(),
-                internal_id: referenced_cte_table.internal_id,
-                table: referenced_cte_table.table.clone(),
-                using_dedup_hidden_cols: referenced_cte_table.using_dedup_hidden_cols()?,
-                col_used_mask: ColumnUsedMask::default(),
-                cte_select: None,
-                cte_explicit_columns: vec![],
-                cte_id: Some(cte_definitions[referenced_cte_index].cte_id),
-                // This entry only lets the body's FROM clause find the sibling
-                // CTE by name; its columns become visible when a FROM clause
-                // actually adds the table.
-                cte_definition_only: true,
-                rowid_referenced: false,
-                scope_depth: 0,
-            });
-        }
-        Ok(outer_query_refs)
-    })();
-    program.pop_cte_being_defined();
-    let outer_query_refs = outer_query_refs?;
-
-    let cte_query_plan = if cte_definition.references_itself {
-        prepare_recursive_cte_plan(
-            cte_definition,
-            resolver,
-            program,
-            &outer_query_refs,
-            connection,
-        )?
-    } else {
-        // A non-recursive CTE cannot read a table or view with the same name.
-        // Keep that name hidden while planning so the lookup reports a circular reference.
-        program.push_cte_being_defined(cte_definition.name.clone());
-        let plan = prepare_select_plan(
-            cte_definition.select.clone(),
-            resolver,
-            program,
-            &outer_query_refs,
-            QueryDestination::placeholder_for_subquery(),
-            connection,
-        );
-        program.pop_cte_being_defined();
-        plan?
-    };
-
-    let explicit_columns = if cte_definition.explicit_columns.is_empty() {
-        None
-    } else {
-        Some(cte_definition.explicit_columns.as_slice())
-    };
-
-    // SQLite defers explicit column-count validation until the CTE is actually
-    // referenced, so preplanned visibility-only copies must not raise here.
-    if validate_explicit_column_count {
-        if let Some(columns) = explicit_columns {
-            let result_column_count = cte_query_plan.select_result_columns().len();
-            if columns.len() != result_column_count {
-                crate::bail_parse_error!(
-                    "table {} has {} columns but {} column names were provided",
-                    cte_definition.name,
-                    result_column_count,
-                    columns.len()
-                );
-            }
-        }
-    }
-
-    match cte_query_plan {
-        Plan::Select(_) | Plan::CompoundSelect { .. } | Plan::RecursiveCte(_) => {
-            JoinedTable::new_subquery_from_plan(
-                cte_definition.name.clone(),
-                cte_query_plan,
-                None,
-                program.table_reference_counter.next(),
-                explicit_columns,
-                Some(cte_definition.cte_id),
-                cte_definition.materialize_hint,
-            )
-        }
-        Plan::Delete(_) | Plan::Update(_) => {
-            crate::bail_parse_error!("DELETE/UPDATE queries are not supported in CTEs")
-        }
-    }
-}
-
-fn prepare_recursive_cte_plan(
-    cte_definition: &CteDefinition,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
-    connection: &Arc<crate::Connection>,
-) -> Result<Plan> {
-    let select = &cte_definition.select;
-    let mut first_recursive_query_index = None;
-    let ref_counter = RecursiveRefCounter {
-        cte_name: &cte_definition.name,
-    };
-    // Nested CTEs defined at the body level are visible in every arm; bring
-    // them into scope so shadowing and use-through-nested-CTE references are
-    // counted the way name resolution will see them.
-    let mut ref_scope = RecursiveRefScope::new();
-    ref_counter.push_nested_ctes(select.with.as_ref(), &mut ref_scope);
-    for (query_index, query) in std::iter::once(&select.body.select)
-        .chain(
-            select
-                .body
-                .compounds
-                .iter()
-                .map(|compound| &compound.select),
-        )
-        .enumerate()
-    {
-        let (top_level_from_count, total_count) = ref_counter.count_arm(query, &mut ref_scope);
-        if first_recursive_query_index.is_none() && total_count == 0 {
-            continue;
-        }
-        if query_index == 0 {
-            crate::bail_parse_error!("circular reference: {}", cte_definition.name);
-        }
-        first_recursive_query_index.get_or_insert(query_index);
-        if top_level_from_count == 0 {
-            crate::bail_parse_error!("circular reference: {}", cte_definition.name);
-        }
-        if top_level_from_count > 1 {
-            crate::bail_parse_error!(
-                "multiple references to recursive table: {}",
-                cte_definition.name
-            );
-        }
-        if total_count > top_level_from_count {
-            crate::bail_parse_error!("multiple recursive references: {}", cte_definition.name);
-        }
-    }
-    let Some(first_recursive_query_index) = first_recursive_query_index else {
-        return Err(crate::LimboError::InternalError(format!(
-            "recursive CTE {} has no recursive query",
-            cte_definition.name
-        )));
-    };
-
-    let recursive_compound_operator =
-        select.body.compounds[first_recursive_query_index - 1].operator;
-    let union_all = match recursive_compound_operator {
-        ast::CompoundOperator::UnionAll => true,
-        ast::CompoundOperator::Union => false,
-        ast::CompoundOperator::Except | ast::CompoundOperator::Intersect => {
-            crate::bail_parse_error!(
-                "recursive CTEs must use UNION ALL or UNION between the initial and recursive queries"
-            );
-        }
-    };
-    for compound in select
-        .body
-        .compounds
-        .iter()
-        .skip(first_recursive_query_index)
-    {
-        if compound.operator != recursive_compound_operator {
-            crate::bail_parse_error!("recursive CTE queries must use the same UNION operator");
-        }
-    }
-
-    let initial_query = prepare_select_plan_from_arms(
-        select.body.select.clone(),
-        select.body.compounds[..first_recursive_query_index - 1]
-            .iter()
-            .cloned(),
-        select.with.clone(),
-        vec![],
-        None,
-        resolver,
-        program,
-        outer_query_refs,
-        QueryDestination::placeholder_for_subquery(),
-        connection,
-    )?;
-
-    let explicit_columns = (!cte_definition.explicit_columns.is_empty())
-        .then_some(cte_definition.explicit_columns.as_slice());
-    if let Some(columns) = explicit_columns {
-        let result_column_count = initial_query.select_result_columns().len();
-        if columns.len() != result_column_count {
-            crate::bail_parse_error!(
-                "table {} has {} values for {} columns",
-                cte_definition.name,
-                result_column_count,
-                columns.len()
-            );
-        }
-    }
-
-    let input_table = JoinedTable::new_recursive_cte_input(
-        cte_definition.name.clone(),
-        &initial_query,
-        program.table_reference_counter.next(),
-        explicit_columns,
-    )?;
-    let input_table_id = input_table.internal_id;
-
-    let mut recursive_query_outer_refs = outer_query_refs.to_vec();
-    recursive_query_outer_refs.push(OuterQueryReference {
-        identifier: cte_definition.name.clone(),
-        internal_id: input_table.internal_id,
-        table: input_table.table,
-        using_dedup_hidden_cols: ColumnMask::default(),
-        col_used_mask: ColumnUsedMask::default(),
-        cte_select: None,
-        cte_explicit_columns: cte_definition.explicit_columns.clone(),
-        cte_id: None,
-        cte_definition_only: false,
-        rowid_referenced: false,
-        scope_depth: 0,
-    });
-
-    let recursive_query = prepare_select_plan_from_arms(
-        select.body.compounds[first_recursive_query_index - 1]
-            .select
-            .clone(),
-        select.body.compounds[first_recursive_query_index..]
-            .iter()
-            .map(|compound| ast::CompoundSelect {
-                operator: ast::CompoundOperator::UnionAll,
-                select: compound.select.clone(),
-            }),
-        select.with.clone(),
-        vec![],
-        None,
-        resolver,
-        program,
-        &recursive_query_outer_refs,
-        QueryDestination::placeholder_for_subquery(),
-        connection,
-    )?;
-
-    if initial_query.select_result_columns().len() != recursive_query.select_result_columns().len()
-    {
-        crate::bail_parse_error!(
-            "SELECTs to the left and right of {} do not have the same number of result columns",
-            recursive_compound_operator
-        );
-    }
-    reject_aggregates_and_windows_in_recursive_query(&recursive_query)?;
-
-    let queue_order = super::select::resolve_recursive_cte_queue_order(
-        &select.order_by,
-        &initial_query,
-        &recursive_query,
-        resolver,
-    )?;
-    let (limit, offset) = select
-        .limit
-        .clone()
-        .map_or(Ok((None, None)), |limit| parse_limit(limit, resolver))?;
-
-    Ok(Plan::RecursiveCte(Box::new(
-        super::plan::RecursiveCtePlan {
-            name: cte_definition.name.clone(),
-            initial_query: Box::new(initial_query),
-            recursive_query: Box::new(recursive_query),
-            input_table_id,
-            union_all,
-            limit,
-            offset,
-            queue_order,
-            query_destination: QueryDestination::placeholder_for_subquery(),
-        },
-    )))
-}
-
-fn reject_aggregates_and_windows_in_recursive_query(query: &Plan) -> Result<()> {
-    match query {
-        Plan::Select(select) => {
-            if !select.aggregates.is_empty() || select.group_by.is_some() {
-                crate::bail_parse_error!("recursive aggregate queries not supported");
-            }
-            if select.window.is_some() {
-                crate::bail_parse_error!("cannot use window functions in recursive queries");
-            }
-        }
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            if left
-                .iter()
-                .any(|(select, _)| !select.aggregates.is_empty() || select.group_by.is_some())
-                || !right_most.aggregates.is_empty()
-                || right_most.group_by.is_some()
-            {
-                crate::bail_parse_error!("recursive aggregate queries not supported");
-            }
-            if left.iter().any(|(select, _)| select.window.is_some()) || right_most.window.is_some()
-            {
-                crate::bail_parse_error!("cannot use window functions in recursive queries");
-            }
-        }
-        Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => {
-            return Err(crate::LimboError::InternalError(
-                "recursive CTE query is not a SELECT".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Plan CTEs from a WITH clause and add them as outer query references.
-/// This is used by DML statements (DELETE, UPDATE) to make CTEs available
-/// for subqueries in WHERE and SET clauses.
-#[turso_macros::trace_stack]
-pub fn plan_ctes_as_outer_refs(
-    with: Option<With>,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    table_references: &mut TableReferences,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let Some(with) = with else {
-        return Ok(());
-    };
-
-    let cte_definitions = collect_cte_definitions(with, program)?;
-
-    let base_outer_query_refs =
-        base_outer_refs_for_cte_planning(table_references.outer_query_refs(), &cte_definitions);
-    for (cte_definition_index, cte_definition) in cte_definitions.iter().enumerate() {
-        let joined_table = plan_cte(
-            cte_definition_index,
-            &cte_definitions,
-            &base_outer_query_refs,
-            resolver,
-            program,
-            connection,
-            false,
-        )?;
-        table_references.add_outer_query_reference(OuterQueryReference {
-            identifier: cte_definition.name.clone(),
-            internal_id: joined_table.internal_id,
-            table: joined_table.table,
-            using_dedup_hidden_cols: ColumnMask::default(),
-            col_used_mask: ColumnUsedMask::default(),
-            cte_select: (!cte_definition.references_itself).then(|| cte_definition.select.clone()),
-            cte_explicit_columns: cte_definition.explicit_columns.clone(),
-            cte_id: Some(cte_definition.cte_id),
-            cte_definition_only: true,
-            rowid_referenced: false,
-            scope_depth: 0,
-        });
-    }
-
-    Ok(())
-}
-
-fn parse_from_clause_table(
-    table: ast::SelectTable,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    table_references: &mut TableReferences,
-    vtab_predicates: &mut Vec<Expr>,
-    cte_definitions: &[CteDefinition],
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    match table {
-        ast::SelectTable::Table(qualified_name, maybe_alias, indexed) => parse_table(
-            table_references,
-            resolver,
-            program,
-            cte_definitions,
-            vtab_predicates,
-            &qualified_name,
-            maybe_alias.as_ref(),
-            &[],
-            indexed,
-            connection,
-        ),
-        ast::SelectTable::Select(subselect, maybe_alias) => {
-            // Make the parent's CTEs visible while planning this inline subquery.
-            let mut outer_query_refs_for_subquery = table_references.outer_query_refs().to_vec();
-            let base_outer_query_refs_for_subquery = base_outer_refs_for_cte_planning(
-                table_references.outer_query_refs(),
-                cte_definitions,
-            );
-            for (cte_definition_index, cte_definition) in cte_definitions.iter().enumerate() {
-                if outer_query_refs_for_subquery
-                    .iter()
-                    .any(|reference| reference.identifier == cte_definition.name)
-                {
-                    continue;
-                }
-                // This plan only makes the name visible. A later FROM lookup performs
-                // the real CTE use and validates its explicit column list.
-                let cte_table = plan_cte(
-                    cte_definition_index,
-                    cte_definitions,
-                    &base_outer_query_refs_for_subquery,
-                    resolver,
-                    program,
-                    connection,
-                    false,
-                )?;
-                outer_query_refs_for_subquery.push(OuterQueryReference {
-                    identifier: cte_definition.name.clone(),
-                    internal_id: cte_table.internal_id,
-                    table: cte_table.table,
-                    using_dedup_hidden_cols: ColumnMask::default(),
-                    col_used_mask: ColumnUsedMask::default(),
-                    cte_select: (!cte_definition.references_itself)
-                        .then(|| cte_definition.select.clone()),
-                    cte_explicit_columns: cte_definition.explicit_columns.clone(),
-                    cte_id: Some(cte_definition.cte_id),
-                    cte_definition_only: false,
-                    rowid_referenced: false,
-                    scope_depth: 0,
-                });
-            }
-
-            let subplan = prepare_select_plan(
-                subselect,
-                resolver,
-                program,
-                &outer_query_refs_for_subquery,
-                QueryDestination::placeholder_for_subquery(),
-                connection,
-            )?;
-            match &subplan {
-                Plan::Select(_) | Plan::CompoundSelect { .. } | Plan::RecursiveCte(_) => {}
-                Plan::Delete(_) | Plan::Update(_) => {
-                    crate::bail_parse_error!(
-                        "DELETE/UPDATE queries are not supported in FROM clause subqueries"
-                    );
-                }
-            }
-            let cur_table_index = table_references.joined_tables().len();
-            let identifier = maybe_alias
-                .map(|a| normalize_ident(a.name().as_str()))
-                .unwrap_or_else(|| format!("(subquery-{cur_table_index})"));
-            table_references.add_joined_table(JoinedTable::new_subquery_from_plan(
-                identifier,
-                subplan,
-                None,
-                program.table_reference_counter.next(),
-                None,  // No explicit columns for regular subqueries
-                None,  // Regular inline subqueries don't have a CTE identity
-                false, // No materialize hint for inline subqueries
-            )?);
-            Ok(())
-        }
-        ast::SelectTable::TableCall(qualified_name, args, maybe_alias) => parse_table(
-            table_references,
-            resolver,
-            program,
-            cte_definitions,
-            vtab_predicates,
-            &qualified_name,
-            maybe_alias.as_ref(),
-            &args,
-            None, // table-valued functions don't support INDEXED BY
-            connection,
-        ),
-        ast::SelectTable::Sub(..) => {
-            crate::bail_parse_error!("Parenthesized FROM clause subqueries are not supported")
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_table(
-    table_references: &mut TableReferences,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    cte_definitions: &[CteDefinition],
-    vtab_predicates: &mut Vec<Expr>,
-    qualified_name: &QualifiedName,
-    maybe_alias: Option<&As>,
-    args: &[Box<Expr>],
-    indexed: Option<ast::Indexed>,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let normalized_qualified_name = normalize_ident(qualified_name.name.as_str());
-    let database_id = resolver.resolve_existing_table_database_id_qualified(qualified_name)?;
-    let table_name = &qualified_name.name;
-
-    if qualified_name.db_name.is_none() {
-        // Each CTE use gets its own table and cursor IDs unless it shares materialized rows.
-        if let Some(cte_definition_index) = cte_definitions
-            .iter()
-            .position(|definition| definition.name == normalized_qualified_name)
-        {
-            if !args.is_empty() {
-                crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
-            }
-            let planning_outer_query_refs = base_outer_refs_for_cte_planning(
-                table_references.outer_query_refs(),
-                cte_definitions,
-            );
-            // Only a real FROM/JOIN use should report an explicit column-count mismatch.
-            let mut cte_table = plan_cte(
-                cte_definition_index,
-                cte_definitions,
-                &planning_outer_query_refs,
-                resolver,
-                program,
-                connection,
-                true,
-            )?;
-
-            // If there's an alias provided, update the identifier to use that alias
-            if let Some(a) = maybe_alias {
-                cte_table.identifier = normalize_ident(a.name().as_str());
-            }
-
-            // Mark the pre-planned outer_query_ref as "CTE definition only" so it is
-            // still available for CTE lookup in subquery FROM clauses (e.g.
-            // EXISTS (SELECT 1 FROM <cte_name> ...)), but no longer participates in
-            // column resolution. Column resolution now goes through the joined_table
-            // which has the alias (if any) or the original name.
-            table_references.mark_outer_query_ref_cte_definition_only(&normalized_qualified_name);
-
-            table_references.add_joined_table(cte_table);
-            return Ok(());
-        }
-
-        // A non-recursive CTE cannot read its own name, even when a table or view
-        // with that name exists.
-        if program.is_cte_being_defined(&normalized_qualified_name) {
-            crate::bail_parse_error!("circular reference: {}", table_name.as_str());
-        }
-
-        // A CTE can read another CTE defined by the surrounding WITH clause.
-        if let Some(outer_ref) =
-            table_references.find_cte_outer_query_ref_by_identifier(&normalized_qualified_name)
-        {
-            if !args.is_empty() {
-                if matches!(outer_ref.table, Table::RecursiveCteInput(_)) {
-                    // SQLite resolves the recursive self-reference as a plain
-                    // table with zero table-valued-function parameters.
-                    crate::bail_parse_error!(
-                        "too many arguments on {}() - max 0",
-                        table_name.as_str()
-                    );
-                }
-                crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
-            }
-            let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
-            let cte_select_syntax = outer_ref.cte_select.clone();
-            let cte_explicit_columns = outer_ref.cte_explicit_columns.clone();
-            let cte_id = outer_ref.cte_id;
-            let outer_table = outer_ref.table.clone();
-            let materialize_hint = match &outer_table {
-                Table::FromClauseSubquery(subquery) => subquery.materialize_hint(),
-                _ => false,
-            };
-
-            if let Some(cte_select) = cte_select_syntax {
-                // Plan each use separately so two uses do not receive the same
-                // table or cursor IDs.
-                let cte_query_plan = prepare_select_plan(
-                    cte_select,
-                    resolver,
-                    program,
-                    table_references.outer_query_refs(),
-                    QueryDestination::placeholder_for_subquery(),
-                    connection,
-                )?;
-                let explicit_columns = if cte_explicit_columns.is_empty() {
-                    None
-                } else {
-                    Some(cte_explicit_columns.as_slice())
-                };
-                // SQLite reports an explicit column-count mismatch only when the CTE is used.
-                if let Some(columns) = explicit_columns {
-                    let result_column_count = cte_query_plan.select_result_columns().len();
-                    if columns.len() != result_column_count {
-                        crate::bail_parse_error!(
-                            "table {} has {} columns but {} column names were provided",
-                            normalized_qualified_name,
-                            result_column_count,
-                            columns.len()
-                        );
-                    }
-                }
-                let mut joined_table = JoinedTable::new_subquery_from_plan(
-                    normalized_qualified_name.clone(),
-                    cte_query_plan,
-                    None,
-                    program.table_reference_counter.next(),
-                    explicit_columns,
-                    cte_id,
-                    materialize_hint,
-                )?;
-                if let Some(alias) = alias {
-                    joined_table.identifier = alias;
-                }
-                joined_table.database_id = database_id;
-                table_references.add_joined_table(joined_table);
-            } else {
-                // All recursive arms read the same one-row pseudo-cursor.
-                let internal_id = if matches!(outer_table, Table::RecursiveCteInput(_)) {
-                    outer_ref.internal_id
-                } else {
-                    program.table_reference_counter.next()
-                };
-                table_references.add_joined_table(JoinedTable {
-                    op: Operation::default_scan_for(&outer_table),
-                    table: outer_table,
-                    identifier: alias.unwrap_or(normalized_qualified_name),
-                    internal_id,
-                    join_info: None,
-                    col_used_mask: ColumnUsedMask::default(),
-                    column_use_counts: Vec::new(),
-                    expression_index_usages: Vec::new(),
-                    database_id,
-                    indexed: None,
-                    plan_estimate: None,
-                });
-            }
-            return Ok(());
-        }
-    }
-
-    // Resolve table using connection's with_schema method
-    let table = resolver.with_schema(database_id, |schema| schema.get_table(table_name.as_str()));
-
-    if let Some(table) = table {
-        let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
-        let internal_id = program.table_reference_counter.next();
-        let tbl_ref = if let Table::Virtual(tbl) = table.as_ref() {
-            transform_args_into_where_terms(args, internal_id, vtab_predicates, table.as_ref())?;
-            Table::Virtual(tbl.clone())
-        } else if let Table::BTree(table) = table.as_ref() {
-            if !args.is_empty() {
-                crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
-            }
-            Table::BTree(table.clone())
-        } else {
-            return Err(crate::LimboError::InvalidArgument(
-                "Table type not supported".to_string(),
-            ));
-        };
-        table_references.add_joined_table(JoinedTable {
-            op: Operation::default_scan_for(&tbl_ref),
-            table: tbl_ref,
-            identifier: alias.unwrap_or(normalized_qualified_name),
-            internal_id,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            database_id,
-            indexed,
-            plan_estimate: None,
-        });
-        return Ok(());
-    };
-
-    let regular_view =
-        resolver.with_schema(database_id, |schema| schema.get_view(table_name.as_str()));
-    if let Some(view) = regular_view {
-        // Views are essentially query aliases, so just Expand the view as a subquery.
-        let mut view_select = view.select_stmt.clone();
-        if let ast::OneSelect::Select {
-            ref mut columns, ..
-        } = view_select.body.select
-        {
-            for (col, result_col) in view.columns.iter().zip(columns.iter_mut()) {
-                if let (Some(name_str), ast::ResultColumn::Expr(_, ref mut alias)) =
-                    (&col.name, result_col)
-                {
-                    *alias = Some(ast::As::As(ast::Name::exact(name_str.clone())));
-                }
-            }
-        }
-        let subselect = Box::new(view_select);
-
-        // Use the view name as alias if no explicit alias was provided
-        let view_alias = maybe_alias
-            .cloned()
-            .or_else(|| Some(ast::As::As(table_name.clone())));
-
-        return program.with_view_expansion(database_id, &view.name, |program| {
-            parse_from_clause_table(
-                ast::SelectTable::Select(*subselect, view_alias),
-                resolver,
-                program,
-                table_references,
-                vtab_predicates,
-                &[],
-                connection,
-            )
-        });
-    }
-
-    let view = resolver.with_schema(database_id, |schema| {
-        schema.get_materialized_view(table_name.as_str())
-    });
-    if let Some(view) = view {
-        // First check if the DBSP state table exists with the correct version
-        let has_compatible_state = resolver.with_schema(database_id, |schema| {
-            schema.has_compatible_dbsp_state_table(table_name.as_str())
-        });
-
-        if !has_compatible_state {
-            use crate::incremental::compiler::DBSP_CIRCUIT_VERSION;
-            return Err(crate::LimboError::InternalError(format!(
-                "Materialized view '{table_name}' has an incompatible version. \n\
-                 The current version is {DBSP_CIRCUIT_VERSION}, but the view was created with a different version. \n\
-                 Please DROP and recreate the view to use it."
-            )));
-        }
-
-        // Check if this materialized view has persistent storage
-        let view_guard = view.lock();
-        let root_page = view_guard.get_root_page();
-
-        if root_page == 0 {
-            drop(view_guard);
-            return Err(crate::LimboError::InternalError(
-                "Materialized view has no storage allocated".to_string(),
-            ));
-        }
-
-        // This is a materialized view with storage - treat it as a regular BTree table
-        // Create a BTreeTable from the view's metadata
-        let columns = view_guard.column_schema.flat_columns();
-        let btree_table = Arc::new(crate::schema::BTreeTable::new(
-            root_page,
-            view_guard.name().to_string(),
-            crate::alloc::vec![],
-            columns,
-            crate::schema::BTreeCharacteristics::HAS_ROWID,
-            crate::alloc::vec![],
-            crate::alloc::vec![],
-            crate::alloc::vec![],
-            None,
-        ));
-        drop(view_guard);
-
-        let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
-
-        table_references.add_joined_table(JoinedTable {
-            op: Operation::Scan(Scan::BTreeTable {
-                iter_dir: IterationDirection::Forwards,
-                index: None,
-            }),
-            table: Table::BTree(btree_table),
-            identifier: alias.unwrap_or(normalized_qualified_name),
-            internal_id: program.table_reference_counter.next(),
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            database_id,
-            indexed: None,
-            plan_estimate: None,
-        });
-        return Ok(());
-    }
-
-    // Query-backed CTEs become FROM-clause subqueries.
-    // For other types of tables in the outer query references, we do not add them as joined tables,
-    // because the query can simply _reference_ them in e.g. the SELECT columns or the WHERE clause,
-    // but it's not part of the join order.
-    if qualified_name.db_name.is_none() {
-        if let Some(outer_ref) =
-            table_references.find_cte_outer_query_ref_by_identifier(&normalized_qualified_name)
-        {
-            if matches!(outer_ref.table, Table::FromClauseSubquery(_)) {
-                table_references.add_joined_table(JoinedTable {
-                    op: Operation::default_scan_for(&outer_ref.table),
-                    table: outer_ref.table.clone(),
-                    identifier: outer_ref.identifier.clone(),
-                    internal_id: program.table_reference_counter.next(),
-                    join_info: None,
-                    col_used_mask: ColumnUsedMask::default(),
-                    column_use_counts: Vec::new(),
-                    expression_index_usages: Vec::new(),
-                    database_id,
-                    indexed: None,
-                    plan_estimate: None,
-                });
-                return Ok(());
-            }
-        }
-    }
-
-    // Check if this is an incompatible view
-    let is_incompatible = resolver.with_schema(database_id, |schema| {
-        schema
-            .incompatible_views
-            .contains(&normalized_qualified_name)
-    });
-
-    if is_incompatible {
-        use crate::incremental::compiler::DBSP_CIRCUIT_VERSION;
-        crate::bail_parse_error!(
-            "Materialized view '{}' has an incompatible version. \n\
-             The view was created with a different DBSP version than the current version ({}). \n\
-             Please DROP and recreate the view to use it.",
-            normalized_qualified_name,
-            DBSP_CIRCUIT_VERSION
-        );
-    }
-
-    // A view row whose stored SQL failed to parse at schema load
-    let is_broken_view = resolver.with_schema(database_id, |schema| {
-        schema.broken_views.contains(&normalized_qualified_name)
-    });
-
-    if is_broken_view {
-        crate::bail_parse_error!(
-            "view '{}' could not be loaded: its SQL in sqlite_schema does not parse. \n\
-             Use DROP VIEW to remove it, then recreate it.",
-            normalized_qualified_name
-        );
-    }
-
-    crate::bail_parse_error!(
-        "no such table: {}",
-        crate::util::table_name_for_error(qualified_name)
-    );
-}
-
-fn transform_args_into_where_terms(
-    args: &[Box<Expr>],
-    internal_id: TableInternalId,
-    predicates: &mut Vec<Expr>,
-    table: &Table,
-) -> Result<()> {
-    let mut args_iter = args.iter();
-    let mut hidden_count = 0;
-    for (i, col) in table.columns().iter().enumerate() {
-        if !col.hidden() {
-            continue;
-        }
-        hidden_count += 1;
-
-        if let Some(arg_expr) = args_iter.next() {
-            let column_expr = Expr::Column {
-                database: None,
-                table: internal_id,
-                column: i,
-                is_rowid_alias: col.is_rowid_alias(),
-            };
-            // SQLite always uses equality, including for NULL. Unary plus keeps
-            // the hidden column's affinity from changing the argument.
-            let expr = Expr::Binary(
-                column_expr.into(),
-                ast::Operator::Equals,
-                Expr::Unary(ast::UnaryOperator::Positive, arg_expr.clone()).into(),
-            );
-            predicates.push(expr);
-        }
-    }
-
-    if args_iter.next().is_some() {
-        return Err(crate::LimboError::ParseError(format!(
-            "Too many arguments for {}: expected at most {}, got {}",
-            table.get_name(),
-            hidden_count,
-            hidden_count + 1 + args_iter.count()
-        )));
-    }
-
-    Ok(())
-}
-
-/// Build a stable outer-scope reference set for CTE planning.
-/// Current WITH-scope CTE entries are excluded to avoid cloning/replanning cascades.
-fn base_outer_refs_for_cte_planning(
-    refs: &[OuterQueryReference],
-    cte_definitions: &[CteDefinition],
-) -> Vec<OuterQueryReference> {
-    refs.iter()
-        .filter(|r| !cte_definitions.iter().any(|cte| cte.name == r.identifier))
-        .cloned()
-        .map(|mut r| {
-            if matches!(r.table, Table::FromClauseSubquery(_)) {
-                r.cte_select = None;
-            }
-            r
-        })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-#[turso_macros::trace_stack]
-pub fn parse_from(
-    from: Option<FromClause>,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    with: Option<With>,
-    preplan_ctes_for_non_from_subqueries: bool,
-    out_where_clause: &mut Vec<WhereTerm>,
-    vtab_predicates: &mut Vec<Expr>,
-    table_references: &mut TableReferences,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let mut cte_definitions = Vec::new();
-    let mut shadowed_outer_ctes = Vec::new();
-
-    if let Some(with) = with {
-        cte_definitions = collect_cte_definitions(with, program)?;
-
-        // This WITH clause's definitions shadow same-named CTEs from outer
-        // scopes that are still being planned, so references to those names
-        // here are not circular.
-        let shadowing_names = cte_definitions
-            .iter()
-            .map(|definition| definition.name.clone())
-            .collect::<Vec<_>>();
-        shadowed_outer_ctes = program.mask_shadowed_ctes_being_defined(&shadowing_names);
-
-        if preplan_ctes_for_non_from_subqueries {
-            // Make these CTE names available to subqueries outside the FROM clause.
-            let base_outer_query_refs = base_outer_refs_for_cte_planning(
-                table_references.outer_query_refs(),
-                &cte_definitions,
-            );
-            for (cte_definition_index, cte_definition) in cte_definitions.iter().enumerate() {
-                let cte_table = plan_cte(
-                    cte_definition_index,
-                    &cte_definitions,
-                    &base_outer_query_refs,
-                    resolver,
-                    program,
-                    connection,
-                    false,
-                )?;
-                table_references.add_outer_query_reference(OuterQueryReference {
-                    identifier: cte_definition.name.clone(),
-                    internal_id: cte_table.internal_id,
-                    table: cte_table.table,
-                    using_dedup_hidden_cols: ColumnMask::default(),
-                    col_used_mask: ColumnUsedMask::default(),
-                    cte_select: (!cte_definition.references_itself)
-                        .then(|| cte_definition.select.clone()),
-                    cte_explicit_columns: cte_definition.explicit_columns.clone(),
-                    cte_id: Some(cte_definition.cte_id),
-                    // This entry only lets a nested FROM clause find the CTE name.
-                    cte_definition_only: true,
-                    rowid_referenced: false,
-                    scope_depth: 0,
-                });
-            }
-        }
-    }
-
-    // Process FROM clause if present
-    if let Some(from_owned) = from {
-        let select_owned = from_owned.select;
-        let joins_owned = from_owned.joins;
-        parse_from_clause_table(
-            *select_owned,
-            resolver,
-            program,
-            table_references,
-            vtab_predicates,
-            &cte_definitions,
-            connection,
-        )?;
-
-        for join in joins_owned.into_iter() {
-            parse_join(
-                join,
-                resolver,
-                program,
-                &cte_definitions,
-                out_where_clause,
-                vtab_predicates,
-                table_references,
-                connection,
-            )?;
-        }
-    }
-
-    program.unmask_shadowed_ctes_being_defined(shadowed_outer_ctes);
-    Ok(())
-}
-
 #[turso_macros::trace_stack]
 pub fn parse_where(
-    where_clause: Option<&Expr>,
+    where_clause: Option<Box<Expr>>,
     table_references: &mut TableReferences,
-    result_columns: Option<&[ResultSetColumn]>,
+    scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &crate::sync::Arc<crate::Connection>,
 ) -> Result<()> {
-    if let Some(where_expr) = where_clause {
-        let start_idx = out_where_clause.len();
-        break_predicate_at_and_boundaries(where_expr, out_where_clause);
-        for expr in out_where_clause[start_idx..].iter_mut() {
-            bind_and_rewrite_expr(
-                &mut expr.expr,
-                Some(table_references),
-                result_columns,
-                resolver,
-                BindingBehavior::TryCanonicalColumnsFirst,
-            )?;
-            rewrite_between_exprs(&mut expr.expr)?;
-        }
-        // BETWEEN in WHERE is rewritten to binary terms here so each side can be
+    if let Some(mut where_expr) = where_clause {
+        // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
-        // Re-break any ANDs that were created so they become separate WhereTerms for
-        // constraint extraction.
-        let mut i = start_idx;
-        while i < out_where_clause.len() {
-            if matches!(
-                &out_where_clause[i].expr,
-                Expr::Binary(_, ast::Operator::And, _)
-            ) {
-                let term = out_where_clause.remove(i);
-                let mut new_terms: Vec<WhereTerm> = Vec::new();
-                break_predicate_at_and_boundaries(&term.expr, &mut new_terms);
-                // Preserve from_outer_join from the original term
-                for new_term in new_terms.iter_mut() {
-                    new_term.from_outer_join = term.from_outer_join;
-                }
-                let count = new_terms.len();
-                for (j, new_term) in new_terms.into_iter().enumerate() {
-                    out_where_clause.insert(i + j, new_term);
-                }
-                i += count;
-            } else {
-                i += 1;
-            }
-        }
-        Ok(())
-    } else {
-        Ok(())
+        rewrite_between_exprs(&mut where_expr, Some(resolver))?;
+        // SQLite resolves the names of the whole WHERE expression in one walk
+        // (resolveSelectStep), and the order of the walk decides which error
+        // it reports. So the expression is split into terms after binding.
+        bind_names_and_subqueries(
+            &mut where_expr,
+            Some(table_references),
+            scope,
+            resolver,
+            program,
+            connection,
+        )?;
+        break_predicate_at_and_boundaries(*where_expr, out_where_clause);
     }
+    Ok(())
 }
 
-pub fn rewrite_between_exprs(expr: &mut Expr) -> Result<()> {
+/// Binds the names of the ON terms in `where_terms`. They can name the tables
+/// that [TableReferences::tables_hidden_from_term] does not hide, and in
+/// SQLite also the tables to the right of their join. They can name the
+/// `aliases` that [crate::dialect::Dialect::clause_scope] allows. `scope`
+/// is the scope of the SELECT core without its aliases.
+///
+/// Like SQLite, a term of an outer join, or of any join in a FROM clause that
+/// has a RIGHT or FULL join, cannot name a table to the right of its join.
+pub(crate) fn bind_join_conditions(
+    where_terms: &mut [WhereTerm],
+    table_references: &mut TableReferences,
+    aliases: &[ResultSetColumn],
+    scope: &BindScope,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let reads_only_tables_since_comma = resolver
+        .catalog
+        .dialect
+        .join_condition_reads_only_tables_since_comma();
+    let has_right_or_full_join = table_references.joined_tables().iter().any(|table| {
+        table
+            .join_info
+            .as_ref()
+            .is_some_and(JoinInfo::keeps_right_rows)
+    });
+    for term in where_terms.iter_mut() {
+        let WhereTermOrigin::Join(join) = term.origin else {
+            continue;
+        };
+        let tables_to_the_right: Vec<TableInternalId> = table_references
+            .joined_tables()
+            .iter()
+            .skip_while(|table| table.internal_id != join.right_table())
+            .skip(1)
+            .map(|table| table.internal_id)
+            .collect();
+        let mut hidden_tables = table_references
+            .tables_hidden_from_term(term.origin)
+            .to_vec();
+        if reads_only_tables_since_comma {
+            hidden_tables.extend_from_slice(&tables_to_the_right);
+        } else {
+            // LATERAL is not SQLite syntax. Like PostgreSQL, an ON term cannot
+            // read a LATERAL subquery to its right.
+            hidden_tables.extend(
+                table_references
+                    .joined_tables()
+                    .iter()
+                    .filter(|table| {
+                        tables_to_the_right.contains(&table.internal_id)
+                            && table.join_info.as_ref().is_some_and(|join| join.lateral)
+                    })
+                    .map(|table| table.internal_id),
+            );
+        }
+        let names = clause_visibility(
+            resolver,
+            ClauseKind::On,
+            bare_name(&term.expr).is_some(),
+            aliases,
+        );
+        let term_scope = BindScope {
+            aliases: names.aliases,
+            hides_enclosing_queries: names.hides_enclosing_queries,
+            hidden_tables: &hidden_tables,
+            ..*scope
+        };
+        bind_names_and_subqueries(
+            &mut term.expr,
+            Some(table_references),
+            &term_scope,
+            resolver,
+            program,
+            connection,
+        )?;
+        if join.is_outer() || has_right_or_full_join {
+            let mut names_table_to_the_right = false;
+            walk_expr(&term.expr, &mut |expr: &Expr| {
+                if let Expr::Column { table, .. } | Expr::RowId { table, .. } = expr {
+                    names_table_to_the_right |= tables_to_the_right.contains(table);
+                }
+                Ok(WalkControl::Continue)
+            })?;
+            if names_table_to_the_right {
+                crate::bail_parse_error!("ON clause references tables to its right");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut Expr| -> Result<WalkControl> {
         if let Expr::Between {
             lhs,
@@ -2260,6 +699,32 @@ pub fn rewrite_between_exprs(expr: &mut Expr) -> Result<()> {
             end,
         } = e
         {
+            if is_literal_between_bound(start) && is_literal_between_bound(end) {
+                let mut lhs_has_subquery = false;
+                walk_expr(lhs, &mut |expr| {
+                    if matches!(
+                        expr,
+                        Expr::Subquery(_)
+                            | Expr::Exists(_)
+                            | Expr::InSelect { .. }
+                            | Expr::SubqueryResult { .. }
+                    ) {
+                        lhs_has_subquery = true;
+                        return Ok(WalkControl::SkipChildren);
+                    }
+                    Ok(WalkControl::Continue)
+                })?;
+                let lhs_is_nondeterministic = match resolver {
+                    Some(resolver) => {
+                        expr_contains_nondeterministic_scalar_function(lhs, resolver)?
+                    }
+                    None => false,
+                };
+                if lhs_has_subquery || lhs_is_nondeterministic {
+                    return Ok(WalkControl::Continue);
+                }
+            }
+
             let lhs_expr = std::mem::take(lhs.as_mut());
             let start_expr = std::mem::take(start.as_mut());
             let end_expr = std::mem::take(end.as_mut());
@@ -2300,6 +765,15 @@ pub fn rewrite_between_exprs(expr: &mut Expr) -> Result<()> {
     Ok(())
 }
 
+fn is_literal_between_bound(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Unary(_, inner) => is_literal_between_bound(inner),
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => is_literal_between_bound(&exprs[0]),
+        _ => false,
+    }
+}
+
 /**
   Returns the earliest point at which a WHERE term can be evaluated.
   For expressions referencing tables, this is the innermost loop that contains a row for each
@@ -2312,17 +786,81 @@ pub fn determine_where_to_eval_term(
     join_order: &[JoinOrderMember],
     subqueries: &[NonFromClauseSubquery],
     table_references: Option<&TableReferences>,
+    resolver: &Resolver,
 ) -> Result<EvalAt> {
-    if let Some(table_id) = term.from_outer_join {
-        return Ok(EvalAt::Loop(
-            join_order
+    let mut eval_at =
+        determine_where_to_eval_expr(&term.expr, join_order, subqueries, table_references)?;
+    // A term like `random() < 0` reads no tables but gives a different answer each time, so like
+    // SQLite we run it once per row of the outermost loop instead of once before the loops.
+    // A call with the wrong number of arguments fails to resolve here. Callers drop a term whose
+    // placement fails, so leave that error to the normal translation of the term instead.
+    let changes_per_call =
+        expr_contains_function_that_changes_within_statement(&term.expr, resolver).unwrap_or(false);
+    if changes_per_call && !join_order.is_empty() {
+        eval_at = eval_at.max(EvalAt::Loop(0));
+    }
+    // Like SQLite, an inner join's ON term is placed like a WHERE term unless the
+    // query has a RIGHT or FULL JOIN, whose unmatched-row pass needs the term in the
+    // right table's loop. So `u JOIN t ON abs(-9223372036854775808)` fails before
+    // the loops even when t is empty, as the same term in WHERE does.
+    let has_right_or_full_join =
+        table_references.is_some_and(TableReferences::has_right_or_full_join);
+    if let Some(origin) = term
+        .origin
+        .join_origin()
+        .filter(|origin| origin.is_outer() || has_right_or_full_join)
+    {
+        // A materialized hash input can remove an inner join's right table.
+        // The ON term then runs when all of its remaining tables are ready.
+        if let Some(join_loop) =
+            loop_index_for_table_row(origin.right_table(), join_order, table_references)
+        {
+            eval_at = eval_at.max(EvalAt::Loop(join_loop));
+        } else if origin.is_outer() {
+            // If the outer join's right table is absent, do not schedule its ON term in this plan.
+            eval_at = eval_at.max(EvalAt::Loop(usize::MAX));
+        }
+    }
+    let Some(table_references) = table_references else {
+        return Ok(eval_at);
+    };
+    let referenced_tables = table_mask_from_expr(&term.expr, table_references, subqueries)?;
+
+    if term.origin.join_origin().is_none() {
+        // A WHERE condition that reads a table to the left of a RIGHT JOIN must
+        // run in that join's row body. The unmatched scan enters the same body
+        // with every table on the left set to NULL. A term that changes per call
+        // must also run there, so that unmatched rows check it too.
+        for (right_table_index, right_table) in table_references.joined_tables().iter().enumerate()
+        {
+            if !right_table
+                .join_info
+                .as_ref()
+                .is_some_and(JoinInfo::keeps_right_rows)
+            {
+                continue;
+            }
+            let reads_left_table = changes_per_call
+                || referenced_tables
+                    .iter()
+                    .any(|table_index| table_index < right_table_index);
+            if !reads_left_table {
+                continue;
+            }
+            // A materialized hash input removes its join prefix from this plan.
+            // When that prefix holds the RIGHT JOIN, the input's own plan already
+            // added the unmatched right rows, and every row reaches this plan
+            // through the probe loop. The term then runs where its tables are ready.
+            if let Some(loop_index) = join_order
                 .iter()
-                .position(|t| t.table_id == table_id)
-                .unwrap_or(usize::MAX),
-        ));
+                .position(|table| table.table_id == right_table.internal_id)
+            {
+                eval_at = eval_at.max(EvalAt::Loop(loop_index));
+            }
+        }
     }
 
-    determine_where_to_eval_expr(&term.expr, join_order, subqueries, table_references)
+    Ok(eval_at)
 }
 
 /// A bitmask representing a set of tables in a query plan.
@@ -2383,23 +921,28 @@ pub fn table_mask_from_expr(
             // Given something like WHERE t.a = (SELECT ...), we can only evaluate that expression
             // when all both table 't' and all outer scope tables referenced by the subquery OR its nested subqueries are in scope.
             // Hence, the tables referenced in subqueries must be added to the table mask.
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
                 else {
                     crate::bail_parse_error!("subquery not found");
                 };
                 match &subquery.state {
                     SubqueryState::Unevaluated { plan } => {
-                        let outer_ref_ids = plan.as_ref().unwrap().used_outer_query_ref_ids();
-                        for outer_ref_id in &outer_ref_ids {
+                        for_each_outer_read_id(plan.as_ref().unwrap(), &mut |outer_ref_id| {
                             if let Some(table_idx) = table_references
                                 .joined_tables()
                                 .iter()
-                                .position(|t| t.internal_id == *outer_ref_id)
+                                .position(|t| t.internal_id == outer_ref_id)
                             {
                                 mask.set(table_idx)?;
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                     SubqueryState::Evaluated { outer_ref_ids, .. } => {
                         // Now hash-join plans can now translate some correlated subqueries early, we
@@ -2429,6 +972,93 @@ pub fn table_mask_from_expr(
     Ok(mask)
 }
 
+/// Calls `f` with the id of each table of the enclosing queries that `plan`
+/// and the subqueries in it read. A subquery that is bound but whose query is
+/// not planned yet has not planned its own subqueries, so their reads are not
+/// in the outer tables of `plan` yet. The ORDER BY of a query looks at its
+/// subqueries before the query is planned.
+fn for_each_outer_read_id(
+    plan: &crate::translate::plan::Plan,
+    f: &mut dyn FnMut(TableInternalId) -> Result<()>,
+) -> Result<()> {
+    use crate::translate::plan::Plan;
+    for id in plan.used_outer_query_ref_ids() {
+        f(id)?;
+    }
+    let arms: Vec<&crate::translate::plan::SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter()
+            .map(|(arm, _)| arm)
+            .chain(std::iter::once(&**right_most))
+            .collect(),
+        Plan::RecursiveCte(cte) => {
+            for_each_outer_read_id(&cte.initial_query, f)?;
+            return for_each_outer_read_id(&cte.recursive_query, f);
+        }
+        Plan::Delete(_) | Plan::Update(_) => vec![],
+    };
+    for arm in arms {
+        for subquery in &arm.non_from_clause_subqueries {
+            if let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state {
+                for_each_outer_read_id(plan, f)?;
+            }
+        }
+        for table in arm.table_references.joined_tables() {
+            if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {
+                for_each_outer_read_id(&subquery.plan, f)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn expr_reads_an_outer_query(
+    top_level_expr: &Expr,
+    table_references: &TableReferences,
+    subqueries: &[NonFromClauseSubquery],
+) -> Result<bool> {
+    let is_outer_query_table = |table_id: &TableInternalId| {
+        table_references
+            .find_outer_query_ref_by_internal_id(*table_id)
+            .is_some()
+    };
+    let mut reads_an_outer_query = false;
+    walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
+        match expr {
+            Expr::Column { table, .. } | Expr::RowId { table, .. } => {
+                reads_an_outer_query |= is_outer_query_table(table);
+            }
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
+                let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
+                else {
+                    crate::bail_parse_error!("subquery not found");
+                };
+                reads_an_outer_query |= match &subquery.state {
+                    SubqueryState::Unevaluated { plan } => plan.as_ref().is_some_and(|plan| {
+                        plan.used_outer_query_ref_ids()
+                            .iter()
+                            .any(is_outer_query_table)
+                    }),
+                    SubqueryState::Evaluated { outer_ref_ids, .. } => {
+                        outer_ref_ids.iter().any(is_outer_query_table)
+                    }
+                };
+            }
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(reads_an_outer_query)
+}
+
 /// Determines the earliest loop where an expression can be safely evaluated.
 ///
 /// When a referenced table is not found in `join_order`, we check if it's a hash-join
@@ -2445,23 +1075,8 @@ pub fn determine_where_to_eval_expr(
     walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
         match expr {
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
-                let Some(join_idx) = join_order.iter().position(|t| t.table_id == *table) else {
-                    // Table not found in join_order. Check if it's a hash join build table.
-                    // If so, we need to evaluate the condition at the probe table's loop position.
-                    if let Some(tables) = table_references {
-                        for (probe_idx, member) in join_order.iter().enumerate() {
-                            let probe_table = &tables.joined_tables()[member.original_idx];
-                            if let Operation::HashJoin(ref hj) = probe_table.op {
-                                let build_table = &tables.joined_tables()[hj.build_table_idx];
-                                if build_table.internal_id == *table {
-                                    // This table is the build side of a hash join.
-                                    // Evaluate the condition at the probe table's loop position.
-                                    eval_at = eval_at.max(EvalAt::Loop(probe_idx));
-                                    return Ok(WalkControl::Continue);
-                                }
-                            }
-                        }
-                    }
+                let Some(join_idx) = loop_index_for_table_row(*table, join_order, table_references)
+                else {
                     // Must be an outer query reference; in that case, the table is already in scope.
                     return Ok(WalkControl::Continue);
                 };
@@ -2469,7 +1084,12 @@ pub fn determine_where_to_eval_expr(
             }
             // Given something like WHERE t.a = (SELECT ...), we can only evaluate that expression
             // when all both table 't' and all outer scope tables referenced by the subquery OR its nested subqueries are in scope.
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
                 else {
                     crate::bail_parse_error!("subquery not found");
@@ -2492,313 +1112,142 @@ pub fn determine_where_to_eval_expr(
     Ok(eval_at)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_join(
-    join: ast::JoinedSelectTable,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    cte_definitions: &[CteDefinition],
-    out_where_clause: &mut Vec<WhereTerm>,
-    vtab_predicates: &mut Vec<Expr>,
-    table_references: &mut TableReferences,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let ast::JoinedSelectTable {
-        operator: join_operator,
-        table,
-        constraint,
-    } = join;
-
-    parse_from_clause_table(
-        table.as_ref().clone(),
-        resolver,
-        program,
-        table_references,
-        vtab_predicates,
-        cte_definitions,
-        connection,
-    )?;
-
-    let is_cross = matches!(join_operator, ast::JoinOperator::TypedJoin(Some(jt)) if jt.contains(JoinType::CROSS));
-
-    let (outer, natural, full_outer) = match join_operator {
-        ast::JoinOperator::TypedJoin(Some(join_type)) => {
-            let is_right = join_type.contains(JoinType::RIGHT);
-            let is_left = join_type.contains(JoinType::LEFT);
-            let is_outer = join_type.contains(JoinType::OUTER);
-            let is_natural = join_type.contains(JoinType::NATURAL);
-            // FULL OUTER: LEFT+RIGHT or bare OUTER
-            let is_full = (is_left && is_right) || (is_outer && !is_left && !is_right);
-
-            if is_right && !is_left && !is_full {
-                // RIGHT JOIN: swap the last two tables, then treat as LEFT JOIN.
-                let len = table_references.joined_tables().len();
-                // Only valid for a two-table FROM clause; with prior joins the swap
-                // would break ON clause column references.
-                if len > 2 {
-                    crate::bail_parse_error!(
-                        "RIGHT JOIN following another join is not yet supported. \
-                         Try rewriting as LEFT JOIN or using a subquery."
-                    );
-                }
-                table_references.joined_tables_mut().swap(len - 2, len - 1);
-                table_references.set_right_join_swapped();
-                // outer flag goes on the originally-left table (now rightmost after swap).
-                (true, is_natural, false)
-            } else if is_full {
-                (true, is_natural, true)
-            } else {
-                (is_outer || is_left, is_natural, false)
-            }
-        }
-        _ => (false, false, false),
-    };
-
-    if natural && constraint.is_some() {
-        crate::bail_parse_error!("a NATURAL join may not have an ON or USING clause");
-    }
-
-    // SQLite allows duplicate table names/aliases in FROM clauses.
-    // Ambiguity is detected later during column resolution.
-    let rightmost_table = table_references.joined_tables().last().unwrap();
-    let constraint = if natural {
-        turso_assert_greater_than_or_equal!(table_references.joined_tables().len(), 2);
-        // NATURAL JOIN is first transformed into a USING join with the common columns
-        let mut distinct_names: Vec<ast::Name> = vec![];
-        // TODO: O(n^2) maybe not great for large tables or big multiway joins
-        // SQLite doesn't use HIDDEN columns for NATURAL joins: https://www3.sqlite.org/src/info/ab09ef427181130b
-        for right_col in rightmost_table.columns().iter().filter(|col| !col.hidden()) {
-            let mut found_match = false;
-            for left_table in table_references
-                .joined_tables()
-                .iter()
-                .take(table_references.joined_tables().len() - 1)
-            {
-                for left_col in left_table.columns().iter().filter(|col| !col.hidden()) {
-                    if left_col
-                        .name
-                        .as_deref()
-                        .zip(right_col.name.as_deref())
-                        .is_some_and(|(l, r)| l.eq_ignore_ascii_case(r))
-                    {
-                        distinct_names.push(ast::Name::exact(
-                            left_col.name.clone().expect("column name is None"),
-                        ));
-                        found_match = true;
-                        break;
-                    }
-                }
-                if found_match {
-                    break;
-                }
-            }
-        }
-        if distinct_names.is_empty() {
-            None // No common columns = cross join
-        } else {
-            Some(ast::JoinConstraint::Using(distinct_names))
-        }
-    } else {
-        constraint
-    };
-
-    let mut using = vec![];
-
-    if let Some(constraint) = constraint {
-        match constraint {
-            ast::JoinConstraint::On(ref expr) => {
-                let start_idx = out_where_clause.len();
-                break_predicate_at_and_boundaries(expr, out_where_clause);
-                for predicate in out_where_clause[start_idx..].iter_mut() {
-                    predicate.from_outer_join = if outer {
-                        Some(table_references.joined_tables().last().unwrap().internal_id)
-                    } else {
-                        None
-                    };
-                    bind_and_rewrite_expr(
-                        &mut predicate.expr,
-                        Some(table_references),
-                        None,
-                        resolver,
-                        BindingBehavior::TryResultColumnsFirst,
-                    )?;
-                }
-            }
-            ast::JoinConstraint::Using(distinct_names) => {
-                // USING join is replaced with a list of equality predicates
-                for distinct_name in distinct_names.iter() {
-                    let name_normalized = normalize_ident(distinct_name.as_str());
-                    let cur_table_idx = table_references.joined_tables().len() - 1;
-                    let left_tables = &table_references.joined_tables()[..cur_table_idx];
-                    turso_assert!(!left_tables.is_empty());
-                    let right_table = table_references.joined_tables().last().unwrap();
-                    let mut left_col = None;
-                    for (left_table_offset, left_table) in left_tables.iter().enumerate() {
-                        left_col = left_table
-                            .columns()
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, col)| !natural || !col.hidden())
-                            .find(|(_, col)| {
-                                col.name
-                                    .as_deref()
-                                    .is_some_and(|name| name.eq_ignore_ascii_case(&name_normalized))
-                            })
-                            .map(|(idx, col)| {
-                                (left_table_offset, left_table.internal_id, idx, col)
-                            });
-                        if left_col.is_some() {
-                            break;
-                        }
-                    }
-                    if left_col.is_none() {
-                        crate::bail_parse_error!(
-                            "cannot join using column {} - column not present in both tables",
-                            distinct_name.as_str()
-                        );
-                    }
-                    let right_col = right_table.columns().iter().enumerate().find(|(_, col)| {
-                        col.name
-                            .as_deref()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&name_normalized))
-                    });
-                    if right_col.is_none() {
-                        crate::bail_parse_error!(
-                            "cannot join using column {} - column not present in both tables",
-                            distinct_name.as_str()
-                        );
-                    }
-                    let (left_table_idx, left_table_id, left_col_idx, left_col) = left_col.unwrap();
-                    let (right_col_idx, right_col) = right_col.unwrap();
-                    let expr = Expr::Binary(
-                        Box::new(Expr::Column {
-                            database: None,
-                            table: left_table_id,
-                            column: left_col_idx,
-                            is_rowid_alias: left_col.is_rowid_alias(),
-                        }),
-                        ast::Operator::Equals,
-                        Box::new(Expr::Column {
-                            database: None,
-                            table: right_table.internal_id,
-                            column: right_col_idx,
-                            is_rowid_alias: right_col.is_rowid_alias(),
-                        }),
-                    );
-
-                    let left_table: &mut JoinedTable = table_references
-                        .joined_tables_mut()
-                        .get_mut(left_table_idx)
-                        .unwrap();
-                    left_table.mark_column_used(left_col_idx);
-                    let right_table: &mut JoinedTable = table_references
-                        .joined_tables_mut()
-                        .get_mut(cur_table_idx)
-                        .unwrap();
-                    right_table.mark_column_used(right_col_idx);
-                    out_where_clause.push(WhereTerm {
-                        expr,
-                        from_outer_join: if outer {
-                            Some(right_table.internal_id)
-                        } else {
-                            None
-                        },
-                        consumed: false,
-                    });
-                }
-                using = distinct_names;
-            }
-        }
-    }
-
-    assert!(table_references.joined_tables().len() >= 2);
-    let last_idx = table_references.joined_tables().len() - 1;
-    let rightmost_table = table_references
-        .joined_tables_mut()
-        .get_mut(last_idx)
-        .unwrap();
-    let plan_join_type = if full_outer {
-        PlanJoinType::FullOuter
-    } else if outer {
-        PlanJoinType::LeftOuter
-    } else {
-        PlanJoinType::Inner
-    };
-    rightmost_table.join_info = Some(JoinInfo {
-        join_type: plan_join_type,
-        using,
-        no_reorder: is_cross,
-    });
-
-    Ok(())
+/// Find the loop that makes a table row available.
+///
+/// A hash-build table has no loop. Its row becomes available when the probe reads the hash payload.
+fn loop_index_for_table_row(
+    table_id: TableInternalId,
+    join_order: &[JoinOrderMember],
+    table_references: Option<&TableReferences>,
+) -> Option<usize> {
+    join_order
+        .iter()
+        .position(|table| table.table_id == table_id)
+        .or_else(|| {
+            let tables = table_references?;
+            join_order.iter().position(|member| {
+                let probe_table = &tables.joined_tables()[member.original_idx];
+                let Operation::HashJoin(hash_join) = &probe_table.op else {
+                    return false;
+                };
+                tables.joined_tables()[hash_join.build_table_idx].internal_id == table_id
+            })
+        })
 }
 
+/// Binds the table-function arguments and adds them to `out_where_clause`.
+/// `scope` is the scope of a WHERE term of the query.
 pub(crate) fn append_vtab_predicates_to_where_clause(
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
-    result_columns: &[ResultSetColumn],
+    scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
+    let reads_only_earlier_tables = resolver
+        .catalog
+        .dialect
+        .table_function_arguments_read_only_earlier_tables();
     for mut expr in vtab_predicates.drain(..) {
-        bind_and_rewrite_expr(
+        let table_function = vtab_predicate_table_id(&expr)
+            .expect("a table-function argument must constrain its hidden column");
+        let hidden_tables = if reads_only_earlier_tables {
+            tables_from(table_references, table_function)
+        } else {
+            Vec::new()
+        };
+        let argument_scope = if reads_only_earlier_tables {
+            BindScope {
+                aliases: &[],
+                hidden_tables: &hidden_tables,
+                ..*scope
+            }
+        } else {
+            *scope
+        };
+        bind_names_and_subqueries(
             &mut expr,
             Some(table_references),
-            Some(result_columns),
+            &argument_scope,
             resolver,
-            BindingBehavior::TryCanonicalColumnsFirst,
+            program,
+            connection,
         )?;
 
-        // Virtual table argument predicates (e.g. the 't2' in pragma_table_info('t2'))
-        // must be associated with the virtual table's outer join context if the table is
-        // the RHS of a LEFT JOIN. Otherwise the optimizer may incorrectly simplify the
-        // LEFT JOIN into an INNER JOIN, breaking NULL row emission for unmatched rows.
-        let from_outer_join = vtab_predicate_table_id(&expr).and_then(|table_id| {
-            table_references
-                .find_joined_table_by_internal_id(table_id)
-                .and_then(|table_ref| {
-                    table_ref
-                        .join_info
-                        .as_ref()
-                        .and_then(|join_info| join_info.is_outer().then_some(table_id))
-                })
-        });
+        // SQLite treats a table-function argument as an ON term for that table.
+        // This keeps the term with the table when a later RIGHT JOIN adds NULL rows.
+        let table_reference = table_references
+            .find_joined_table_by_internal_id(table_function)
+            .expect("a table-function argument must have a table reference");
+        let join = JoinOrigin::new(
+            table_function,
+            table_reference
+                .join_info
+                .as_ref()
+                .is_some_and(JoinInfo::is_outer),
+        );
         out_where_clause.push(WhereTerm {
             expr,
-            from_outer_join,
+            origin: WhereTermOrigin::TableFunction(join),
             consumed: false,
         });
     }
     Ok(())
 }
 
-/// Extract the table internal_id from a virtual table argument predicate.
-/// These are always of the form `Column { table, .. } = literal` or `IsNull(Column { table, .. })`.
+/// The table `first` and every table listed after it.
+fn tables_from(table_references: &TableReferences, first: TableInternalId) -> Vec<TableInternalId> {
+    table_references
+        .joined_tables()
+        .iter()
+        .skip_while(|table| table.internal_id != first)
+        .map(|table| table.internal_id)
+        .collect()
+}
+
+/// Get the source table from `hidden_column = +(argument)`.
 fn vtab_predicate_table_id(expr: &Expr) -> Option<TableInternalId> {
     match expr {
-        Expr::Binary(lhs, _, _) | Expr::IsNull(lhs) => match lhs.as_ref() {
-            Expr::Column { table, .. } => Some(*table),
-            _ => None,
-        },
+        Expr::Binary(lhs, ast::Operator::Equals, rhs)
+            if matches!(rhs.as_ref(), Expr::Unary(ast::UnaryOperator::Positive, _)) =>
+        {
+            match lhs.as_ref() {
+                Expr::Column {
+                    table,
+                    database: _database,
+                    column: _column,
+                    is_rowid_alias: _is_rowid_alias,
+                } => Some(*table),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
+
+/// Splits `predicate` at its top-level ANDs and adds the parts to
+/// `out_predicates`. The parts are moved out of `predicate`, not copied.
 pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
-    predicate: &Expr,
+    predicate: Expr,
     out_predicates: &mut Vec<T>,
 ) {
-    // Unwrap single-element parenthesized expressions recursively: ((expr)) -> expr.
-    // This is semantically equivalent since single-element Parenthesized is purely
-    // syntactic grouping. Multi-element Parenthesized (row values like (x, y)) are
-    // left as-is by unwrap_parens.
-    let predicate = unwrap_parens(predicate).unwrap_or(predicate);
     match predicate {
         Expr::Binary(left, ast::Operator::And, right) => {
-            break_predicate_at_and_boundaries(left, out_predicates);
-            break_predicate_at_and_boundaries(right, out_predicates);
+            break_predicate_at_and_boundaries(*left, out_predicates);
+            break_predicate_at_and_boundaries(*right, out_predicates);
         }
-        _ => {
-            out_predicates.push(predicate.clone().into());
+        // Unwrap single-element parenthesized expressions recursively: ((expr)) -> expr.
+        // This is semantically equivalent since single-element Parenthesized is purely
+        // syntactic grouping. Multi-element Parenthesized (row values like (x, y)) are
+        // left as-is.
+        Expr::Parenthesized(mut exprs) if exprs.len() == 1 => {
+            let inner = exprs.pop().expect("one expression in the parentheses");
+            break_predicate_at_and_boundaries(*inner, out_predicates);
+        }
+        predicate => {
+            out_predicates.push(predicate.into());
         }
     }
 }
@@ -2831,23 +1280,20 @@ where
 #[turso_macros::trace_stack]
 pub fn parse_limit(
     mut limit: Limit,
+    scope: &BindScope,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
-    bind_and_rewrite_expr(
-        &mut limit.expr,
-        None,
-        None,
-        resolver,
-        BindingBehavior::TryResultColumnsFirst,
-    )?;
-    if let Some(ref mut off_expr) = limit.offset {
-        bind_and_rewrite_expr(
-            off_expr,
-            None,
-            None,
-            resolver,
-            BindingBehavior::TryResultColumnsFirst,
-        )?;
+    // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
+    // subquery in them can read the CTEs of the query.
+    let scope = BindScope {
+        clause: SubqueryOrigin::SelectLimitOffset,
+        query: scope.query,
+        ..scope.root()
+    };
+    for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
+        bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
     }
     Ok((Some(limit.expr), limit.offset))
 }

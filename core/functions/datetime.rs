@@ -1,8 +1,13 @@
-use crate::numeric::Numeric;
+use crate::function::ScalarFunc;
+use crate::functions::printf::push_general_format;
+use crate::io::clock::Clock;
+use crate::numeric::{format_float, Numeric};
 use crate::types::AsValueRef;
 use crate::types::{TextRef, TextSubtype, Value};
+use crate::vdbe::affinity::is_space;
+use crate::vdbe::value::{first_nul, sqlite_text_prefix};
 use crate::LimboError::InvalidModifier;
-use crate::{Result, ValueRef};
+use crate::{turso_debug_assert, Result, ValueRef};
 // chrono isn't used more due to incompatibility with sqlite
 use chrono::{Local, Offset, TimeZone};
 use std::borrow::Cow;
@@ -30,6 +35,9 @@ struct DateTime {
     use_subsec: bool,
     is_utc: bool,
     is_local: bool,
+    /// Set when the value read the clock or the local time zone. SQLite calls
+    /// sqlite3NotPureFunc at these points.
+    not_pure: bool,
 }
 
 impl Default for DateTime {
@@ -52,6 +60,7 @@ impl Default for DateTime {
             use_subsec: false,
             is_utc: false,
             is_local: false,
+            not_pure: false,
         }
     }
 }
@@ -160,6 +169,12 @@ impl DateTime {
         self.tz = 0;
     }
 
+    fn normalize_overflowing_day(&mut self) {
+        if self.valid_ymd && self.d > 28 {
+            self.valid_ymd = false;
+        }
+    }
+
     fn compute_floor(&mut self) {
         assert!(self.valid_ymd || self.is_error);
         assert!(self.d >= 0 && self.d <= 31);
@@ -177,38 +192,37 @@ impl DateTime {
 }
 
 fn get_digits(z: &str, digits: usize, min_val: i32, max_val: i32) -> Option<(i32, &str)> {
-    if z.len() < digits {
-        return None;
+    turso_debug_assert!(
+        (1..=9).contains(&digits),
+        "an i32 holds every number of 1 to 9 digits"
+    );
+    let digit_bytes = z.as_bytes().get(..digits)?;
+    let mut val = 0i32;
+    for &byte in digit_bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + i32::from(byte - b'0');
     }
-    if !z.is_char_boundary(digits) {
-        return None;
-    }
-    let bytes = z.as_bytes();
-    if !bytes.iter().take(digits).all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let slice = &z[..digits];
-    let val = slice.parse::<i32>().ok()?;
     if val < min_val || val > max_val {
         return None;
     }
+    // The bytes before `digits` are ASCII, so `digits` is a char boundary.
     Some((val, &z[digits..]))
 }
 
-fn set_to_current(p: &mut DateTime) {
-    let now = std::time::SystemTime::now();
-    let duration = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+fn set_to_current(p: &mut DateTime, clock: &dyn Clock) {
+    let now = clock.current_time_wall_clock();
     const UNIX_EPOCH_IJD: i64 = 210866760000000;
-    p.i_jd = UNIX_EPOCH_IJD + duration.as_millis() as i64;
+    p.i_jd = UNIX_EPOCH_IJD + now.secs * 1000 + i64::from(now.micros / 1000);
     p.valid_jd = true;
     p.is_utc = true;
     p.is_local = false;
+    p.not_pure = true;
     p.clear_ymd_hms_tz();
 }
 
-fn parse_date_or_time(value: &str, p: &mut DateTime) -> Result<()> {
+fn parse_date_or_time(value: &str, p: &mut DateTime, clock: &dyn Clock) -> Result<()> {
     if parse_yyyy_mm_dd(value, p) {
         return Ok(());
     }
@@ -216,10 +230,10 @@ fn parse_date_or_time(value: &str, p: &mut DateTime) -> Result<()> {
         return Ok(());
     }
     if value.eq_ignore_ascii_case("now") {
-        set_to_current(p);
+        set_to_current(p, clock);
         return Ok(());
     }
-    let numeric_value = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    let numeric_value = value.trim_matches(|c: char| u8::try_from(c).is_ok_and(is_space));
     if let Ok(val) = numeric_value.parse::<f64>() {
         p.s = val;
         p.raw_s = true;
@@ -231,7 +245,7 @@ fn parse_date_or_time(value: &str, p: &mut DateTime) -> Result<()> {
     }
     if value.eq_ignore_ascii_case("subsec") || value.eq_ignore_ascii_case("subsecond") {
         p.use_subsec = true;
-        set_to_current(p);
+        set_to_current(p, clock);
         return Ok(());
     }
     Err(crate::LimboError::InvalidModifier("Parse Failed".into()))
@@ -282,8 +296,8 @@ fn parse_yyyy_mm_dd(mut z: &str, p: &mut DateTime) -> bool {
     }
 
     while !z.is_empty() {
-        let c = z.as_bytes()[0] as char;
-        if c.is_ascii_whitespace() || c == 'T' {
+        let c = z.as_bytes()[0];
+        if is_space(c) || c == b'T' {
             z = &z[1..];
         } else {
             break;
@@ -381,8 +395,7 @@ fn parse_hh_mm_ss(mut z: &str, p: &mut DateTime) -> bool {
 
 fn parse_timezone(mut z: &str, p: &mut DateTime) -> bool {
     while !z.is_empty() {
-        let c = z.as_bytes()[0] as char;
-        if c.is_ascii_whitespace() {
+        if is_space(z.as_bytes()[0]) {
             z = &z[1..];
         } else {
             break;
@@ -449,8 +462,7 @@ fn parse_timezone(mut z: &str, p: &mut DateTime) -> bool {
 // return *zDate!=0;
 fn check_trailing_garbage(mut z: &str) -> bool {
     while !z.is_empty() {
-        let c = z.as_bytes()[0] as char;
-        if c.is_ascii_whitespace() {
+        if is_space(z.as_bytes()[0]) {
             z = &z[1..];
         } else {
             break;
@@ -520,15 +532,9 @@ fn parse_modifier(p: &mut DateTime, z: &str, idx: usize) -> Result<()> {
             }
         }
         'l' if z.eq_ignore_ascii_case("localtime") => {
+            p.not_pure = true;
             if !p.is_local {
-                p.compute_jd();
-                let timestamp = (p.i_jd - 210866760000000) / 1000;
-                let offset_sec = match Local.timestamp_opt(timestamp, 0) {
-                    chrono::LocalResult::Single(dt) => dt.offset().fix().local_minus_utc(),
-                    _ => 0,
-                };
-                p.i_jd += (offset_sec as i64) * 1000;
-                p.clear_ymd_hms_tz();
+                to_localtime(p);
                 p.is_local = true;
                 p.is_utc = false;
             }
@@ -565,23 +571,44 @@ fn parse_modifier(p: &mut DateTime, z: &str, idx: usize) -> Result<()> {
         'u' if z.eq_ignore_ascii_case("utc") => {
             if !p.is_utc {
                 p.compute_jd();
-                let timestamp = (p.i_jd - 210866760000000) / 1000;
-                let offset_sec = match Local.timestamp_opt(timestamp, 0) {
-                    chrono::LocalResult::Single(dt) => dt.offset().fix().local_minus_utc(),
-                    _ => 0,
+                // The zone offset depends on the UTC instant, which is not known
+                // yet. As SQLite does, start with the local time as the guess,
+                // convert the guess back to local time, and correct the guess by
+                // the error. Stop after four passes: a local time in the gap of
+                // a forward step has no UTC instant that converts back to it.
+                let orig_jd = p.i_jd;
+                let mut guess = orig_jd;
+                let mut err = 0;
+                for _ in 0..4 {
+                    guess -= err;
+                    let mut local = DateTime {
+                        i_jd: guess,
+                        valid_jd: true,
+                        ..DateTime::default()
+                    };
+                    to_localtime(&mut local);
+                    local.compute_jd();
+                    err = local.i_jd - orig_jd;
+                    if err == 0 {
+                        break;
+                    }
+                }
+                // SQLite resets every other field too, 'subsec' included.
+                *p = DateTime {
+                    i_jd: guess,
+                    valid_jd: true,
+                    is_utc: true,
+                    ..DateTime::default()
                 };
-                p.i_jd -= (offset_sec as i64) * 1000;
-                p.clear_ymd_hms_tz();
-                p.is_utc = true;
-                p.is_local = false;
             }
+            p.not_pure = true;
             Ok(())
         }
         'w' if z
             .get(..8)
             .is_some_and(|s| s.eq_ignore_ascii_case("weekday ")) =>
         {
-            if let Ok(val) = z[8..].trim().parse::<f64>() {
+            if let Some(val) = parse_modifier_number(z[8..].trim()) {
                 if (0.0..7.0).contains(&val) && (val as i64 as f64) == val {
                     let n = val as i64;
                     p.compute_ymd_hms();
@@ -641,8 +668,48 @@ fn parse_modifier(p: &mut DateTime, z: &str, idx: usize) -> Result<()> {
     }
 }
 
+/// Converts `p` from UTC to local time, as SQLite's toLocaltime() does: it
+/// sets the date and time fields to the local time and clears the julian day.
+fn to_localtime(p: &mut DateTime) {
+    p.compute_jd();
+    // As SQLite does, read the offset of an instant before 1970-01-01 or after
+    // 2038-01-18 at the same date and time in one of the years 2000 to 2003,
+    // chosen so that the leap years match, and then move the year back.
+    let mut x = *p;
+    let mut year_diff = 0;
+    if !(210866760000000..=213014145600000).contains(&p.i_jd) {
+        x.compute_ymd_hms();
+        year_diff = 2000 + x.y % 4 - x.y;
+        x.y += year_diff;
+        x.valid_jd = false;
+        x.compute_jd();
+    }
+    let timestamp = x.i_jd / 1000 - 210866760000;
+    let offset_sec = match Local.timestamp_opt(timestamp, 0) {
+        chrono::LocalResult::Single(dt) => dt.offset().fix().local_minus_utc(),
+        _ => 0,
+    };
+    let mut local = DateTime {
+        i_jd: x.i_jd + offset_sec as i64 * 1000,
+        valid_jd: true,
+        ..DateTime::default()
+    };
+    local.compute_ymd_hms();
+    p.y = local.y - year_diff;
+    p.m = local.m;
+    p.d = local.d;
+    p.h = local.h;
+    p.min = local.min;
+    p.s = local.s;
+    p.valid_ymd = true;
+    p.valid_hms = true;
+    p.valid_jd = false;
+    p.raw_s = false;
+    p.tz = 0;
+    p.is_error = false;
+}
+
 fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
-    let z = z.trim();
     let is_neg = z.starts_with('-');
     let sign = if is_neg { -1 } else { 1 };
 
@@ -652,28 +719,15 @@ fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
         z
     };
 
-    // Case 1: YYYY-MM-DD Arithmetic
-    if clean_z.len() >= 10
-        && clean_z.as_bytes().get(4) == Some(&b'-')
-        && clean_z.as_bytes().get(7) == Some(&b'-')
-        && clean_z.is_char_boundary(4)
-        && clean_z.is_char_boundary(5)
-        && clean_z.is_char_boundary(7)
-        && clean_z.is_char_boundary(8)
-        && clean_z.is_char_boundary(10)
-    {
-        let y_res = get_digits(&clean_z[0..4], 4, 0, 9999);
-        let m_res = get_digits(&clean_z[5..7], 2, 0, 11);
-        let d_res = get_digits(&clean_z[8..10], 2, 0, 30);
-
-        if let (Some((y, _)), Some((m, _)), Some((d, _))) = (y_res, m_res, d_res) {
-            let rem = &clean_z[10..];
+    // Case 1: (+|-)YYYY-MM-DD Arithmetic
+    if z.starts_with(['+', '-']) {
+        if let Some((y, m, d, rem)) = parse_ymd_offset(clean_z) {
             let mut valid_format = true;
             let mut time_str = None;
 
             if !rem.is_empty() {
-                if rem.starts_with(' ') {
-                    time_str = Some(rem.trim_start());
+                if is_space(rem.as_bytes()[0]) {
+                    time_str = Some(&rem[1..]);
                 } else {
                     valid_format = false;
                 }
@@ -714,12 +768,7 @@ fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
 
                 // Apply time offset if present
                 if let Some(t_val) = time_str {
-                    let mut tx = DateTime::default();
-                    if parse_hh_mm_ss(t_val, &mut tx) {
-                        tx.compute_jd();
-                        let ms = (tx.h as i64 * 3600000)
-                            + (tx.min as i64 * 60000)
-                            + (tx.s * 1000.0) as i64;
+                    if let Some(ms) = parse_time_of_day_ms(t_val) {
                         p.i_jd = p.i_jd.wrapping_add((sign as i64).wrapping_mul(ms));
                     } else {
                         // If time parsing failed, the whole modifier is invalid
@@ -735,17 +784,11 @@ fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
         }
     }
 
-    // Case 2: HH:MM:SS Arithmetic
-    if z.contains(':') {
-        let mut tx = DateTime::default();
-        let time_str = if z.starts_with('+') || z.starts_with('-') {
-            &z[1..]
-        } else {
-            z
-        };
-        if parse_hh_mm_ss(time_str, &mut tx) {
-            tx.compute_jd();
-            let ms = (tx.h as i64 * 3600000) + (tx.min as i64 * 60000) + (tx.s * 1000.0) as i64;
+    // Case 2: HH:MM:SS Arithmetic. parse_hh_mm_ss reads two digits and then
+    // a ':', so text without a ':' at index 2 is not a time. This test reads
+    // one byte, where a search for ':' reads all of the modifier.
+    if clean_z.as_bytes().get(2) == Some(&b':') {
+        if let Some(ms) = parse_time_of_day_ms(clean_z) {
             p.compute_jd();
             p.i_jd = p.i_jd.wrapping_add((sign as i64).wrapping_mul(ms));
             p.clear_ymd_hms_tz();
@@ -754,110 +797,104 @@ fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
     }
 
     // Case 3: NNN Units
-    let mut parts = z.split_whitespace();
-    if let Some(val_str) = parts.next() {
-        if let Ok(val) = val_str.parse::<f64>() {
-            if let Some(unit) = parts.next() {
-                let limit_check = |v: f64, limit: f64| v.abs() < limit;
-                if unit.eq_ignore_ascii_case("day") || unit.eq_ignore_ascii_case("days") {
-                    if !limit_check(val, 5373485.0) {
-                        return Err(InvalidModifier(format!("Modifier out of range: {z}")));
-                    }
-                    p.compute_jd();
-                    let ms = val * 86400000.0;
-                    let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
-                    p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
-                    p.n_floor = 0;
-                    p.clear_ymd_hms_tz();
-                    return Ok(());
-                } else if unit.eq_ignore_ascii_case("hour") || unit.eq_ignore_ascii_case("hours") {
-                    if !limit_check(val, 1.2897e+11) {
-                        return Err(InvalidModifier(format!("Modifier out of range: {z}")));
-                    }
-                    p.compute_jd();
-                    let ms = val * 3600000.0;
-                    let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
-                    p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
-                    p.n_floor = 0;
-                    p.clear_ymd_hms_tz();
-                    return Ok(());
-                } else if unit.eq_ignore_ascii_case("minute")
-                    || unit.eq_ignore_ascii_case("minutes")
-                {
-                    if !limit_check(val, 7.7379e+12) {
-                        return Err(InvalidModifier(format!("Modifier out of range: {z}")));
-                    }
-                    p.compute_jd();
-                    let ms = val * 60000.0;
-                    let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
-                    p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
-                    p.n_floor = 0;
-                    p.clear_ymd_hms_tz();
-                    return Ok(());
-                } else if unit.eq_ignore_ascii_case("second")
-                    || unit.eq_ignore_ascii_case("seconds")
-                {
-                    if !limit_check(val, 4.6427e+14) {
-                        return Err(InvalidModifier(format!("Modifier out of range: {z}")));
-                    }
-                    p.compute_jd();
-                    let ms = val * 1000.0;
-                    let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
-                    p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
-                    p.n_floor = 0;
-                    p.clear_ymd_hms_tz();
-                    return Ok(());
-                } else if unit.eq_ignore_ascii_case("month") || unit.eq_ignore_ascii_case("months")
-                {
-                    if !limit_check(val, 176546.0) {
-                        return Err(InvalidModifier(format!("Modifier out of range: {z}")));
-                    }
-                    p.compute_ymd_hms();
-                    let int_months = val as i64;
-                    let frac_months = val - int_months as f64;
-
-                    let total_months = (p.m as i64) + int_months;
-                    let x = if total_months > 0 {
-                        (total_months - 1) / 12
-                    } else {
-                        (total_months - 12) / 12
-                    };
-                    p.y = p.y.wrapping_add(x as i32);
-                    p.m = (total_months - x * 12) as i32;
-
-                    p.compute_floor();
-                    p.valid_jd = false;
-                    p.compute_jd();
-
-                    if frac_months.abs() > f64::EPSILON {
-                        let ms = frac_months * 30.0 * JD_TO_MS as f64;
-                        let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
-                        p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
-                    }
-                    p.clear_ymd_hms_tz();
-                    return Ok(());
-                } else if unit.eq_ignore_ascii_case("year") || unit.eq_ignore_ascii_case("years") {
-                    if !limit_check(val, 14713.0) {
-                        return Err(InvalidModifier(format!("Modifier out of range: {z}")));
-                    }
-                    p.compute_ymd_hms();
-                    let int_years = val as i64;
-                    let frac_years = val - int_years as f64;
-
-                    p.y = p.y.wrapping_add(int_years as i32);
-
-                    p.compute_floor();
-                    p.valid_jd = false;
-                    p.compute_jd();
-
-                    if frac_years.abs() > f64::EPSILON {
-                        let ms = frac_years * 365.0 * JD_TO_MS as f64;
-                        let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
-                        p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
-                    }
-                    p.clear_ymd_hms_tz();
-                    return Ok(());
+    let is_sqlite_space = |c: char| u8::try_from(c).is_ok_and(is_space);
+    if let Some((val_str, rest)) = z.split_once(is_sqlite_space) {
+        if let Some(val) = parse_modifier_number(val_str) {
+            let unit = rest.trim_start_matches(is_sqlite_space);
+            let limit_check = |v: f64, limit: f64| v.abs() < limit;
+            if unit.eq_ignore_ascii_case("day") || unit.eq_ignore_ascii_case("days") {
+                if !limit_check(val, 5373485.0) {
+                    return Err(InvalidModifier(format!("Modifier out of range: {z}")));
                 }
+                p.compute_jd();
+                let ms = val * 86400000.0;
+                let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
+                p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
+                p.n_floor = 0;
+                p.clear_ymd_hms_tz();
+                return Ok(());
+            } else if unit.eq_ignore_ascii_case("hour") || unit.eq_ignore_ascii_case("hours") {
+                if !limit_check(val, 1.2897e+11) {
+                    return Err(InvalidModifier(format!("Modifier out of range: {z}")));
+                }
+                p.compute_jd();
+                let ms = val * 3600000.0;
+                let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
+                p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
+                p.n_floor = 0;
+                p.clear_ymd_hms_tz();
+                return Ok(());
+            } else if unit.eq_ignore_ascii_case("minute") || unit.eq_ignore_ascii_case("minutes") {
+                if !limit_check(val, 7.7379e+12) {
+                    return Err(InvalidModifier(format!("Modifier out of range: {z}")));
+                }
+                p.compute_jd();
+                let ms = val * 60000.0;
+                let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
+                p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
+                p.n_floor = 0;
+                p.clear_ymd_hms_tz();
+                return Ok(());
+            } else if unit.eq_ignore_ascii_case("second") || unit.eq_ignore_ascii_case("seconds") {
+                if !limit_check(val, 4.6427e+14) {
+                    return Err(InvalidModifier(format!("Modifier out of range: {z}")));
+                }
+                p.compute_jd();
+                let ms = val * 1000.0;
+                let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
+                p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
+                p.n_floor = 0;
+                p.clear_ymd_hms_tz();
+                return Ok(());
+            } else if unit.eq_ignore_ascii_case("month") || unit.eq_ignore_ascii_case("months") {
+                if !limit_check(val, 176546.0) {
+                    return Err(InvalidModifier(format!("Modifier out of range: {z}")));
+                }
+                p.compute_ymd_hms();
+                let int_months = val as i64;
+                let frac_months = val - int_months as f64;
+
+                let total_months = (p.m as i64) + int_months;
+                let x = if total_months > 0 {
+                    (total_months - 1) / 12
+                } else {
+                    (total_months - 12) / 12
+                };
+                p.y = p.y.wrapping_add(x as i32);
+                p.m = (total_months - x * 12) as i32;
+
+                p.compute_floor();
+                p.valid_jd = false;
+                p.compute_jd();
+
+                if frac_months.abs() > f64::EPSILON {
+                    let ms = frac_months * 30.0 * JD_TO_MS as f64;
+                    let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
+                    p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
+                }
+                p.clear_ymd_hms_tz();
+                return Ok(());
+            } else if unit.eq_ignore_ascii_case("year") || unit.eq_ignore_ascii_case("years") {
+                if !limit_check(val, 14713.0) {
+                    return Err(InvalidModifier(format!("Modifier out of range: {z}")));
+                }
+                p.compute_ymd_hms();
+                let int_years = val as i64;
+                let frac_years = val - int_years as f64;
+
+                p.y = p.y.wrapping_add(int_years as i32);
+
+                p.compute_floor();
+                p.valid_jd = false;
+                p.compute_jd();
+
+                if frac_years.abs() > f64::EPSILON {
+                    let ms = frac_years * 365.0 * JD_TO_MS as f64;
+                    let rounder = if ms < 0.0 { -0.5 } else { 0.5 };
+                    p.i_jd = p.i_jd.wrapping_add((ms + rounder) as i64);
+                }
+                p.clear_ymd_hms_tz();
+                return Ok(());
             }
         }
     }
@@ -865,23 +902,112 @@ fn parse_arithmetic_modifier(p: &mut DateTime, z: &str) -> Result<()> {
     Err(InvalidModifier(format!("Invalid arithmetic modifier: {z}")))
 }
 
-pub fn exec_datetime_general<I, E, V>(values: I, func_type: &str) -> Value
+/// Parses the number of a modifier, as `str::parse::<f64>` does.
+///
+/// Most modifiers have a whole number, for example `+7 days` or `weekday 0`.
+/// A whole number with at most 15 digits converts to `f64` with no rounding,
+/// so this function converts it without the general parser of `f64`, which
+/// costs more than the rest of the modifier.
+fn parse_modifier_number(s: &str) -> Option<f64> {
+    let (negative, digits) = match s.as_bytes() {
+        [b'-', digits @ ..] => (true, digits),
+        [b'+', digits @ ..] => (false, digits),
+        digits => (false, digits),
+    };
+    if (1..=15).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit) {
+        let value = digits
+            .iter()
+            .fold(0u64, |value, &digit| value * 10 + u64::from(digit - b'0'))
+            as f64;
+        return Some(if negative { -value } else { value });
+    }
+    s.parse::<f64>().ok()
+}
+
+fn parse_ymd_offset(z: &str) -> Option<(i32, i32, i32, &str)> {
+    // The year has 4 or 5 digits, so the first '-' of an offset is at index
+    // 4 or 5. Only the first 6 bytes can hold it: a search of all the text
+    // gives the same result, and reads all of the modifier.
+    let year_digits = z
+        .bytes()
+        .take(6)
+        .position(|b| b == b'-')
+        .filter(|&n| n == 4 || n == 5)?;
+    let (y, rest) = get_digits(z, year_digits, 0, 99999)?;
+    let (m, rest) = get_digits(rest.strip_prefix('-')?, 2, 0, 11)?;
+    let (d, rest) = get_digits(rest.strip_prefix('-')?, 2, 0, 30)?;
+    Some((y, m, d, rest))
+}
+
+/// Parses `HH:MM[:SS[.SSS]]` and returns it as milliseconds since midnight.
+/// Like SQLite, whole days are dropped, so `24:00` is 0 rather than a full day.
+fn parse_time_of_day_ms(z: &str) -> Option<i64> {
+    let mut tx = DateTime::default();
+    if !parse_hh_mm_ss(z, &mut tx) {
+        return None;
+    }
+    tx.compute_jd();
+    Some((tx.i_jd - 43_200_000) % JD_TO_MS)
+}
+
+/// Runs the date and time function `func`. Also returns whether the call read
+/// the clock or the local time zone, which SQLite's sqlite3NotPureFunc refuses
+/// in a CHECK constraint, an index or a generated column.
+pub fn exec_date_time_function<I, E, V>(
+    func: &ScalarFunc,
+    clock: &dyn Clock,
+    values: I,
+) -> (Value, bool)
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    let (mut p, mut d2) = (DateTime::default(), DateTime::default());
+    let value = match func {
+        ScalarFunc::Date => datetime_general(&mut p, clock, values, "date"),
+        ScalarFunc::Time => datetime_general(&mut p, clock, values, "time"),
+        ScalarFunc::DateTime => datetime_general(&mut p, clock, values, "datetime"),
+        ScalarFunc::JulianDay => datetime_general(&mut p, clock, values, "julianday"),
+        ScalarFunc::UnixEpoch => datetime_general(&mut p, clock, values, "unixepoch"),
+        ScalarFunc::StrfTime => strftime(&mut p, clock, values),
+        ScalarFunc::TimeDiff => timediff(&mut p, &mut d2, clock, values),
+        _ => unreachable!("{func} is not a date and time function"),
+    };
+    (value, p.not_pure || d2.not_pure)
+}
+
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_datetime_general<I, E, V>(clock: &dyn Clock, values: I, func_type: &str) -> Value
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    datetime_general(&mut DateTime::default(), clock, values, func_type)
+}
+
+fn datetime_general<I, E, V>(
+    p: &mut DateTime,
+    clock: &dyn Clock,
+    values: I,
+    func_type: &str,
+) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
     let mut values = values.into_iter();
-    let mut p = DateTime::default();
     let mut has_modifier = false;
 
     if values.len() == 0 {
-        set_to_current(&mut p);
+        set_to_current(p, clock);
     } else {
         let first = values.next().unwrap();
-        match blob_as_text(first.as_value_ref()) {
+        match arg_as_text(first.as_value_ref()) {
             ValueRef::Text(s) => {
-                if parse_date_or_time(s.as_str(), &mut p).is_err() {
+                if parse_date_or_time(s.as_str(), p, clock).is_err() {
                     return Value::Null;
                 }
             }
@@ -907,8 +1033,8 @@ where
 
     for (i, val) in values.enumerate() {
         has_modifier = true;
-        if let ValueRef::Text(s) = blob_as_text(val.as_value_ref()) {
-            if parse_modifier(&mut p, s.as_str(), i).is_err() {
+        if let ValueRef::Text(s) = arg_as_text(val.as_value_ref()) {
+            if parse_modifier(p, s.as_str(), i).is_err() {
                 return Value::Null;
             }
         } else {
@@ -921,8 +1047,8 @@ where
         return Value::Null;
     }
 
-    if !has_modifier && p.valid_ymd && p.d > 28 {
-        p.valid_ymd = false;
+    if !has_modifier {
+        p.normalize_overflowing_day();
     }
 
     match func_type {
@@ -941,98 +1067,122 @@ where
                 return Value::Null;
             }
 
-            let mut res = String::new();
+            let mut res = String::with_capacity(32);
             if func_type == "date" {
-                if p.y < 0 {
-                    write!(res, "-{:04}-{:02}-{:02}", p.y.abs(), p.m, p.d).unwrap();
-                } else {
-                    write!(res, "{:04}-{:02}-{:02}", p.y, p.m, p.d).unwrap();
-                }
+                push_date(&mut res, p);
             } else if func_type == "time" {
-                write!(res, "{:02}:{:02}", p.h, p.min).unwrap();
-                if p.use_subsec {
-                    write!(res, ":{:06.3}", p.s).unwrap();
-                } else {
-                    write!(res, ":{:02}", p.s as i32).unwrap();
-                }
+                push_time(&mut res, p);
             } else {
-                if p.y < 0 {
-                    write!(
-                        res,
-                        "-{:04}-{:02}-{:02} {:02}:{:02}",
-                        p.y.abs(),
-                        p.m,
-                        p.d,
-                        p.h,
-                        p.min
-                    )
-                    .unwrap();
-                } else {
-                    write!(
-                        res,
-                        "{:04}-{:02}-{:02} {:02}:{:02}",
-                        p.y, p.m, p.d, p.h, p.min
-                    )
-                    .unwrap();
-                }
-
-                if p.use_subsec {
-                    write!(res, ":{:06.3}", p.s).unwrap();
-                } else {
-                    write!(res, ":{:02}", p.s as i32).unwrap();
-                }
+                push_date(&mut res, p);
+                res.push(' ');
+                push_time(&mut res, p);
             }
             Value::from_text(res)
         }
     }
 }
 
-pub fn exec_date<I, E, V>(values: I) -> Value
+/// Append `[-]YYYY-MM-DD`.
+fn push_date(res: &mut String, p: &DateTime) {
+    if p.y < 0 {
+        res.push('-');
+        push_zero_padded(res, i64::from(p.y.abs()), 4);
+    } else {
+        push_zero_padded(res, i64::from(p.y), 4);
+    }
+    res.push('-');
+    push_zero_padded(res, i64::from(p.m), 2);
+    res.push('-');
+    push_zero_padded(res, i64::from(p.d), 2);
+}
+
+/// Append `HH:MM:SS`, or `HH:MM:SS.SSS` with the `subsec` modifier.
+fn push_time(res: &mut String, p: &DateTime) {
+    push_zero_padded(res, i64::from(p.h), 2);
+    res.push(':');
+    push_zero_padded(res, i64::from(p.min), 2);
+    if p.use_subsec {
+        res.push(':');
+        push_seconds(res, p.s);
+    } else {
+        res.push(':');
+        push_zero_padded(res, i64::from(p.s as i32), 2);
+    }
+}
+
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_date<I, E, V>(clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
-    exec_datetime_general(values, "date")
+    exec_datetime_general(clock, values, "date")
 }
 
-pub fn exec_time<I, E, V>(values: I) -> Value
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_julianday<I, E, V>(clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
-    exec_datetime_general(values, "time")
+    exec_datetime_general(clock, values, "julianday")
 }
 
-pub fn exec_datetime_full<I, E, V>(values: I) -> Value
+// The engine calls exec_date_time_function. These wrappers are for the
+// tests, the benches and the fuzzer.
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_time<I, E, V>(clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
-    exec_datetime_general(values, "datetime")
+    exec_date_time_function(&ScalarFunc::Time, clock, values).0
 }
 
-pub fn exec_julianday<I, E, V>(values: I) -> Value
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_datetime_full<I, E, V>(clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
-    exec_datetime_general(values, "julianday")
+    exec_date_time_function(&ScalarFunc::DateTime, clock, values).0
 }
 
-pub fn exec_unixepoch<I, E, V>(values: I) -> Value
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_unixepoch<I, E, V>(clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
-    exec_datetime_general(values, "unixepoch")
+    exec_date_time_function(&ScalarFunc::UnixEpoch, clock, values).0
 }
 
-pub fn exec_timediff<I, E, V>(values: I) -> Value
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_timediff<I, E, V>(clock: &dyn Clock, values: I) -> Value
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    exec_date_time_function(&ScalarFunc::TimeDiff, clock, values).0
+}
+
+#[cfg(any(test, feature = "fuzz", feature = "bench"))]
+pub fn exec_strftime<I, E, V>(clock: &dyn Clock, values: I) -> Value
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    exec_date_time_function(&ScalarFunc::StrfTime, clock, values).0
+}
+
+fn timediff<I, E, V>(d1: &mut DateTime, d2: &mut DateTime, clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
@@ -1043,14 +1193,11 @@ where
         return Value::Null;
     }
 
-    let mut d1 = DateTime::default();
-    let mut d2 = DateTime::default();
-
     // Parse first argument (d1)
     let val1 = values.next().unwrap();
-    match blob_as_text(val1.as_value_ref()) {
+    match arg_as_text(val1.as_value_ref()) {
         ValueRef::Text(s) => {
-            if parse_date_or_time(s.as_str(), &mut d1).is_err() {
+            if parse_date_or_time(s.as_str(), d1, clock).is_err() {
                 return Value::Null;
             }
         }
@@ -1075,9 +1222,9 @@ where
 
     // Parse second argument (d2)
     let val2 = values.next().unwrap();
-    match blob_as_text(val2.as_value_ref()) {
+    match arg_as_text(val2.as_value_ref()) {
         ValueRef::Text(s) => {
-            if parse_date_or_time(s.as_str(), &mut d2).is_err() {
+            if parse_date_or_time(s.as_str(), d2, clock).is_err() {
                 return Value::Null;
             }
         }
@@ -1108,6 +1255,8 @@ where
         return Value::Null;
     }
 
+    d1.normalize_overflowing_day();
+    d2.normalize_overflowing_day();
     d1.compute_ymd_hms();
     d2.compute_ymd_hms();
 
@@ -1197,19 +1346,31 @@ where
     let rem_ms = rem_ms % 3600000;
     let mins = rem_ms / 60000;
     let rem_ms = rem_ms % 60000;
-    let secs = rem_ms as f64 / 1000.0;
+    turso_debug_assert!(
+        (0..60000).contains(&rem_ms),
+        "both branches subtract the smaller julian day from the larger one"
+    );
 
-    let mut res = String::new();
-    write!(
-        res,
-        "{sign}{y:04}-{m:02}-{days:02} {hours:02}:{mins:02}:{secs:06.3}"
-    )
-    .unwrap();
+    // `{sign}{y:04}-{m:02}-{days:02} {hours:02}:{mins:02}:{secs:06.3}`, with
+    // `secs = rem_ms as f64 / 1000.0`.
+    let mut res = String::with_capacity(24);
+    res.push(sign);
+    push_zero_padded(&mut res, i64::from(y), 4);
+    res.push('-');
+    push_zero_padded(&mut res, i64::from(m), 2);
+    res.push('-');
+    push_zero_padded(&mut res, days, 2);
+    res.push(' ');
+    push_zero_padded(&mut res, hours, 2);
+    res.push(':');
+    push_zero_padded(&mut res, mins, 2);
+    res.push(':');
+    push_seconds_with_millis(&mut res, rem_ms);
 
     Value::from_text(res)
 }
 
-pub fn exec_strftime<I, E, V>(values: I) -> Value
+fn strftime<I, E, V>(p: &mut DateTime, clock: &dyn Clock, values: I) -> Value
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
@@ -1221,36 +1382,24 @@ where
     }
 
     let fmt_val = values.next().unwrap();
-    let fmt_str = match fmt_val.as_value_ref() {
+    let fmt_str = match arg_as_text(fmt_val.as_value_ref()) {
         ValueRef::Text(s) => Cow::Borrowed(s.as_str()),
         ValueRef::Null => return Value::Null,
+        ValueRef::Numeric(Numeric::Float(f)) => Cow::Owned(format_float(f64::from(f))),
         val => Cow::Owned(val.to_string()),
     };
 
-    let mut p = DateTime::default();
+    let has_modifier = values.len() > 1;
     if values.len() == 0 {
-        set_to_current(&mut p);
+        set_to_current(p, clock);
     } else {
         let init_val = values.next().unwrap();
-        match blob_as_text(init_val.as_value_ref()) {
+        match arg_as_text(init_val.as_value_ref()) {
+            // parse_date_or_time also reads "now" and a number, after the
+            // date and time forms, as exec_datetime_general uses it.
             ValueRef::Text(s) => {
-                let s_str = s.as_str();
-                if s_str.eq_ignore_ascii_case("now") {
-                    set_to_current(&mut p);
-                } else if let Ok(val) = s_str.parse::<f64>() {
-                    p.s = val;
-                    p.raw_s = true;
-                    if p.s >= 0.0 && p.s < 5373484.5 {
-                        p.i_jd = (p.s * JD_TO_MS as f64 + 0.5) as i64;
-                        p.valid_jd = true;
-                    }
-                } else {
-                    let mut temp_p = DateTime::default();
-                    if parse_date_or_time(s_str, &mut temp_p).is_ok() {
-                        p = temp_p;
-                    } else {
-                        return Value::Null;
-                    }
+                if parse_date_or_time(s.as_str(), p, clock).is_err() {
+                    return Value::Null;
                 }
             }
             ValueRef::Numeric(Numeric::Integer(i)) => {
@@ -1273,8 +1422,8 @@ where
         }
 
         for (i, val) in values.enumerate() {
-            if let ValueRef::Text(s) = blob_as_text(val.as_value_ref()) {
-                if parse_modifier(&mut p, s.as_str(), i).is_err() {
+            if let ValueRef::Text(s) = arg_as_text(val.as_value_ref()) {
+                if parse_modifier(p, s.as_str(), i).is_err() {
                     return Value::Null;
                 }
             } else {
@@ -1284,13 +1433,18 @@ where
     }
 
     p.compute_jd();
-    if p.is_error {
+    if p.is_error || p.i_jd < 0 || p.i_jd > MAX_JD {
         return Value::Null;
     }
 
+    if !has_modifier {
+        p.normalize_overflowing_day();
+    }
     p.compute_ymd_hms();
 
-    let mut res = String::new();
+    // Most directives write a few more characters than their two, and `%J`
+    // writes up to 17, so this capacity usually holds the whole result.
+    let mut res = String::with_capacity(fmt_str.len() + 16);
     let mut chars = fmt_str.chars().peekable();
 
     let days_after_jan1 = |curr: &DateTime| -> i64 {
@@ -1325,58 +1479,62 @@ where
         }
 
         match chars.next() {
-            Some('d') => write!(res, "{:02}", p.d).unwrap(),
+            Some('d') => push_zero_padded(&mut res, i64::from(p.d), 2),
             Some('e') => write!(res, "{:2}", p.d).unwrap(),
-            Some('F') => write!(res, "{:04}-{:02}-{:02}", p.y, p.m, p.d).unwrap(),
+            Some('F') => {
+                push_zero_padded(&mut res, i64::from(p.y), 4);
+                res.push('-');
+                push_zero_padded(&mut res, i64::from(p.m), 2);
+                res.push('-');
+                push_zero_padded(&mut res, i64::from(p.d), 2);
+            }
             Some('f') => {
                 let mut s = p.s;
                 if s > 59.999 {
                     s = 59.999;
                 }
-                write!(res, "{s:06.3}").unwrap()
+                push_seconds(&mut res, s);
             }
             Some('g') => {
-                let mut y_iso = p;
-                y_iso.i_jd += (3 - days_after_mon(&p)) * 86400000;
+                let mut y_iso = *p;
+                y_iso.i_jd += (3 - days_after_mon(p)) * 86400000;
                 y_iso.valid_ymd = false;
                 y_iso.compute_ymd();
-                write!(res, "{:02}", y_iso.y % 100).unwrap();
+                push_zero_padded(&mut res, i64::from(y_iso.y % 100), 2);
             }
             Some('G') => {
-                let mut y_iso = p;
-                y_iso.i_jd += (3 - days_after_mon(&p)) * 86400000;
+                let mut y_iso = *p;
+                y_iso.i_jd += (3 - days_after_mon(p)) * 86400000;
                 y_iso.valid_ymd = false;
                 y_iso.compute_ymd();
-                write!(res, "{:04}", y_iso.y).unwrap();
+                push_zero_padded(&mut res, i64::from(y_iso.y), 4);
             }
-            Some('H') => write!(res, "{:02}", p.h).unwrap(),
+            Some('H') => push_zero_padded(&mut res, i64::from(p.h), 2),
             Some('I') => {
                 let h = if p.h % 12 == 0 { 12 } else { p.h % 12 };
-                write!(res, "{h:02}").unwrap();
+                push_zero_padded(&mut res, i64::from(h), 2);
             }
             Some('j') => {
-                write!(res, "{:03}", days_after_jan1(&p) + 1).unwrap();
+                push_zero_padded(&mut res, days_after_jan1(p) + 1, 3);
             }
             Some('J') => {
-                let val = p.i_jd as f64 / 86400000.0;
-                if val.abs() >= 1_000_000.0 && val.abs() < 10_000_000.0 {
-                    let s = format!("{val:.9}");
-                    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-                    write!(res, "{trimmed}").unwrap();
-                } else {
-                    write!(res, "{val}").unwrap();
-                }
+                let julian_day = Value::from_f64(p.i_jd as f64 / 86400000.0);
+                push_general_format(&mut res, &julian_day, 16);
             }
             Some('k') => write!(res, "{:2}", p.h).unwrap(),
             Some('l') => {
                 let h = if p.h % 12 == 0 { 12 } else { p.h % 12 };
                 write!(res, "{h:2}").unwrap();
             }
-            Some('m') => write!(res, "{:02}", p.m).unwrap(),
-            Some('M') => write!(res, "{:02}", p.min).unwrap(),
-            Some('p') => write!(res, "{}", if p.h >= 12 { "PM" } else { "AM" }).unwrap(),
-            Some('P') => write!(res, "{}", if p.h >= 12 { "pm" } else { "am" }).unwrap(),
-            Some('R') => write!(res, "{:02}:{:02}", p.h, p.min).unwrap(),
+            Some('m') => push_zero_padded(&mut res, i64::from(p.m), 2),
+            Some('M') => push_zero_padded(&mut res, i64::from(p.min), 2),
+            Some('p') => res.push_str(if p.h >= 12 { "PM" } else { "AM" }),
+            Some('P') => res.push_str(if p.h >= 12 { "pm" } else { "am" }),
+            Some('R') => {
+                push_zero_padded(&mut res, i64::from(p.h), 2);
+                res.push(':');
+                push_zero_padded(&mut res, i64::from(p.min), 2);
+            }
             Some('s') => {
                 let s = (p.i_jd - 210866760000000) as f64 / 1000.0;
                 if p.use_subsec {
@@ -1385,35 +1543,39 @@ where
                     write!(res, "{}", s.floor()).unwrap();
                 }
             }
-            Some('S') => write!(res, "{:02}", p.s as i32).unwrap(),
-            Some('T') => write!(res, "{:02}:{:02}:{:02}", p.h, p.min, p.s as i32).unwrap(),
+            Some('S') => push_zero_padded(&mut res, i64::from(p.s as i32), 2),
+            Some('T') => {
+                push_zero_padded(&mut res, i64::from(p.h), 2);
+                res.push(':');
+                push_zero_padded(&mut res, i64::from(p.min), 2);
+                res.push(':');
+                push_zero_padded(&mut res, i64::from(p.s as i32), 2);
+            }
             Some('u') => {
-                let mut w = days_after_sun(&p);
+                let mut w = days_after_sun(p);
                 if w == 0 {
                     w = 7;
                 }
-                write!(res, "{w}").unwrap();
+                push_zero_padded(&mut res, w, 1);
             }
             Some('U') => {
-                let w = (days_after_jan1(&p) - days_after_sun(&p) + 7) / 7;
-                write!(res, "{w:02}").unwrap();
+                let w = (days_after_jan1(p) - days_after_sun(p) + 7) / 7;
+                push_zero_padded(&mut res, w, 2);
             }
             Some('V') => {
-                let mut temp = p;
-                temp.i_jd += (3 - days_after_mon(&p)) * 86400000;
+                let mut temp = *p;
+                temp.i_jd += (3 - days_after_mon(p)) * 86400000;
                 temp.valid_ymd = false;
                 temp.compute_ymd();
                 let w = days_after_jan1(&temp) / 7 + 1;
-                write!(res, "{w:02}").unwrap();
+                push_zero_padded(&mut res, w, 2);
             }
-            Some('w') => {
-                write!(res, "{}", days_after_sun(&p)).unwrap();
-            }
+            Some('w') => push_zero_padded(&mut res, days_after_sun(p), 1),
             Some('W') => {
-                let w = (days_after_jan1(&p) - days_after_mon(&p) + 7) / 7;
-                write!(res, "{w:02}").unwrap();
+                let w = (days_after_jan1(p) - days_after_mon(p) + 7) / 7;
+                push_zero_padded(&mut res, w, 2);
             }
-            Some('Y') => write!(res, "{:04}", p.y).unwrap(),
+            Some('Y') => push_zero_padded(&mut res, i64::from(p.y), 4),
             Some('%') => res.push('%'),
             _ => return Value::Null,
         }
@@ -1422,22 +1584,238 @@ where
     Value::from_text(res)
 }
 
+/// Append `s` as `write!(res, "{s:06.3}")` does.
+fn push_seconds(res: &mut String, s: f64) {
+    // The text of -0.0 has a minus sign.
+    if s.is_sign_positive() && s < 60.0 {
+        push_seconds_with_millis(res, round_to_millis(s));
+    } else {
+        write!(res, "{s:06.3}").unwrap();
+    }
+}
+
+/// `s * 1000`, for `s` in [0, 60), rounded to the nearest integer with ties
+/// to even. Float formatting rounds the exact value of `s` the same way.
+fn round_to_millis(s: f64) -> i64 {
+    use num_traits::Float;
+
+    // s = mantissa * 2^exponent, where mantissa < 2^53.
+    let (mantissa, exponent, _) = s.integer_decode();
+    turso_debug_assert!(exponent < 0, "s is less than 60");
+    let shift = u32::from(exponent.unsigned_abs());
+    if shift >= 64 {
+        // s * 1000 < 2^63 * 2^-64, which is less than one half.
+        return 0;
+    }
+    let scaled = u128::from(mantissa) * 1000;
+    let whole = scaled >> shift;
+    let rest = scaled & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    let rounded = if rest > half || (rest == half && whole % 2 == 1) {
+        whole + 1
+    } else {
+        whole
+    };
+    rounded as i64
+}
+
+/// Append `millis`, a count of at most 60000, as seconds with three decimals.
+/// The text is the same as `write!(res, "{:06.3}", millis as f64 / 1000.0)`,
+/// because the float is so near the decimal value that it rounds to it.
+fn push_seconds_with_millis(res: &mut String, millis: i64) {
+    push_zero_padded(res, millis / 1000, 2);
+    res.push('.');
+    push_zero_padded(res, millis % 1000, 3);
+}
+
 /// SQLite reads date/time arguments with sqlite3_value_text(), which hands back a
 /// BLOB's bytes unchanged, so a blob holding '2024-01-01' parses like that text.
+/// The result is read as a C string, so text and blobs both end at the first NUL.
 /// Bytes that are not UTF-8 stay a blob and the caller rejects them.
-fn blob_as_text(value: ValueRef<'_>) -> ValueRef<'_> {
-    let ValueRef::Blob(bytes) = value else {
-        return value;
-    };
-    match std::str::from_utf8(bytes) {
-        Ok(text) => ValueRef::Text(TextRef::new(text, TextSubtype::Text)),
-        Err(_) => value,
+fn arg_as_text(value: ValueRef<'_>) -> ValueRef<'_> {
+    match value {
+        ValueRef::Text(text) => ValueRef::Text(TextRef::new(
+            sqlite_text_prefix(text.as_str()),
+            text.subtype,
+        )),
+        ValueRef::Blob(bytes) => {
+            let bytes = &bytes[..first_nul(bytes).unwrap_or(bytes.len())];
+            match std::str::from_utf8(bytes) {
+                Ok(text) => ValueRef::Text(TextRef::new(text, TextSubtype::Text)),
+                Err(_) => value,
+            }
+        }
+        _ => value,
+    }
+}
+
+/// Append `value` as `write!(res, "{value:0width$}")` does: zero padded to
+/// `width` characters, with the sign counted in the width.
+fn push_zero_padded(res: &mut String, value: i64, width: usize) {
+    // Most date and time fields are two, three or four digits with no sign.
+    match (width, u16::try_from(value)) {
+        (2, Ok(value @ 0..=99)) => push_two_digits(res, value),
+        (3, Ok(value @ 0..=999)) => {
+            res.push(char::from(b'0' + (value / 100) as u8));
+            push_two_digits(res, value % 100);
+        }
+        (4, Ok(value @ 0..=9999)) => {
+            push_two_digits(res, value / 100);
+            push_two_digits(res, value % 100);
+        }
+        _ => push_zero_padded_any_width(res, value, width),
+    }
+}
+
+/// Append `value`, which is less than 100, as two digits.
+#[inline(always)]
+fn push_two_digits(res: &mut String, value: u16) {
+    // One `push_str` copies both digits, where a `push` for each digit
+    // checks the capacity two times.
+    let start = usize::from(value) * 2;
+    res.push_str(&crate::numeric::DIGIT_PAIRS[start..start + 2]);
+}
+
+/// Append `value` as `push_zero_padded` does, for the widths and values that
+/// `push_zero_padded` does not format itself.
+///
+/// Not inlined: `push_zero_padded` is inlined at each date and time field, and
+/// a copy of this function at each field makes the code larger for values
+/// that are rare.
+#[inline(never)]
+fn push_zero_padded_any_width(res: &mut String, value: i64, width: usize) {
+    let mut buf = [0u8; 20];
+    let digits = crate::numeric::write_decimal_digits(&mut buf, value.unsigned_abs());
+    let negative = value < 0;
+    if negative {
+        res.push('-');
+    }
+    for _ in digits.len() + usize::from(negative)..width {
+        res.push('0');
+    }
+    for &digit in digits {
+        res.push(char::from(digit));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::clock::DefaultClock;
+
+    #[test]
+    fn push_seconds_with_millis_matches_float_fmt() {
+        for millis in 0..60000i64 {
+            let mut res = String::new();
+            push_seconds_with_millis(&mut res, millis);
+            assert_eq!(res, format!("{:06.3}", millis as f64 / 1000.0));
+        }
+    }
+
+    #[test]
+    fn push_seconds_matches_float_fmt() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let random = std::iter::repeat_with(move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 * 61.0
+        })
+        .take(200_000);
+        let millis = (0..=60000).map(|millis| millis as f64 / 1000.0);
+        // The exact value of a multiple of 1/16 times 1000 is a tie when it ends in .5.
+        let ties = (0..=976).map(|sixteenths| sixteenths as f64 / 16.0);
+        let other = [
+            0.0005,
+            0.0015,
+            59.9994,
+            59.9995,
+            59.99950000000001,
+            59.9996,
+            60.0,
+            60.5,
+            123.4567,
+            1e-300,
+            -0.0,
+            -1.5,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for s in random.chain(millis).chain(ties).chain(other) {
+            let mut res = String::new();
+            push_seconds(&mut res, s);
+            assert_eq!(res, format!("{s:06.3}"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn parse_modifier_number_matches_parse_f64() {
+        let mut inputs: Vec<String> = [
+            "",
+            "+",
+            "-",
+            "0",
+            "+0",
+            "-0",
+            "007",
+            "-007",
+            "+-7",
+            "--7",
+            " 7",
+            "7 ",
+            "1.5",
+            "-1.5",
+            ".5",
+            "5.",
+            "1e3",
+            "1E3",
+            "inf",
+            "-inf",
+            "infinity",
+            "nan",
+            "NaN",
+            "0x10",
+            "123456789012345",
+            "-999999999999999",
+            "1234567890123456",
+            "9007199254740993",
+            "18446744073709551616",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for n in -1000i64..=1000 {
+            inputs.push(n.to_string());
+            inputs.push(format!("+{n}"));
+        }
+        for digits in 1..=20 {
+            inputs.push("9".repeat(digits));
+            inputs.push(format!("-{}", "9".repeat(digits)));
+        }
+        for input in inputs {
+            assert_eq!(
+                parse_modifier_number(&input).map(f64::to_bits),
+                input.parse::<f64>().ok().map(f64::to_bits),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn push_zero_padded_matches_fmt() {
+        for value in (-12_345i64..12_345).chain([
+            i64::MIN,
+            i64::MAX,
+            i64::from(i32::MIN),
+            i64::from(i32::MAX),
+        ]) {
+            for width in 0..7 {
+                let mut res = String::new();
+                push_zero_padded(&mut res, value, width);
+                assert_eq!(res, format!("{value:0width$}"));
+            }
+        }
+    }
 
     #[test]
     fn test_valid_get_date_from_time_value() {
@@ -1548,7 +1926,7 @@ mod tests {
         ];
 
         for (input, expected) in test_cases {
-            let result = exec_date(&[input.clone()]);
+            let result = exec_date(&DefaultClock, &[input.clone()]);
             assert_eq!(
                 result,
                 Value::build_text(expected.to_string()),
@@ -1588,7 +1966,7 @@ mod tests {
         ];
 
         for case in invalid_cases.iter() {
-            let result = exec_date([case]);
+            let result = exec_date(&DefaultClock, [case]);
             assert_eq!(result, Value::Null);
         }
     }
@@ -1677,7 +2055,7 @@ mod tests {
         ];
 
         for (input, expected) in test_cases {
-            let result = exec_time(&[input]);
+            let result = exec_time(&DefaultClock, &[input]);
             if let Value::Text(result_str) = result {
                 assert_eq!(result_str.as_str(), expected);
             } else {
@@ -1722,7 +2100,7 @@ mod tests {
         ];
 
         for case in invalid_cases {
-            let result = exec_time(&[case.clone()]);
+            let result = exec_time(&DefaultClock, &[case.clone()]);
             assert_eq!(result, Value::Null);
         }
     }
@@ -1752,7 +2130,10 @@ mod tests {
 
         for modifier in modifiers {
             assert_eq!(
-                exec_datetime_full(&[Value::build_text("now"), Value::build_text(modifier),]),
+                exec_datetime_full(
+                    &DefaultClock,
+                    &[Value::build_text("now"), Value::build_text(modifier),]
+                ),
                 Value::Null,
                 "modifier: {modifier}"
             );
@@ -1882,7 +2263,7 @@ mod tests {
                 Value::build_text("2000-01-01 00:00:00".to_string()),
                 Value::build_text(modifier.to_string()),
             ];
-            let val = exec_datetime_full(args);
+            let val = exec_datetime_full(&DefaultClock, args);
             val.to_text().unwrap().to_string()
         };
 
@@ -1897,7 +2278,7 @@ mod tests {
                 Value::build_text("2000-01-01 00:00:00".to_string()),
                 Value::build_text(modifier.to_string()),
             ];
-            let val = exec_datetime_full(args);
+            let val = exec_datetime_full(&DefaultClock, args);
             val.to_text().unwrap().to_string()
         };
 
@@ -1910,7 +2291,10 @@ mod tests {
 
         for modifier in valid {
             assert_ne!(
-                exec_datetime_full(&[Value::build_text("now"), Value::build_text(modifier),]),
+                exec_datetime_full(
+                    &DefaultClock,
+                    &[Value::build_text("now"), Value::build_text(modifier),]
+                ),
                 Value::Null,
                 "modifier: {modifier}"
             );
@@ -1920,7 +2304,10 @@ mod tests {
 
         for modifier in invalid {
             assert_eq!(
-                exec_datetime_full(&[Value::build_text("now"), Value::build_text(modifier),]),
+                exec_datetime_full(
+                    &DefaultClock,
+                    &[Value::build_text("now"), Value::build_text(modifier),]
+                ),
                 Value::Null,
                 "modifier: {modifier}"
             );
@@ -1934,7 +2321,7 @@ mod tests {
                 Value::build_text(start.to_string()),
                 Value::build_text(modifier.to_string()),
             ];
-            let val = exec_datetime_full(args);
+            let val = exec_datetime_full(&DefaultClock, args);
             val.to_text().unwrap().to_string()
         };
 
@@ -1959,8 +2346,10 @@ mod tests {
         ];
 
         for modifier in modifiers {
-            let result =
-                exec_datetime_full(&[Value::build_text("2023-06-15"), Value::build_text(modifier)]);
+            let result = exec_datetime_full(
+                &DefaultClock,
+                &[Value::build_text("2023-06-15"), Value::build_text(modifier)],
+            );
 
             assert_eq!(result, Value::Null, "modifier: {modifier}");
         }
@@ -1973,7 +2362,7 @@ mod tests {
                 Value::build_text(start.to_string()),
                 Value::build_text(modifier.to_string()),
             ];
-            let val = exec_date(args);
+            let val = exec_date(&DefaultClock, args);
             val.to_text().unwrap().to_string()
         };
 
@@ -2010,6 +2399,7 @@ mod tests {
         assert!(parse_modifier(&mut p, "SUBSECOND", 1).is_ok());
 
         // These must be at index 0 to parse validly
+        p.raw_s = true;
         assert!(parse_modifier(&mut p, "unixepoch", 0).is_ok());
         p.raw_s = true;
         assert!(parse_modifier(&mut p, "UNIXEPOCH", 0).is_ok());
@@ -2040,7 +2430,10 @@ mod tests {
                 Value::build_text("2023-06-15 12:30:45".to_string()),
                 Value::build_text(mod_str.to_string()),
             ];
-            exec_datetime_full(args).to_text().unwrap().to_string()
+            exec_datetime_full(&DefaultClock, args)
+                .to_text()
+                .unwrap()
+                .to_string()
         };
 
         assert_eq!(run("5 days"), "2023-06-20 12:30:45");
@@ -2054,7 +2447,10 @@ mod tests {
                 Value::build_text("2023-06-15 12:30:45".to_string()),
                 Value::build_text(mod_str.to_string()),
             ];
-            exec_datetime_full(args).to_text().unwrap().to_string()
+            exec_datetime_full(&DefaultClock, args)
+                .to_text()
+                .unwrap()
+                .to_string()
         };
 
         assert_eq!(run("6 hours"), "2023-06-15 18:30:45");
@@ -2068,7 +2464,10 @@ mod tests {
                 Value::build_text("2023-06-15 12:30:45".to_string()),
                 Value::build_text(mod_str.to_string()),
             ];
-            exec_datetime_full(args).to_text().unwrap().to_string()
+            exec_datetime_full(&DefaultClock, args)
+                .to_text()
+                .unwrap()
+                .to_string()
         };
 
         assert_eq!(run("45 minutes"), "2023-06-15 13:15:45");
@@ -2082,7 +2481,10 @@ mod tests {
                 Value::build_text("2023-06-15 12:30:45".to_string()),
                 Value::build_text(mod_str.to_string()),
             ];
-            exec_datetime_full(args).to_text().unwrap().to_string()
+            exec_datetime_full(&DefaultClock, args)
+                .to_text()
+                .unwrap()
+                .to_string()
         };
 
         assert_eq!(run("30 seconds"), "2023-06-15 12:31:15");
@@ -2091,66 +2493,90 @@ mod tests {
     #[test]
     fn test_datetime_boundary_arithmetic() {
         assert_eq!(
-            exec_datetime_full(&[
-                Value::build_text("9999-12-31 23:59:59"),
-                Value::build_text("+1 second"),
-            ]),
+            exec_datetime_full(
+                &DefaultClock,
+                &[
+                    Value::build_text("9999-12-31 23:59:59"),
+                    Value::build_text("+1 second"),
+                ]
+            ),
             Value::Null
         );
 
         assert_eq!(
-            exec_datetime_full(&[
-                Value::build_text("9999-12-31 23:59:59"),
-                Value::build_text("+1 day"),
-            ]),
+            exec_datetime_full(
+                &DefaultClock,
+                &[
+                    Value::build_text("9999-12-31 23:59:59"),
+                    Value::build_text("+1 day"),
+                ]
+            ),
             Value::Null
         );
 
         assert_eq!(
-            exec_datetime_full(&[
-                Value::build_text("9999-12-31 23:59:59"),
-                Value::build_text("+1 month"),
-            ]),
+            exec_datetime_full(
+                &DefaultClock,
+                &[
+                    Value::build_text("9999-12-31 23:59:59"),
+                    Value::build_text("+1 month"),
+                ]
+            ),
             Value::Null
         );
 
         assert_eq!(
-            exec_datetime_full(&[
-                Value::build_text("9999-12-31 23:59:59"),
-                Value::build_text("+1 year"),
-            ]),
+            exec_datetime_full(
+                &DefaultClock,
+                &[
+                    Value::build_text("9999-12-31 23:59:59"),
+                    Value::build_text("+1 year"),
+                ]
+            ),
             Value::Null
         );
 
         assert_eq!(
-            exec_datetime_full(&[
-                Value::build_text("0000-01-01 00:00:00"),
-                Value::build_text("-1 second"),
-            ]),
+            exec_datetime_full(
+                &DefaultClock,
+                &[
+                    Value::build_text("0000-01-01 00:00:00"),
+                    Value::build_text("-1 second"),
+                ]
+            ),
             Value::build_text("-0001-12-31 23:59:59")
         );
 
         assert_eq!(
-            exec_datetime_full(&[
-                Value::build_text("0000-01-01 00:00:00"),
-                Value::build_text("-1 day"),
-            ]),
+            exec_datetime_full(
+                &DefaultClock,
+                &[
+                    Value::build_text("0000-01-01 00:00:00"),
+                    Value::build_text("-1 day"),
+                ]
+            ),
             Value::build_text("-0001-12-31 00:00:00")
         );
 
         assert_eq!(
-            exec_datetime_full(&[
-                Value::build_text("0000-01-01 00:00:00"),
-                Value::build_text("-1 month"),
-            ]),
+            exec_datetime_full(
+                &DefaultClock,
+                &[
+                    Value::build_text("0000-01-01 00:00:00"),
+                    Value::build_text("-1 month"),
+                ]
+            ),
             Value::build_text("-0001-12-01 00:00:00")
         );
 
         assert_eq!(
-            exec_datetime_full(&[
-                Value::build_text("0000-01-01 00:00:00"),
-                Value::build_text("-1 year"),
-            ]),
+            exec_datetime_full(
+                &DefaultClock,
+                &[
+                    Value::build_text("0000-01-01 00:00:00"),
+                    Value::build_text("-1 year"),
+                ]
+            ),
             Value::build_text("-0001-01-01 00:00:00")
         );
     }
@@ -2162,7 +2588,10 @@ mod tests {
                 Value::build_text("2023-06-15 12:30:45".to_string()),
                 Value::build_text(mod_str.to_string()),
             ];
-            exec_datetime_full(args).to_text().unwrap().to_string()
+            exec_datetime_full(&DefaultClock, args)
+                .to_text()
+                .unwrap()
+                .to_string()
         };
 
         assert_eq!(run("+01:30"), "2023-06-15 14:00:45");
@@ -2176,7 +2605,10 @@ mod tests {
                 Value::build_text("2023-06-15 12:30:45".to_string()),
                 Value::build_text(mod_str.to_string()),
             ];
-            exec_datetime_full(args).to_text().unwrap().to_string()
+            exec_datetime_full(&DefaultClock, args)
+                .to_text()
+                .unwrap()
+                .to_string()
         };
 
         assert_eq!(run("+0001-01-01 01:01"), "2024-07-16 13:31:45");
@@ -2187,44 +2619,57 @@ mod tests {
 
     #[test]
     fn test_apply_modifier_start_of_year() {
-        let res = exec_datetime_full(&[
-            Value::build_text("2023-06-15 12:30:45"),
-            Value::build_text("start of year"),
-        ]);
+        let res = exec_datetime_full(
+            &DefaultClock,
+            &[
+                Value::build_text("2023-06-15 12:30:45"),
+                Value::build_text("start of year"),
+            ],
+        );
         assert_eq!(res.to_text().unwrap(), "2023-01-01 00:00:00");
     }
 
     #[test]
     fn test_apply_modifier_start_of_day() {
-        let res = exec_datetime_full(&[
-            Value::build_text("2023-06-15 12:30:45"),
-            Value::build_text("start of day"),
-        ]);
+        let res = exec_datetime_full(
+            &DefaultClock,
+            &[
+                Value::build_text("2023-06-15 12:30:45"),
+                Value::build_text("start of day"),
+            ],
+        );
         assert_eq!(res.to_text().unwrap(), "2023-06-15 00:00:00");
     }
 
     #[test]
     fn test_single_modifier() {
-        let res = exec_datetime_full(&[
-            Value::build_text("2023-06-15 12:30:45"),
-            Value::build_text("-1 day"),
-        ]);
+        let res = exec_datetime_full(
+            &DefaultClock,
+            &[
+                Value::build_text("2023-06-15 12:30:45"),
+                Value::build_text("-1 day"),
+            ],
+        );
         assert_eq!(res.to_text().unwrap(), "2023-06-14 12:30:45");
     }
 
     #[test]
     fn test_multiple_modifiers() {
-        let res = exec_datetime_full(&[
-            Value::build_text("2023-06-15 12:30:45"),
-            Value::build_text("-1 day"),
-            Value::build_text("+3 hours"),
-        ]);
+        let res = exec_datetime_full(
+            &DefaultClock,
+            &[
+                Value::build_text("2023-06-15 12:30:45"),
+                Value::build_text("-1 day"),
+                Value::build_text("+3 hours"),
+            ],
+        );
         assert_eq!(res.to_text().unwrap(), "2023-06-14 15:30:45");
     }
 
     #[test]
     fn test_subsec_modifier() {
         let res = exec_datetime_general(
+            &DefaultClock,
             &[
                 Value::build_text("2023-06-15 12:30:45"),
                 Value::build_text("subsec"),
@@ -2236,32 +2681,41 @@ mod tests {
 
     #[test]
     fn test_start_of_day_modifier() {
-        let res = exec_datetime_full(&[
-            Value::build_text("2023-06-15 12:30:45"),
-            Value::build_text("start of day"),
-            Value::build_text("-1 day"),
-        ]);
+        let res = exec_datetime_full(
+            &DefaultClock,
+            &[
+                Value::build_text("2023-06-15 12:30:45"),
+                Value::build_text("start of day"),
+                Value::build_text("-1 day"),
+            ],
+        );
         assert_eq!(res.to_text().unwrap(), "2023-06-14 00:00:00");
     }
 
     #[test]
     fn test_start_of_month_modifier() {
-        let res = exec_datetime_full(&[
-            Value::build_text("2023-06-15 12:30:45"),
-            Value::build_text("start of month"),
-            Value::build_text("+1 day"),
-        ]);
+        let res = exec_datetime_full(
+            &DefaultClock,
+            &[
+                Value::build_text("2023-06-15 12:30:45"),
+                Value::build_text("start of month"),
+                Value::build_text("+1 day"),
+            ],
+        );
         assert_eq!(res.to_text().unwrap(), "2023-06-02 00:00:00");
     }
 
     #[test]
     fn test_start_of_year_modifier() {
-        let res = exec_datetime_full(&[
-            Value::build_text("2023-06-15 12:30:45"),
-            Value::build_text("start of year"),
-            Value::build_text("+30 days"),
-            Value::build_text("+5 hours"),
-        ]);
+        let res = exec_datetime_full(
+            &DefaultClock,
+            &[
+                Value::build_text("2023-06-15 12:30:45"),
+                Value::build_text("start of year"),
+                Value::build_text("+30 days"),
+                Value::build_text("+5 hours"),
+            ],
+        );
         assert_eq!(res.to_text().unwrap(), "2023-01-31 05:00:00");
     }
 
@@ -2278,7 +2732,7 @@ mod tests {
             Value::build_text(base_str.to_string()),
             Value::build_text("localtime".to_string()),
         ];
-        let res_local = exec_datetime_full(args_local);
+        let res_local = exec_datetime_full(&DefaultClock, args_local);
 
         // Expected calculation: Treat naive as UTC, convert to Local
         let utc_dt = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc);
@@ -2298,7 +2752,7 @@ mod tests {
             Value::build_text(base_str.to_string()),
             Value::build_text("utc".to_string()),
         ];
-        let res_utc = exec_datetime_full(args_utc);
+        let res_utc = exec_datetime_full(&DefaultClock, args_utc);
 
         // Expected calculation: Treat naive as Local, convert to UTC
         // We handle potential Local ambiguities (though 2023-06-15 is typically safe)
@@ -2333,21 +2787,21 @@ mod tests {
             Value::build_text("+15 seconds".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "1999-12-31 05:30:15.000");
     }
 
     #[test]
     fn test_max_datetime_limit() {
         let args = vec![Value::build_text("9999-12-31 23:59:59".to_string())];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "9999-12-31 23:59:59");
     }
 
     #[test]
     fn test_leap_second_ignored() {
         let args = vec![Value::build_text("2024-06-30 23:59:60".to_string())];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result, Value::Null);
     }
 
@@ -2357,7 +2811,7 @@ mod tests {
             Value::build_text("2023-01-01 12:00:00".to_string()),
             Value::build_text("weekday 0".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "2023-01-01 12:00:00");
     }
 
@@ -2367,14 +2821,14 @@ mod tests {
             Value::build_text("2023-01-01 12:00:00".to_string()),
             Value::build_text("weekday 1".to_string()),
         ];
-        let res1 = exec_datetime_full(args1);
+        let res1 = exec_datetime_full(&DefaultClock, args1);
         assert_eq!(res1.to_text().unwrap(), "2023-01-02 12:00:00");
 
         let args2 = vec![
             Value::build_text("2023-01-03 12:00:00".to_string()),
             Value::build_text("weekday 5".to_string()),
         ];
-        let res2 = exec_datetime_full(args2);
+        let res2 = exec_datetime_full(&DefaultClock, args2);
         assert_eq!(res2.to_text().unwrap(), "2023-01-06 12:00:00");
     }
 
@@ -2384,14 +2838,14 @@ mod tests {
             Value::build_text("2023-01-06 12:00:00".to_string()),
             Value::build_text("weekday 0".to_string()),
         ];
-        let res1 = exec_datetime_full(args1);
+        let res1 = exec_datetime_full(&DefaultClock, args1);
         assert_eq!(res1.to_text().unwrap(), "2023-01-08 12:00:00");
 
         let args2 = vec![
             Value::build_text("2023-01-08 12:00:00".to_string()),
             Value::build_text("weekday 0".to_string()),
         ];
-        let res2 = exec_datetime_full(args2);
+        let res2 = exec_datetime_full(&DefaultClock, args2);
         assert_eq!(res2.to_text().unwrap(), "2023-01-08 12:00:00");
     }
 
@@ -2401,7 +2855,7 @@ mod tests {
             Value::build_text("2023-01-05 12:00:00".to_string()),
             Value::build_text("weekday 4".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-01-05 12:00:00");
     }
 
@@ -2411,17 +2865,17 @@ mod tests {
             Value::build_text("2023-01-06 12:00:00".to_string()),
             Value::build_text("weekday 5".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-01-06 12:00:00");
     }
 
     #[test]
     fn test_apply_modifier_julianday() {
         let jd_args = vec![Value::build_text("2000-01-01 12:00:00".to_string())];
-        let jd_val = exec_julianday(jd_args);
+        let jd_val = exec_julianday(&DefaultClock, jd_args);
 
         let dt_args = vec![jd_val, Value::build_text("auto".to_string())];
-        let dt_res = exec_datetime_full(dt_args);
+        let dt_res = exec_datetime_full(&DefaultClock, dt_args);
         assert_eq!(dt_res.to_text().unwrap(), "2000-01-01 12:00:00");
     }
 
@@ -2431,7 +2885,7 @@ mod tests {
             Value::build_text("2023-06-15 12:30:45".to_string()),
             Value::build_text("start of month".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-06-01 00:00:00");
     }
 
@@ -2441,7 +2895,7 @@ mod tests {
             Value::build_text("2023-06-15 12:30:45".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let res = exec_datetime_general(args, "datetime");
+        let res = exec_datetime_general(&DefaultClock, args, "datetime");
         assert_eq!(res.to_text().unwrap(), "2023-06-15 12:30:45.000");
     }
 
@@ -2452,7 +2906,7 @@ mod tests {
             Value::build_text("+1 month".to_string()),
             Value::build_text("floor".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-02-28 00:00:00");
     }
 
@@ -2463,7 +2917,7 @@ mod tests {
             Value::build_text("+1 month".to_string()),
             Value::build_text("floor".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-02-15 00:00:00");
     }
 
@@ -2474,7 +2928,7 @@ mod tests {
             Value::build_text("ceiling".to_string()),
             Value::build_text("+1 month".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-03-03 00:00:00");
     }
 
@@ -2484,7 +2938,7 @@ mod tests {
             Value::build_text("2023-06-15 12:30:45".to_string()),
             Value::build_text("start of month".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-06-01 00:00:00");
     }
 
@@ -2494,7 +2948,7 @@ mod tests {
             Value::build_text("2023-06-01 00:00:00".to_string()),
             Value::build_text("start of month".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-06-01 00:00:00");
     }
 
@@ -2504,7 +2958,7 @@ mod tests {
             Value::build_text("2023-07-31 23:59:59".to_string()),
             Value::build_text("start of month".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-07-01 00:00:00");
     }
 
@@ -2514,7 +2968,7 @@ mod tests {
             Value::build_text("2023-06-15 12:30:45.123".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2023-06-15 12:30:45.123");
     }
 
@@ -2524,7 +2978,7 @@ mod tests {
             Value::build_text("2025-01-02 04:12:21.891".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2025-01-02 04:12:21.891");
     }
 
@@ -2534,7 +2988,7 @@ mod tests {
             Value::build_text("2025-01-02 04:12:21".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2025-01-02 04:12:21.000");
     }
 
@@ -2544,7 +2998,7 @@ mod tests {
             Value::build_text("2025-01-02 04:12:21.891123456".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let res = exec_datetime_full(args);
+        let res = exec_datetime_full(&DefaultClock, args);
         assert_eq!(res.to_text().unwrap(), "2025-01-02 04:12:21.891");
     }
 
@@ -2553,72 +3007,72 @@ mod tests {
         let fmt = Value::build_text("%Y-%m-%d".to_string());
         let date = Value::build_text("2023-10-25 14:30:00".to_string());
         let expected = Value::build_text("2023-10-25".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::build_text("%H:%M:%S".to_string());
         let date = Value::build_text("2023-10-25 14:30:45".to_string());
         let expected = Value::build_text("14:30:45".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::build_text("Date: %Y-%m-%d, Time: %H:%M".to_string());
         let date = Value::build_text("2023-10-25 14:30:45".to_string());
         let expected = Value::build_text("Date: 2023-10-25, Time: 14:30".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::build_text("%Y-%m-%d".to_string());
         let date = Value::build_text("2023-10-25".to_string());
         let mod1 = Value::build_text("start of month".to_string());
         let expected = Value::build_text("2023-10-01".to_string());
-        assert_eq!(exec_strftime(&[fmt, date, mod1]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date, mod1]), expected);
 
         let fmt = Value::build_text("%Y-%m-%d".to_string());
         let date = Value::build_text("2023-10-25".to_string());
         let mod1 = Value::build_text("+5 days".to_string());
         let expected = Value::build_text("2023-10-30".to_string());
-        assert_eq!(exec_strftime(&[fmt, date, mod1]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date, mod1]), expected);
 
         let fmt = Value::build_text("%J".to_string());
         let date = Value::build_text("2023-01-01 12:00:00".to_string());
         let expected = Value::build_text("2459946".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::build_text("%s".to_string());
         let date = Value::build_text("2023-01-01 00:00:00".to_string());
         let expected = Value::build_text("1672531200".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::build_text("%S.%f".to_string());
         let date = Value::build_text("2023-01-01 12:00:05.123".to_string());
         let expected = Value::build_text("05.05.123".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::build_text("%w".to_string());
         let date = Value::build_text("2023-01-01".to_string());
         let expected = Value::build_text("0".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::build_text("%j".to_string());
         let date = Value::build_text("2023-02-01".to_string());
         let expected = Value::build_text("032".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::Null;
         let date = Value::build_text("now".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), Value::Null);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), Value::Null);
 
         let fmt = Value::build_text("%Y".to_string());
         let date = Value::Null;
         let expected = Value::Null;
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
 
         let fmt = Value::build_text("%Y".to_string());
         let date = Value::build_text("invalid-date".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), Value::Null);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), Value::Null);
 
         let fmt = Value::build_text("100%%".to_string());
         let date = Value::build_text("2023-01-01".to_string());
         let expected = Value::build_text("100%".to_string());
-        assert_eq!(exec_strftime(&[fmt, date]), expected);
+        assert_eq!(exec_strftime(&DefaultClock, &[fmt, date]), expected);
     }
 
     #[test]
@@ -2626,43 +3080,43 @@ mod tests {
         let start = Value::build_text("12:00:00");
         let end = Value::build_text("14:30:45");
         let expected = Value::build_text("-0000-00-00 02:30:45.000");
-        assert_eq!(exec_timediff(&[start, end]), expected);
+        assert_eq!(exec_timediff(&DefaultClock, &[start, end]), expected);
 
         let start = Value::build_text("14:30:45");
         let end = Value::build_text("12:00:00");
         let expected = Value::build_text("+0000-00-00 02:30:45.000");
-        assert_eq!(exec_timediff(&[start, end]), expected);
+        assert_eq!(exec_timediff(&DefaultClock, &[start, end]), expected);
 
         let start = Value::build_text("12:00:01.300");
         let end = Value::build_text("12:00:00.500");
         let expected = Value::build_text("+0000-00-00 00:00:00.800");
-        assert_eq!(exec_timediff(&[start, end]), expected);
+        assert_eq!(exec_timediff(&DefaultClock, &[start, end]), expected);
 
         let start = Value::build_text("13:30:00");
         let end = Value::build_text("16:45:30");
         let expected = Value::build_text("-0000-00-00 03:15:30.000");
-        assert_eq!(exec_timediff(&[start, end]), expected);
+        assert_eq!(exec_timediff(&DefaultClock, &[start, end]), expected);
 
         let start = Value::build_text("2023-05-10 23:30:00");
         let end = Value::build_text("2023-05-11 01:15:00");
         let expected = Value::build_text("-0000-00-00 01:45:00.000");
-        assert_eq!(exec_timediff(&[start, end]), expected);
+        assert_eq!(exec_timediff(&DefaultClock, &[start, end]), expected);
 
         let start = Value::Null;
         let end = Value::build_text("12:00:00");
         let expected = Value::Null;
-        assert_eq!(exec_timediff(&[start, end]), expected);
+        assert_eq!(exec_timediff(&DefaultClock, &[start, end]), expected);
 
         let start = Value::build_text("not a time");
         let end = Value::build_text("12:00:00");
         let expected = Value::Null;
-        assert_eq!(exec_timediff(&[start, end]), expected);
+        assert_eq!(exec_timediff(&DefaultClock, &[start, end]), expected);
 
         // Test identical times - should return zero duration, not Null
         let start = Value::build_text("12:00:00");
         let end = Value::build_text("12:00:00");
         let expected = Value::build_text("+0000-00-00 00:00:00.000");
-        assert_eq!(exec_timediff(&[start, end]), expected);
+        assert_eq!(exec_timediff(&DefaultClock, &[start, end]), expected);
     }
 
     #[test]
@@ -2671,7 +3125,7 @@ mod tests {
             Value::build_text("2024-01-01 12:00:00".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "2024-01-01 12:00:00.000");
     }
 
@@ -2681,7 +3135,7 @@ mod tests {
             Value::build_text("2024-01-01".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "2024-01-01 00:00:00.000");
     }
 
@@ -2691,7 +3145,7 @@ mod tests {
             Value::build_text("2024-01-01T15:30:00".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "2024-01-01 15:30:00.000");
     }
 
@@ -2702,7 +3156,7 @@ mod tests {
             Value::build_text("subsec".to_string()),
             Value::build_text("+1 hour".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "2024-01-01 13:00:00.000");
     }
 
@@ -2713,7 +3167,7 @@ mod tests {
             Value::build_text("+1 hour".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "2024-01-01 13:00:00.000");
     }
 
@@ -2724,7 +3178,7 @@ mod tests {
             Value::build_text("+1 second".to_string()),
             Value::build_text("subsec".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "2024-01-01 12:00:01.999");
     }
 
@@ -2734,7 +3188,7 @@ mod tests {
             Value::build_text("2024-01-01 12:00:00".to_string()),
             Value::build_text("SuBsEc".to_string()),
         ];
-        let result = exec_datetime_full(args);
+        let result = exec_datetime_full(&DefaultClock, args);
         assert_eq!(result.to_text().unwrap(), "2024-01-01 12:00:00.000");
     }
 
@@ -2747,7 +3201,7 @@ mod tests {
                 Value::build_text("now".to_string()),
                 Value::build_text(input.to_string()),
             ];
-            let result = exec_datetime_full(args);
+            let result = exec_datetime_full(&DefaultClock, args);
             // Expect Null for invalid modifiers, but no panic
             assert_eq!(result, Value::Null);
         }
@@ -2755,16 +3209,25 @@ mod tests {
 
     #[test]
     fn test_unixepoch_basic_usage() {
-        let result = exec_unixepoch(vec![Value::build_text("1970-01-01 00:00:00".to_string())]);
+        let result = exec_unixepoch(
+            &DefaultClock,
+            vec![Value::build_text("1970-01-01 00:00:00".to_string())],
+        );
         assert_eq!(result, Value::from_i64(0));
 
-        let result = exec_unixepoch(vec![Value::build_text("2023-01-01 00:00:00".to_string())]);
+        let result = exec_unixepoch(
+            &DefaultClock,
+            vec![Value::build_text("2023-01-01 00:00:00".to_string())],
+        );
         assert_eq!(result, Value::from_i64(1672531200));
 
-        let result = exec_unixepoch(vec![Value::build_text("1969-12-31 23:59:59".to_string())]);
+        let result = exec_unixepoch(
+            &DefaultClock,
+            vec![Value::build_text("1969-12-31 23:59:59".to_string())],
+        );
         assert_eq!(result, Value::from_i64(-1));
 
-        let result = exec_unixepoch(vec![Value::from_f64(2440587.5)]);
+        let result = exec_unixepoch(&DefaultClock, vec![Value::from_f64(2440587.5)]);
         assert_eq!(result, Value::from_i64(0));
     }
 
@@ -2772,57 +3235,78 @@ mod tests {
     fn test_numeric_datetime_accepts_ascii_whitespace() {
         let expected = Value::from_i64(-210866328000);
         for input in ["5 ", " 5", " 5 ", "\t5\n"] {
-            let result = exec_unixepoch(vec![Value::build_text(input.to_string())]);
+            let result = exec_unixepoch(&DefaultClock, vec![Value::build_text(input.to_string())]);
             assert_eq!(result, expected, "input {input:?}");
         }
 
-        let result = exec_julianday(vec![Value::build_text("5 ".to_string())]);
+        let result = exec_julianday(&DefaultClock, vec![Value::build_text("5 ".to_string())]);
         assert_eq!(result, Value::from_f64(5.0));
 
-        let result = exec_unixepoch(vec![Value::build_text("5 trailing".to_string())]);
+        let result = exec_unixepoch(
+            &DefaultClock,
+            vec![Value::build_text("5 trailing".to_string())],
+        );
         assert_eq!(result, Value::Null);
     }
 
     #[test]
     fn test_unixepoch_numeric_modifiers_unixepoch() {
-        let res1 = exec_unixepoch(vec![
-            Value::from_i64(1672531200),
-            Value::build_text("unixepoch".to_string()),
-        ]);
+        let res1 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_i64(1672531200),
+                Value::build_text("unixepoch".to_string()),
+            ],
+        );
         assert_eq!(res1, Value::from_i64(1672531200));
 
-        let res2 = exec_unixepoch(vec![
-            Value::from_i64(0),
-            Value::build_text("unixepoch".to_string()),
-        ]);
+        let res2 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_i64(0),
+                Value::build_text("unixepoch".to_string()),
+            ],
+        );
         assert_eq!(res2, Value::from_i64(0));
 
-        let res3 = exec_unixepoch(vec![
-            Value::from_i64(1672531200),
-            Value::build_text("unixepoch".to_string()),
-            Value::build_text("start of year".to_string()),
-        ]);
+        let res3 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_i64(1672531200),
+                Value::build_text("unixepoch".to_string()),
+                Value::build_text("start of year".to_string()),
+            ],
+        );
         assert_eq!(res3, Value::from_i64(1672531200));
     }
 
     #[test]
     fn test_unixepoch_numeric_modifiers_julianday() {
-        let res1 = exec_unixepoch(vec![
-            Value::from_f64(2440587.5),
-            Value::build_text("julianday".to_string()),
-        ]);
+        let res1 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_f64(2440587.5),
+                Value::build_text("julianday".to_string()),
+            ],
+        );
         assert_eq!(res1, Value::from_i64(0));
 
-        let res2 = exec_unixepoch(vec![
-            Value::from_f64(2460311.5),
-            Value::build_text("julianday".to_string()),
-        ]);
+        let res2 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_f64(2460311.5),
+                Value::build_text("julianday".to_string()),
+            ],
+        );
         assert_eq!(res2, Value::from_i64(1704153600));
 
-        let res3 = exec_unixepoch(vec![
-            Value::from_f64(0.0),
-            Value::build_text("julianday".to_string()),
-        ]);
+        let res3 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_f64(0.0),
+                Value::build_text("julianday".to_string()),
+            ],
+        );
         match res3 {
             Value::Numeric(Numeric::Integer(i)) => assert_eq!(i, -210866760000),
             _ => panic!("Expected Integer result for JD 0"),
@@ -2831,22 +3315,28 @@ mod tests {
 
     #[test]
     fn test_unixepoch_numeric_modifiers_auto() {
-        let res1 = exec_unixepoch(vec![
-            Value::from_f64(2440587.5),
-            Value::build_text("auto".to_string()),
-        ]);
+        let res1 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_f64(2440587.5),
+                Value::build_text("auto".to_string()),
+            ],
+        );
         assert_eq!(res1, Value::from_i64(0));
 
-        let res2 = exec_unixepoch(vec![
-            Value::from_i64(1672531200),
-            Value::build_text("auto".to_string()),
-        ]);
+        let res2 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_i64(1672531200),
+                Value::build_text("auto".to_string()),
+            ],
+        );
         assert_eq!(res2, Value::from_i64(1672531200));
 
-        let res3 = exec_unixepoch(vec![
-            Value::from_f64(0.0),
-            Value::build_text("auto".to_string()),
-        ]);
+        let res3 = exec_unixepoch(
+            &DefaultClock,
+            vec![Value::from_f64(0.0), Value::build_text("auto".to_string())],
+        );
         match res3 {
             Value::Numeric(Numeric::Integer(i)) => assert!(i < 0),
             _ => panic!("Expected Integer result"),
@@ -2855,51 +3345,69 @@ mod tests {
 
     #[test]
     fn test_unixepoch_invalid_usage() {
-        let res1 = exec_unixepoch(vec![
-            Value::from_i64(0),
-            Value::build_text("start of year".to_string()),
-            Value::build_text("unixepoch".to_string()),
-        ]);
+        let res1 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_i64(0),
+                Value::build_text("start of year".to_string()),
+                Value::build_text("unixepoch".to_string()),
+            ],
+        );
         assert_eq!(res1, Value::Null);
 
-        let res2 = exec_unixepoch(vec![
-            Value::build_text("2023-01-01".to_string()),
-            Value::build_text("unixepoch".to_string()),
-        ]);
+        let res2 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::build_text("2023-01-01".to_string()),
+                Value::build_text("unixepoch".to_string()),
+            ],
+        );
         assert_eq!(res2, Value::Null);
 
-        let res3 = exec_unixepoch(vec![
-            Value::from_i64(0),
-            Value::build_text("unixepoch".to_string()),
-            Value::build_text("julianday".to_string()),
-        ]);
+        let res3 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_i64(0),
+                Value::build_text("unixepoch".to_string()),
+                Value::build_text("julianday".to_string()),
+            ],
+        );
         assert_eq!(res3, Value::Null);
     }
 
     #[test]
     fn test_unixepoch_complex_calculations() {
-        let res1 = exec_unixepoch(vec![
-            Value::from_f64(2440587.5),
-            Value::build_text("julianday".to_string()),
-            Value::build_text("+1 day".to_string()),
-        ]);
+        let res1 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_f64(2440587.5),
+                Value::build_text("julianday".to_string()),
+                Value::build_text("+1 day".to_string()),
+            ],
+        );
         assert_eq!(res1, Value::from_i64(86400));
 
-        let res2 = exec_unixepoch(vec![
-            Value::from_f64(2460311.5),
-            Value::build_text("auto".to_string()),
-            Value::build_text("start of month".to_string()),
-            Value::build_text("+1 month".to_string()),
-        ]);
+        let res2 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::from_f64(2460311.5),
+                Value::build_text("auto".to_string()),
+                Value::build_text("start of month".to_string()),
+                Value::build_text("+1 month".to_string()),
+            ],
+        );
         assert_eq!(res2, Value::from_i64(1706745600));
     }
 
     #[test]
     fn test_unixepoch_subsecond_precision() {
-        let res1 = exec_unixepoch(vec![
-            Value::build_text("1970-01-01 00:00:00.0006".to_string()),
-            Value::build_text("subsec".to_string()),
-        ]);
+        let res1 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::build_text("1970-01-01 00:00:00.0006".to_string()),
+                Value::build_text("subsec".to_string()),
+            ],
+        );
         match res1 {
             Value::Numeric(Numeric::Float(f)) => {
                 assert!((f64::from(f) - 0.001).abs() < f64::EPSILON)
@@ -2907,10 +3415,13 @@ mod tests {
             _ => panic!("Expected Float result"),
         }
 
-        let res2 = exec_unixepoch(vec![
-            Value::build_text("1970-01-01 00:00:00.9996".to_string()),
-            Value::build_text("subsec".to_string()),
-        ]);
+        let res2 = exec_unixepoch(
+            &DefaultClock,
+            vec![
+                Value::build_text("1970-01-01 00:00:00.9996".to_string()),
+                Value::build_text("subsec".to_string()),
+            ],
+        );
         match res2 {
             Value::Numeric(Numeric::Float(f)) => {
                 assert!((f64::from(f) - 0.999).abs() < f64::EPSILON)
@@ -2922,68 +3433,107 @@ mod tests {
     #[test]
     fn test_fast_path_date_only() {
         assert_eq!(
-            exec_date(vec![Value::build_text("2024-01-01".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-01".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "2024-01-01"
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("0001-01-01".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("0001-01-01".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "0001-01-01"
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("9999-12-31".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("9999-12-31".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "9999-12-31"
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("2024-02-29".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024-02-29".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "2024-02-29"
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("2023-02-29".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2023-02-29".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "2023-03-01"
         );
 
         assert_eq!(
-            exec_date(vec![Value::build_text("2024-00-01".to_string())]),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024-00-01".to_string())]
+            ),
             Value::Null
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("2024-13-01".to_string())]),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024-13-01".to_string())]
+            ),
             Value::Null
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("2024-01-00".to_string())]),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-00".to_string())]
+            ),
             Value::Null
         );
 
         assert_eq!(
-            exec_date(vec![Value::build_text("2024-01-32".to_string())]),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-32".to_string())]
+            ),
             Value::Null
         );
 
         assert_eq!(
-            exec_date(vec![Value::build_text("2024/01/01".to_string())]),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024/01/01".to_string())]
+            ),
             Value::Null
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("2024.01.01".to_string())]),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024.01.01".to_string())]
+            ),
             Value::Null
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("202X-01-01".to_string())]),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("202X-01-01".to_string())]
+            ),
             Value::Null
         );
         assert_eq!(
-            exec_date(vec![Value::build_text("2024-0a-01".to_string())]),
+            exec_date(
+                &DefaultClock,
+                vec![Value::build_text("2024-0a-01".to_string())]
+            ),
             Value::Null
         );
     }
@@ -2991,44 +3541,68 @@ mod tests {
     #[test]
     fn test_fast_path_datetime_formats() {
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15 10:30".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15 10:30".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "2024-01-15 10:30:00"
         );
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15T10:30".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15T10:30".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "2024-01-15 10:30:00"
         );
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15X10:30".to_string())]),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15X10:30".to_string())]
+            ),
             Value::Null
         );
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15 10:30:45".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15 10:30:45".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "2024-01-15 10:30:45"
         );
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15T10:30:45".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15T10:30:45".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "2024-01-15 10:30:45"
         );
 
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15 25:30:45".to_string())]),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15 25:30:45".to_string())]
+            ),
             Value::Null
         );
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15 10:60:45".to_string())]),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15 10:60:45".to_string())]
+            ),
             Value::Null
         );
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15 10:30:60".to_string())]),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15 10:30:60".to_string())]
+            ),
             Value::Null
         );
     }
@@ -3036,54 +3610,64 @@ mod tests {
     #[test]
     fn test_fast_path_time_only() {
         assert_eq!(
-            exec_time(vec![Value::build_text("10:30".to_string())])
+            exec_time(&DefaultClock, vec![Value::build_text("10:30".to_string())])
                 .to_text()
                 .unwrap(),
             "10:30:00"
         );
         assert_eq!(
-            exec_time(vec![Value::build_text("00:00".to_string())])
+            exec_time(&DefaultClock, vec![Value::build_text("00:00".to_string())])
                 .to_text()
                 .unwrap(),
             "00:00:00"
         );
         assert_eq!(
-            exec_time(vec![Value::build_text("23:59".to_string())])
+            exec_time(&DefaultClock, vec![Value::build_text("23:59".to_string())])
                 .to_text()
                 .unwrap(),
             "23:59:00"
         );
         assert_eq!(
-            exec_time(vec![Value::build_text("24:00".to_string())])
+            exec_time(&DefaultClock, vec![Value::build_text("24:00".to_string())])
                 .to_text()
                 .unwrap(),
             "24:00:00"
         );
         assert_eq!(
-            exec_time(vec![Value::build_text("10:60".to_string())]),
+            exec_time(&DefaultClock, vec![Value::build_text("10:60".to_string())]),
             Value::Null
         );
 
         assert_eq!(
-            exec_time(vec![Value::build_text("10:30:45".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_time(
+                &DefaultClock,
+                vec![Value::build_text("10:30:45".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "10:30:45"
         );
         assert_eq!(
-            exec_time(vec![Value::build_text("00:00:00".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_time(
+                &DefaultClock,
+                vec![Value::build_text("00:00:00".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "00:00:00"
         );
         assert_eq!(
-            exec_time(vec![Value::build_text("23:59:59".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_time(
+                &DefaultClock,
+                vec![Value::build_text("23:59:59".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "23:59:59"
         );
 
         let res1 = exec_datetime_general(
+            &DefaultClock,
             vec![
                 Value::build_text("10:30:45.123".to_string()),
                 Value::build_text("subsec".to_string()),
@@ -3093,6 +3677,7 @@ mod tests {
         assert_eq!(res1.to_text().unwrap(), "10:30:45.123");
 
         let res2 = exec_datetime_general(
+            &DefaultClock,
             vec![
                 Value::build_text("10:30:45.1".to_string()),
                 Value::build_text("subsec".to_string()),
@@ -3105,31 +3690,39 @@ mod tests {
     #[test]
     fn test_fast_path_skips_timezone_strings() {
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text("2024-01-15 10:30:45Z".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15 10:30:45Z".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "2024-01-15 10:30:45"
         );
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text(
-                "2024-01-15 10:30:45+02:00".to_string()
-            )])
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15 10:30:45+02:00".to_string())]
+            )
             .to_text()
             .unwrap(),
             "2024-01-15 08:30:45"
         );
         assert_eq!(
-            exec_datetime_full(vec![Value::build_text(
-                "2024-01-15 10:30:45-05:00".to_string()
-            )])
+            exec_datetime_full(
+                &DefaultClock,
+                vec![Value::build_text("2024-01-15 10:30:45-05:00".to_string())]
+            )
             .to_text()
             .unwrap(),
             "2024-01-15 15:30:45"
         );
         assert_eq!(
-            exec_time(vec![Value::build_text("10:30:45+02:00".to_string())])
-                .to_text()
-                .unwrap(),
+            exec_time(
+                &DefaultClock,
+                vec![Value::build_text("10:30:45+02:00".to_string())]
+            )
+            .to_text()
+            .unwrap(),
             "08:30:45"
         );
     }
@@ -3141,7 +3734,7 @@ mod tests {
             Value::build_text("subsec".to_string()),
         ];
         assert_eq!(
-            exec_datetime_full(args1).to_text().unwrap(),
+            exec_datetime_full(&DefaultClock, args1).to_text().unwrap(),
             "2024-01-15 10:30:45.123"
         );
 
@@ -3150,7 +3743,7 @@ mod tests {
             Value::build_text("subsec".to_string()),
         ];
         assert_eq!(
-            exec_datetime_full(args2).to_text().unwrap(),
+            exec_datetime_full(&DefaultClock, args2).to_text().unwrap(),
             "2024-01-15 10:30:45.100"
         );
 
@@ -3159,7 +3752,7 @@ mod tests {
             Value::build_text("subsec".to_string()),
         ];
         assert_eq!(
-            exec_datetime_full(args3).to_text().unwrap(),
+            exec_datetime_full(&DefaultClock, args3).to_text().unwrap(),
             "2024-01-15 10:30:45.100"
         );
 
@@ -3168,7 +3761,7 @@ mod tests {
             Value::build_text("subsec".to_string()),
         ];
         assert_eq!(
-            exec_datetime_full(args4).to_text().unwrap(),
+            exec_datetime_full(&DefaultClock, args4).to_text().unwrap(),
             "2024-01-15 10:30:45.000"
         );
     }
@@ -3176,7 +3769,7 @@ mod tests {
     #[test]
     fn test_fast_path_month_day_boundaries() {
         let run = |s: &str| -> String {
-            exec_datetime_full(&[Value::build_text(s.to_string())])
+            exec_datetime_full(&DefaultClock, &[Value::build_text(s.to_string())])
                 .to_text()
                 .unwrap()
                 .to_string()
@@ -3194,7 +3787,9 @@ mod tests {
     #[test]
     fn test_fast_path_edge_cases() {
         // Helper for cases expected to fail (return Null)
-        let run = |s: &str| -> Value { exec_datetime_full(&[Value::build_text(s.to_string())]) };
+        let run = |s: &str| -> Value {
+            exec_datetime_full(&DefaultClock, &[Value::build_text(s.to_string())])
+        };
 
         // Helper for cases expected to succeed (return String)
         let run_str = |s: &str| -> String { run(s).to_text().unwrap().to_string() };
@@ -3222,7 +3817,9 @@ mod tests {
             Value::build_text("subsec".to_string()),
         ];
         assert_eq!(
-            exec_datetime_general(dt_args, "time").to_text().unwrap(),
+            exec_datetime_general(&DefaultClock, dt_args, "time")
+                .to_text()
+                .unwrap(),
             "10:30:45.120"
         );
     }
@@ -3241,7 +3838,7 @@ mod tests {
             Value::build_text(modifier_with_multibyte.to_string()),
         ];
         // Should not panic, just return an error or null
-        let _ = exec_strftime(args.iter());
+        let _ = exec_strftime(&DefaultClock, args.iter());
 
         // Also test the 'w' => weekday branch with similar input
         let weekday_modifier = "weekda\u{fffd}\u{fffd}";
@@ -3250,6 +3847,6 @@ mod tests {
             Value::from_f64(0.0),
             Value::build_text(weekday_modifier.to_string()),
         ];
-        let _ = exec_strftime(args2.iter());
+        let _ = exec_strftime(&DefaultClock, args2.iter());
     }
 }

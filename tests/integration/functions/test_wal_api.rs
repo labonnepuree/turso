@@ -1,15 +1,16 @@
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
-use turso_core::SqliteDialect;
+use turso_sqlite::SqliteDialect;
 
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use tempfile::TempDir;
 use turso_core::{
     types::{WalFrameInfo, WalState},
-    CheckpointMode, LimboError, StepResult,
+    CheckpointMode, ConnectOpts, LimboError, StepResult,
 };
 
 use crate::common::{rng_from_time, ExecRows, TempDatabase};
+use turso_core::SessionRole;
 
 // TODO: mvcc
 #[turso_macros::test()]
@@ -322,6 +323,94 @@ fn test_wal_frame_far_away_write(db: TempDatabase) {
 
     conn1.wal_get_frame(5, &mut frame).unwrap();
     assert!(conn2.wal_insert_frame(5, &frame).is_err());
+}
+
+#[test]
+fn test_wal_insert_frame_without_session_does_not_overwrite_committed_frames() {
+    let db = TempDatabase::new_empty();
+    let stale = db.connect_limbo();
+    let writer = db.connect_limbo();
+    writer.execute("CREATE TABLE t(x)").unwrap();
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+    let _: Vec<(i64,)> = stale.exec_rows("SELECT count(*) FROM t");
+    let max_frame = stale.wal_state().unwrap().max_frame;
+    let mut frame = [0u8; 24 + 4096];
+    stale.wal_get_frame(max_frame, &mut frame).unwrap();
+    writer.execute("INSERT INTO t VALUES (2)").unwrap();
+    writer.execute("INSERT INTO t VALUES (3)").unwrap();
+    let insert = stale.wal_insert_frame(max_frame + 1, &frame);
+    assert!(matches!(insert, Err(LimboError::TxError(_))), "{insert:?}");
+    let rows: Vec<(i64,)> = db.connect_limbo().exec_rows("SELECT count(*) FROM t");
+    assert_eq!(rows, [(3,)]);
+}
+
+#[test]
+fn test_wal_insert_frame_rejects_page_number_zero() {
+    let source = TempDatabase::new_empty();
+    let writer = source.connect_limbo();
+    writer.execute("CREATE TABLE t(x)").unwrap();
+    let target = TempDatabase::new_empty();
+    let importer = target.connect_limbo();
+    let mut frame = [0u8; 24 + 4096];
+    writer.wal_get_frame(1, &mut frame).unwrap();
+    frame[..4].copy_from_slice(&0u32.to_be_bytes());
+    importer.wal_insert_begin().unwrap();
+    let insert = importer.wal_insert_frame(1, &frame);
+    assert!(
+        matches!(insert, Err(LimboError::InvalidArgument(_))),
+        "{insert:?}"
+    );
+    importer.wal_insert_end(false).unwrap();
+    assert_eq!(importer.wal_state().unwrap().max_frame, 0);
+}
+
+#[test]
+fn wal_get_frame_returns_uncommitted_frame() {
+    let db = TempDatabase::new_empty();
+    let writer = db.connect_limbo();
+    let reader = db.connect_limbo();
+    writer.execute("CREATE TABLE t(x)").unwrap();
+    writer.execute("PRAGMA cache_size = 100").unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer
+        .execute("INSERT INTO t SELECT randomblob(3000) FROM generate_series(1, 1000)")
+        .unwrap();
+    let _: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
+    let max_frame = reader.wal_state().unwrap().max_frame;
+    let mut frame = [0u8; 24 + 4096];
+    let read = reader.wal_get_frame(max_frame + 1, &mut frame);
+    assert!(
+        read.is_err(),
+        "max_frame={max_frame}, uncommitted frame {}: {read:?}",
+        max_frame + 1
+    );
+    assert!(reader.wal_get_frame(0, &mut frame).is_err());
+    reader.wal_get_frame(max_frame, &mut frame).unwrap();
+}
+
+#[test]
+fn wal_get_frame_after_wal_restart_does_not_return_uncommitted_frame() {
+    let db = TempDatabase::new_empty();
+    let writer = db.connect_limbo();
+    let reader = db.connect_limbo();
+    writer.execute("CREATE TABLE t(x)").unwrap();
+    writer
+        .execute("INSERT INTO t SELECT randomblob(3000) FROM generate_series(1, 20)")
+        .unwrap();
+    let _: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
+    let max_frame = reader.wal_state().unwrap().max_frame;
+    assert!(max_frame > 0);
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    writer.execute("PRAGMA cache_size = 100").unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer
+        .execute("INSERT INTO t SELECT randomblob(3000) FROM generate_series(1, 1000)")
+        .unwrap();
+    let mut frame = [0u8; 24 + 4096];
+    for frame_no in 1..=max_frame {
+        let read = reader.wal_get_frame(frame_no, &mut frame);
+        assert!(read.is_err(), "uncommitted frame {frame_no}: {read:?}");
+    }
 }
 
 // TODO: mvcc
@@ -908,7 +997,9 @@ fn test_db_share_same_file() {
             .flags(turso_core::OpenFlags::Create),
     )
     .unwrap();
-    let conn1 = db1.connect().unwrap();
+    let conn1 = db1
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn1.wal_auto_actions_disable();
 
     conn1.execute("create table a(x, y)").unwrap();
@@ -933,7 +1024,9 @@ fn test_db_share_same_file() {
             .wal_path(format!("{}-wal-copy", path.to_str().unwrap())),
     )
     .unwrap();
-    let conn2 = db2.connect().unwrap();
+    let conn2 = db2
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn2.wal_auto_actions_disable();
 
     let mut stmt = conn2.prepare("select x, length(y) from a").unwrap();
@@ -1009,4 +1102,288 @@ fn test_wal_api_simulate_spilled_frames(db: TempDatabase) {
             ))
             .unwrap();
     }
+}
+
+#[turso_macros::test()]
+fn test_wal_watermark_read_page_out_of_range_returns_error(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(x INTEGER PRIMARY KEY, y)")
+        .unwrap();
+    for i in 0..50 {
+        conn.execute(format!("INSERT INTO t VALUES ({i}, {i})"))
+            .unwrap();
+    }
+    let max_frame = conn.wal_state().unwrap().max_frame;
+    assert!(max_frame > 1);
+    let mut page = vec![0u8; 4096];
+
+    let result = conn.try_wal_watermark_read_page(1, &mut page, Some(max_frame + 1));
+    assert!(matches!(result, Err(LimboError::InvalidArgument(_))));
+
+    conn.checkpoint(CheckpointMode::Passive {
+        upper_bound_inclusive: None,
+    })
+    .unwrap();
+
+    let result = conn.try_wal_watermark_read_page(1, &mut page, Some(max_frame - 1));
+    assert!(matches!(result, Err(LimboError::InvalidArgument(_))));
+}
+
+#[test]
+fn wal_insert_end_syncs_committed_frames() {
+    for force_commit in [false, true] {
+        let source = TempDatabase::new_empty();
+        let src = source.connect_limbo();
+        src.execute("CREATE TABLE t(x)").unwrap();
+        src.execute("INSERT INTO t VALUES (1)").unwrap();
+        let frames = src.wal_state().unwrap().max_frame;
+        let io = Arc::new(crate::unreliable_io::UnreliableIo::new());
+        let db = turso_core::Database::open_file(io.clone(), "target.db", Arc::new(SqliteDialect))
+            .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA synchronous = FULL").unwrap();
+        let mut frame = [0u8; 24 + 4096];
+        conn.wal_insert_begin().unwrap();
+        for frame_no in 1..=frames {
+            src.wal_get_frame(frame_no, &mut frame).unwrap();
+            conn.wal_insert_frame(frame_no, &frame).unwrap();
+        }
+        conn.wal_insert_end(force_commit).unwrap();
+        let rows: Vec<(i64,)> = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap()
+            .exec_rows("SELECT count(*) FROM t");
+        assert_eq!(rows, [(1,)]);
+        let durable_wal = io
+            .durable_files()
+            .remove("target.db-wal")
+            .unwrap_or_default();
+        assert_eq!(
+            durable_wal.len(),
+            32 + frames as usize * (24 + 4096),
+            "WAL bytes that survive a power loss with force_commit={force_commit}"
+        );
+    }
+}
+
+#[test]
+fn wal_insert_end_drops_frames_of_concurrent_writer() {
+    let db = TempDatabase::new_empty();
+    let setup = db.connect_limbo();
+    setup.execute("CREATE TABLE big(x BLOB)").unwrap();
+    setup
+        .execute("CREATE TABLE w(v INTEGER, pad BLOB)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO big SELECT randomblob(3000) FROM generate_series(1, 20000)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO w SELECT 0, randomblob(3000) FROM generate_series(1, 1000)")
+        .unwrap();
+    let session = db.connect_limbo();
+    session.execute("PRAGMA cache_size = 100000").unwrap();
+    let writer = db.connect_limbo();
+    writer.execute("PRAGMA cache_size = 100").unwrap();
+    let updates = std::thread::spawn(move || {
+        for _ in 0..10 {
+            loop {
+                match writer.execute("UPDATE w SET v = v + 1") {
+                    Err(LimboError::Busy) => continue,
+                    result => break result.unwrap(),
+                }
+            }
+        }
+    });
+    while !updates.is_finished() {
+        if session.wal_insert_begin().is_ok() {
+            let _: Vec<(i64,)> = session.exec_rows("SELECT count(*) FROM big WHERE length(x) > 0");
+            // The session is already over when `Busy` comes back: it is the
+            // read lock for the schema cookie check, which can lose to the writer.
+            match session.wal_insert_end(false) {
+                Ok(()) | Err(LimboError::Busy) => {}
+                Err(err) => panic!("wal_insert_end failed: {err:?}"),
+            }
+        }
+    }
+    updates.join().unwrap();
+    let lagging: Vec<(i64,)> = setup.exec_rows("SELECT count(*) FROM w WHERE v != 10");
+    assert_eq!(lagging, [(0,)], "rows that miss committed updates");
+}
+
+struct StepFailsOnce {
+    io: crate::queued_io::QueuedIo,
+    fail_next_step: std::sync::atomic::AtomicBool,
+}
+
+impl turso_core::Clock for StepFailsOnce {
+    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
+        turso_core::Clock::current_time_monotonic(&self.io)
+    }
+    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
+        turso_core::Clock::current_time_wall_clock(&self.io)
+    }
+}
+
+impl turso_core::IO for StepFailsOnce {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: turso_core::OpenFlags,
+        direct: bool,
+    ) -> turso_core::Result<Arc<dyn turso_core::File>> {
+        turso_core::IO::open_file(&self.io, path, flags, direct)
+    }
+    fn remove_file(&self, path: &str) -> turso_core::Result<()> {
+        turso_core::IO::remove_file(&self.io, path)
+    }
+    fn file_id(&self, path: &str) -> turso_core::Result<turso_core::io::FileId> {
+        turso_core::IO::file_id(&self.io, path)
+    }
+    fn step(&self) -> turso_core::Result<()> {
+        if self
+            .fail_next_step
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(LimboError::InternalError("io_uring_enter failed".into()));
+        }
+        turso_core::IO::step(&self.io)
+    }
+}
+
+#[test]
+fn wal_get_frame_does_not_write_into_buffer_after_it_returns_error() {
+    let io = Arc::new(StepFailsOnce {
+        io: crate::queued_io::QueuedIo::new(),
+        fail_next_step: false.into(),
+    });
+    let db =
+        turso_core::Database::open_file(io.clone(), "repro.db", Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    let mut frame = [0u8; 24 + 4096];
+    io.fail_next_step
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(conn.wal_get_frame(1, &mut frame).is_err());
+    io.io.step_one().unwrap();
+    assert!(
+        frame.iter().all(|&byte| byte == 0),
+        "the read wrote into the buffer after wal_get_frame returned"
+    );
+}
+
+/// Copies the frames `source` committed after `from_frame` into `target`'s WAL. Each commit
+/// frame becomes visible to other connections as it is inserted, before `wal_insert_end`
+/// refreshes the shared schema.
+fn copy_frames(
+    source: &Arc<turso_core::Connection>,
+    target: &Arc<turso_core::Connection>,
+    from_frame: u64,
+) {
+    let mut frame = [0u8; 24 + 4096];
+    for frame_id in from_frame + 1..=source.wal_state().unwrap().max_frame {
+        source.wal_get_frame(frame_id, &mut frame).unwrap();
+        target.wal_insert_frame(frame_id, &frame).unwrap();
+    }
+}
+
+fn read_x(conn: &Arc<turso_core::Connection>) -> Result<Vec<i64>, LimboError> {
+    let mut stmt = conn.prepare("SELECT x FROM t ORDER BY x")?;
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get::<i64>(0)?);
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+/// A transaction whose snapshot already has a schema that the shared schema cache does not have
+/// yet must read with its snapshot's schema.
+#[test]
+fn test_wal_transaction_reads_schema_committed_before_it_is_published() {
+    let source = TempDatabase::new_empty();
+    let source_conn = source.connect_limbo();
+    source_conn
+        .execute("CREATE TABLE t(x INTEGER PRIMARY KEY)")
+        .unwrap();
+    source_conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let target = TempDatabase::new_empty();
+    let writer = target.connect_limbo();
+    writer.wal_insert_begin().unwrap();
+    copy_frames(&source_conn, &writer, 0);
+    writer.wal_insert_end(false).unwrap();
+    let reader = target.connect_limbo();
+    assert_eq!(read_x(&reader).unwrap(), vec![1]);
+
+    let copied = source_conn.wal_state().unwrap().max_frame;
+    source_conn.execute("CREATE TABLE u(y)").unwrap();
+    source_conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    writer.wal_insert_begin().unwrap();
+    copy_frames(&source_conn, &writer, copied);
+
+    reader.execute("BEGIN").unwrap();
+    assert_eq!(read_x(&reader).unwrap(), vec![1, 2]);
+    assert_eq!(read_x(&reader).unwrap(), vec![1, 2]);
+    reader.execute("COMMIT").unwrap();
+    writer.wal_insert_end(false).unwrap();
+}
+
+/// A statement prepared before another connection's committed and published DDL must still read
+/// correctly when it is reprepared inside a transaction.
+#[test]
+fn test_wal_transaction_reprepares_after_other_connection_published_ddl() {
+    let db = TempDatabase::new_empty();
+    let conn_a = db.connect_limbo();
+    let conn_b = db.connect_limbo();
+    conn_a
+        .execute("CREATE TABLE t(x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn_a.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let mut stmt = conn_a.prepare("SELECT x FROM t ORDER BY x").unwrap();
+    conn_b.execute("CREATE TABLE u(y)").unwrap();
+    conn_b.execute("INSERT INTO t VALUES (2)").unwrap();
+
+    conn_a.execute("BEGIN").unwrap();
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get::<i64>(0)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, vec![1, 2]);
+    conn_a.execute("INSERT INTO u VALUES (1)").unwrap();
+    conn_a.execute("COMMIT").unwrap();
+}
+
+/// A stale statement stepped in a transaction must still run when another connection published a
+/// newer schema after the transaction took its read snapshot.
+#[test]
+fn test_wal_transaction_reprepares_when_shared_schema_is_newer_than_snapshot() {
+    let db = TempDatabase::new_empty();
+    let conn_a = db.connect_limbo();
+    let conn_b = db.connect_limbo();
+    conn_a
+        .execute("CREATE TABLE t0(x INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn_a.execute("INSERT INTO t0 VALUES (1)").unwrap();
+
+    let mut stmt = conn_a.prepare("SELECT x FROM t0 ORDER BY x").unwrap();
+    conn_a.execute("CREATE TABLE t(z)").unwrap();
+
+    conn_a.execute("BEGIN").unwrap();
+    conn_a.execute("SELECT x FROM t0").unwrap();
+    conn_b.execute("CREATE TABLE u(y)").unwrap();
+
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get::<i64>(0)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, vec![1]);
+    conn_a.execute("COMMIT").unwrap();
 }

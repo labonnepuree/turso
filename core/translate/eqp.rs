@@ -5,6 +5,8 @@
 
 use std::fmt::{self, Display, Formatter, Write as _};
 
+use crate::ast::SortOrder;
+
 use crate::{
     schema::Index,
     translate::plan::{
@@ -24,10 +26,10 @@ pub struct EqpTable {
 
 impl EqpTable {
     pub(crate) fn from_joined(table: &JoinedTable) -> Self {
-        let name = table.table.get_name();
+        let name = table.table.legacy_name();
         Self {
-            name: name.to_string(),
             alias: (name != table.identifier).then(|| table.identifier.clone()),
+            name,
         }
     }
 
@@ -69,19 +71,20 @@ pub enum EqpJoin {
 impl EqpJoin {
     pub fn from_join_info(join_info: Option<&JoinInfo>, in_outer_join_order: bool) -> Option<Self> {
         let info = join_info?;
-        Some(if in_outer_join_order {
-            if info.is_full_outer() {
+        if in_outer_join_order && info.keeps_left_rows() {
+            return Some(if info.is_full_outer() {
                 Self::Full
             } else {
                 Self::Left
-            }
-        } else {
-            match info.join_type {
-                JoinType::Semi => Self::Semi,
-                JoinType::Anti => Self::Anti,
-                _ if info.no_reorder => Self::Cross,
-                _ => Self::Inner,
-            }
+            });
+        }
+        Some(match info.join_type {
+            // SQLite shows the unmatched rows in a separate RIGHT-JOIN row.
+            JoinType::RightOuter => Self::Inner,
+            JoinType::Semi => Self::Semi,
+            JoinType::Anti => Self::Anti,
+            _ if info.no_reorder => Self::Cross,
+            _ => Self::Inner,
         })
     }
 
@@ -258,6 +261,16 @@ pub enum EqpDetail {
         subquery: Option<EqpSubquery>,
         estimate: Option<TablePlanEstimate>,
     },
+    /// Scan the right operand again to emit rows that did not match.
+    RightJoin {
+        table: EqpTable,
+    },
+    /// Fill the in-memory table of a FROM clause subquery or CTE before the
+    /// query reads it. The plan of the subquery's body is below this step.
+    Materialize {
+        cte_id: Option<usize>,
+        name: String,
+    },
     /// Materialize the build side of a hash join into an in-memory table.
     HashBuild {
         table: EqpTable,
@@ -265,6 +278,8 @@ pub enum EqpDetail {
     },
     /// De-duplicate result rows with an in-memory hash table.
     Distinct,
+    /// Return only the first of the rows that follow each other with equal DISTINCT ON keys.
+    DistinctOn,
     /// De-duplicate one aggregate's input, e.g. count(DISTINCT x).
     DistinctAggregate {
         function: String,
@@ -360,12 +375,15 @@ impl Display for EqpDetail {
             }
             Self::IndexMethod { method, .. } => write!(f, "QUERY INDEX METHOD {method}"),
             Self::HashJoin { table, .. } => write!(f, "HASH JOIN {}", table.name_with_alias()),
+            Self::RightJoin { table } => write!(f, "RIGHT-JOIN {}", table.identifier()),
+            Self::Materialize { name, .. } => write!(f, "MATERIALIZE {name}"),
             Self::HashBuild { table, .. } => write!(
                 f,
                 "MATERIALIZE hash build input for {}",
                 table.name_with_alias()
             ),
             Self::Distinct => write!(f, "USE HASH TABLE FOR DISTINCT"),
+            Self::DistinctOn => write!(f, "KEEP FIRST ROW PER DISTINCT ON KEY"),
             Self::DistinctAggregate { function } => {
                 write!(f, "USE HASH TABLE FOR {function}(DISTINCT)")
             }
@@ -398,39 +416,63 @@ impl Display for EqpDetail {
 
 /// Build the human-readable key constraints for an index seek,
 /// e.g. `["label=?", "fromId>?"]`.
-pub(crate) fn seek_constraint_parts(index: &Index, seek_def: &SeekDef) -> Vec<String> {
+pub(crate) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -> Vec<String> {
     let mut parts = Vec::new();
     // Equality prefix constraints
     for (i, _constraint) in seek_def.prefix.iter().enumerate() {
-        if let Some(col) = index.columns.get(i) {
+        if let Some(col) = index.and_then(|index| index.columns.get(i)) {
             parts.push(format!("{}=?", col.name));
         }
     }
     // Range constraint from start key
     let range_col_idx = seek_def.prefix.len();
+    let range_col = match index {
+        Some(index) => index
+            .columns
+            .get(range_col_idx)
+            .map(|col| (col.name.as_str(), col.order)),
+        None => Some(("rowid", SortOrder::Asc)),
+    };
     if let SeekKeyComponent::Expr(_) = &seek_def.start.last_component {
-        if let Some(col) = index.columns.get(range_col_idx) {
-            let op_str = match seek_def.start.op {
+        if let Some((name, order)) = range_col {
+            let op = if order == SortOrder::Desc {
+                seek_def.start.op.reverse()
+            } else {
+                seek_def.start.op
+            };
+            let op_str = match op {
                 SeekOp::GE { .. } => ">=",
                 SeekOp::GT => ">",
                 SeekOp::LE { .. } => "<=",
                 SeekOp::LT => "<",
             };
-            parts.push(format!("{}{op_str}?", col.name));
+            parts.push(format!("{name}{op_str}?"));
         }
     }
     // Range constraint from end key.
     // The end key's SeekOp is the B-tree termination condition (the negation of the
     // user-facing SQL operator), so we reverse it for display.
     if let SeekKeyComponent::Expr(_) = &seek_def.end.last_component {
-        if let Some(col) = index.columns.get(range_col_idx) {
-            let op_str = match seek_def.end.op {
+        if let Some((name, order)) = range_col {
+            let op = if order == SortOrder::Desc {
+                seek_def.end.op.reverse()
+            } else {
+                seek_def.end.op
+            };
+            let op_str = match op {
                 SeekOp::GE { .. } => "<",
                 SeekOp::GT => "<=",
                 SeekOp::LE { .. } => ">",
                 SeekOp::LT => ">=",
             };
-            parts.push(format!("{}{op_str}?", col.name));
+            parts.push(format!("{name}{op_str}?"));
+        }
+    }
+    if let Some((_, order)) = range_col {
+        if parts.len() == range_col_idx + 2
+            && ((order == SortOrder::Desc) != (seek_def.iter_dir == IterationDirection::Backwards))
+        {
+            parts.swap(range_col_idx, range_col_idx + 1);
         }
     }
     parts
@@ -438,7 +480,7 @@ pub(crate) fn seek_constraint_parts(index: &Index, seek_def: &SeekDef) -> Vec<St
 
 fn eqp_index(index: &Index, covering: bool) -> EqpIndex {
     EqpIndex {
-        name: index.name.clone(),
+        name: index.name.as_str().to_string(),
         covering,
         ephemeral: index.ephemeral,
     }
@@ -489,10 +531,7 @@ pub(crate) fn eqp_detail_for_table_op(
                     index
                         .as_ref()
                         .map(|index| eqp_index(index, table.utilizes_covering_index())),
-                    match index {
-                        Some(index) => seek_constraint_parts(index, seek_def),
-                        None => vec!["rowid=?".to_string()],
-                    },
+                    seek_constraint_parts(index.as_deref(), seek_def),
                     seek_def.iter_dir == IterationDirection::Backwards,
                 ),
                 Search::InSeek { index, .. } => (
@@ -531,7 +570,7 @@ pub(crate) fn eqp_detail_for_table_op(
                 .map(|b| {
                     b.index
                         .as_ref()
-                        .map(|i| i.name.clone())
+                        .map(|i| i.name.as_str().to_string())
                         .unwrap_or_else(|| "PRIMARY KEY".to_string())
                 })
                 .collect(),
@@ -794,12 +833,24 @@ impl EqpDetail {
                 Self::write_table_fields(&mut obj, table, *join, subquery.as_ref());
                 Self::write_estimate(&mut obj, estimate.as_ref());
             }
+            Self::RightJoin { table } => {
+                obj.str("type", "right_join");
+                Self::write_table_fields(&mut obj, table, None, None);
+            }
+            Self::Materialize { cte_id, name } => {
+                obj.str("type", "materialize");
+                if let Some(cte_id) = cte_id {
+                    obj.num("cte_id", *cte_id);
+                }
+                obj.str("name", name);
+            }
             Self::HashBuild { table, estimate } => {
                 obj.str("type", "hash_build");
                 Self::write_table_fields(&mut obj, table, None, None);
                 Self::write_estimate(&mut obj, estimate.as_ref());
             }
             Self::Distinct => obj.str("type", "distinct"),
+            Self::DistinctOn => obj.str("type", "distinct_on"),
             Self::DistinctAggregate { function } => {
                 obj.str("type", "distinct_aggregate");
                 obj.str("function", function);
@@ -841,6 +892,23 @@ impl EqpDetail {
     }
 }
 
+/// Build the RIGHT-JOIN EQP row and the child row for its unmatched-row scan.
+pub(crate) fn eqp_details_for_right_join(table: &JoinedTable) -> (EqpDetail, EqpDetail) {
+    let eqp_table = EqpTable::from_joined(table);
+    // The shared EQP formatter reads `JoinedTable::op`, so format a copy that
+    // has the unmatched-row operation.
+    let mut unmatched_table = table.clone();
+    unmatched_table.op = table
+        .unmatched_right_rows_plan
+        .as_ref()
+        .map(|plan| plan.operation.clone())
+        .unwrap_or_else(|| Operation::default_scan_for(&table.table));
+    (
+        EqpDetail::RightJoin { table: eqp_table },
+        eqp_detail_for_table_op(&unmatched_table, None, None),
+    )
+}
+
 /// Serialize a program's EXPLAIN QUERY PLAN tree as JSON.
 ///
 /// The program must have been prepared in EXPLAIN QUERY PLAN mode; otherwise
@@ -879,7 +947,7 @@ pub fn program_plan_json(program: &Program) -> String {
     let nodes = top.key("nodes");
     nodes.push('[');
     let mut first = true;
-    for (insn, _) in &program.insns {
+    for insn in &program.insns {
         let Insn::Explain { p1, p2, detail } = insn else {
             continue;
         };

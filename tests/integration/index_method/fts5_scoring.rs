@@ -170,6 +170,19 @@ fn test_fts5_scoring_ranks_as_sqlite_fts5(tmp_db: TempDatabase) {
         .unwrap();
         assert_eq!(top, expected, "{query}, top 5");
     }
+    for column in ["prose", "run"] {
+        let expected = by_id(sqlite_rows(
+            &sqlite,
+            "SELECT rowid, bm25(w, 1.0, 2.0, 0.0) FROM w WHERE w MATCH ?1",
+            &format!("{column} : alpha"),
+        ));
+        let got = by_id(turso_rows(
+            &tmp_db,
+            &conn,
+            &format!("SELECT id, fts_score({column}, 'alpha') FROM w WHERE fts_match({column}, 'alpha')"),
+        ).unwrap());
+        assert_eq!(got, expected, "{column}");
+    }
 }
 
 /// The order and the filters a query asks are the ones it gets: ties in SQLite's order when the
@@ -371,6 +384,9 @@ fn test_fts5_scoring_refuses_what_it_does_not_rank_as_fts5(tmp_db: TempDatabase)
 
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, a TEXT, b TEXT, meta TEXT)")
         .unwrap();
+    assert!(conn
+        .execute("CREATE INDEX mixed ON docs USING fts (a, meta) WITH (scoring = 'fts5', json_fields = 'meta')")
+        .is_err());
     conn.execute(
         "CREATE INDEX docs_fts ON docs USING fts (a, b, meta) \
          WITH (scoring = 'fts5', weights = 'a=1,b=1,meta=0')",
@@ -743,10 +759,6 @@ fn ids(conn: &std::sync::Arc<turso_core::Connection>, sql: &str) -> Vec<i64> {
         .collect()
 }
 
-/// A column the FTS index names is never renamed: a rename to a field the index keeps for itself
-/// left a store no later process could open, and a rename of a column `weights` names left an
-/// index that cannot attach. Both are refused before the schema changes, and so is an index on a
-/// column named like a field the index keeps.
 #[test]
 fn test_fts_refuses_a_column_name_its_index_keeps() {
     for (with, name, reserved) in [
@@ -757,11 +769,14 @@ fn test_fts_refuses_a_column_name_its_index_keeps() {
         ("", "body", false),
     ] {
         let (db, conn) = memories(with);
-        assert!(
-            conn.execute(format!("ALTER TABLE memories RENAME COLUMN a TO {name}"))
-                .is_err(),
-            "rename to {name}{with}"
-        );
+        let renamed = conn.execute(format!("ALTER TABLE memories RENAME COLUMN a TO {name}"));
+        let column = if reserved {
+            renamed.unwrap_err();
+            "a"
+        } else {
+            renamed.unwrap();
+            name
+        };
         conn.execute(format!(
             "CREATE TABLE other(id INTEGER PRIMARY KEY, {name} TEXT)"
         ))
@@ -787,7 +802,7 @@ fn test_fts_refuses_a_column_name_its_index_keeps() {
         assert_eq!(
             ids(
                 &conn,
-                "SELECT id FROM memories WHERE fts_match(a, 'memory') ORDER BY id"
+                &format!("SELECT id FROM memories WHERE fts_match({column}, 'memory') ORDER BY id")
             ),
             [1, 2]
         );
@@ -796,7 +811,7 @@ fn test_fts_refuses_a_column_name_its_index_keeps() {
         assert_eq!(
             ids(
                 &conn,
-                "SELECT id FROM memories WHERE fts_match(a, 'memory') ORDER BY id"
+                &format!("SELECT id FROM memories WHERE fts_match({column}, 'memory') ORDER BY id")
             ),
             [1, 2, 3]
         );

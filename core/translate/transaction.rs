@@ -1,13 +1,14 @@
+use crate::ast::{AccessMode, Name, TransactionType};
 use crate::schema::Schema;
 use crate::translate::emitter::{emit_cdc_explicit_commit_insns, Resolver, TransactionMode};
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::Insn;
 use crate::Result;
-use turso_parser::ast::{Name, TransactionType};
 
 pub fn translate_tx_begin(
     tx_type: Option<TransactionType>,
     _tx_name: Option<Name>,
+    access_mode: Option<AccessMode>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
@@ -18,6 +19,7 @@ pub fn translate_tx_begin(
     });
     let schema = resolver.schema();
     let tx_type = tx_type.unwrap_or(TransactionType::Deferred);
+    let read_only = matches!(access_mode, Some(AccessMode::ReadOnly));
     match tx_type {
         TransactionType::Deferred => {
             // SQLite emits only AutoCommit for deferred — no
@@ -25,19 +27,21 @@ pub fn translate_tx_begin(
             program.emit_insn(Insn::AutoCommit {
                 auto_commit: false,
                 rollback: false,
+                concurrent: false,
+                read_only,
             });
         }
         TransactionType::Immediate | TransactionType::Exclusive => {
             // SQLite emits Transaction for every open database (main, temp, each attached)
-            // on BEGIN IMMEDIATE / EXCLUSIVE. We match that exactly. For temp, this may
-            // trigger lazy initialization via `ensure_temp_database` in op_transaction:
-            // an acceptable one-time cost that keeps the opcode sequence identical to SQLite.
+            // on BEGIN IMMEDIATE / EXCLUSIVE. We match that exactly. As in SQLite, the temp
+            // Transaction is a no-op in op_transaction while the temp database has not been
+            // created yet, so BEGIN IMMEDIATE alone never materializes it.
             program.emit_insn(Insn::Transaction {
                 db: crate::MAIN_DB_ID,
                 tx_mode: TransactionMode::Write,
                 schema_cookie: schema.schema_version,
             });
-            let temp_schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
+            let temp_schema_cookie = temp_schema_cookie(resolver);
             program.emit_insn(Insn::Transaction {
                 db: crate::TEMP_DB_ID,
                 tx_mode: TransactionMode::Write,
@@ -54,38 +58,34 @@ pub fn translate_tx_begin(
             program.emit_insn(Insn::AutoCommit {
                 auto_commit: false,
                 rollback: false,
+                concurrent: false,
+                read_only,
             });
         }
         TransactionType::Concurrent => {
-            program.emit_insn(Insn::Transaction {
-                db: crate::MAIN_DB_ID,
-                tx_mode: TransactionMode::Concurrent,
-                schema_cookie: schema.schema_version,
-            });
-            // Temp has no MVCC, so it uses a plain write lock even in
-            // Concurrent mode. The op_transaction handler detects this via
-            // `mv_store_for_db(TEMP) == None` and skips the MVCC path.
-            let temp_schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
-            program.emit_insn(Insn::Transaction {
-                db: crate::TEMP_DB_ID,
-                tx_mode: TransactionMode::Write,
-                schema_cookie: temp_schema_cookie,
-            });
-            for db_id in resolver.attached_database_ids_in_search_order()? {
-                let cookie = resolver.with_schema(db_id, |s| s.schema_version);
-                program.emit_insn(Insn::Transaction {
-                    db: db_id,
-                    tx_mode: TransactionMode::Write,
-                    schema_cookie: cookie,
-                });
-            }
+            // Like SQLite's begin-concurrent, BEGIN CONCURRENT is a deferred
+            // transaction: nothing is opened here, and the first statement
+            // materializes the MVCC transaction in concurrent mode.
             program.emit_insn(Insn::AutoCommit {
                 auto_commit: false,
                 rollback: false,
+                concurrent: true,
+                read_only,
             });
         }
     }
     Ok(())
+}
+
+/// Schema cookie for the temp Transaction emitted by BEGIN. Without a temp
+/// database the cookie is 0, the version of an empty schema; avoid
+/// `with_schema`, which would build a throwaway empty temp schema.
+fn temp_schema_cookie(resolver: &Resolver) -> u32 {
+    if resolver.has_temp_database() {
+        resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version)
+    } else {
+        0
+    }
 }
 
 pub fn translate_tx_commit(
@@ -104,6 +104,8 @@ pub fn translate_tx_commit(
     program.emit_insn(Insn::AutoCommit {
         auto_commit: true,
         rollback: false,
+        concurrent: false,
+        read_only: false,
     });
     Ok(())
 }

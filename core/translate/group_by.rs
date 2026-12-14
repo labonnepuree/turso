@@ -1,5 +1,6 @@
 use crate::alloc::TursoIteratorExt;
-use turso_parser::ast::{self, SortOrder};
+use crate::ast::{self, SortOrder};
+use crate::translate::expr_context::ExprContext;
 
 use super::{
     emitter::TranslateCtx,
@@ -7,10 +8,12 @@ use super::{
     plan::{Distinctness, GroupBy, SelectPlan, SubqueryEvalPhase, SubqueryOrigin},
     result_row::emit_select_result,
 };
-use crate::function::AccumulatorFunc;
 use crate::translate::{
-    aggregation::{translate_aggregation_step, AggArgumentSource},
-    order_by::{custom_type_comparator, EmitOrderBy},
+    aggregation::{
+        emit_aggregate_final, emit_aggregate_step, AggArgumentSource, BareColumnRowCheck,
+    },
+    expression_index::selected_expression_index,
+    order_by::EmitOrderBy,
     plan::{Aggregate, NonFromClauseSubquery},
     subquery::emit_non_from_clause_subqueries_for_phase,
 };
@@ -22,7 +25,7 @@ use crate::translate::{
 use crate::{
     emit_explain,
     schema::PseudoCursorType,
-    translate::collate::{get_collseq_from_expr_with_symbols, CollationSeq},
+    translate::collate::CollationSeq,
     util::exprs_are_equivalent,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
@@ -99,7 +102,7 @@ impl EmitGroupBy {
         order_by: &'a [(
             Box<ast::Expr>,
             ast::SortOrder,
-            Option<turso_parser::ast::NullsOrder>,
+            Option<crate::ast::NullsOrder>,
         )],
     ) -> Result<()> {
         collect_non_aggregate_expressions(
@@ -162,38 +165,25 @@ impl EmitGroupBy {
              */
             let order_collations_nulls: crate::alloc::Vec<(
                 SortOrder,
-                Option<CollationSeq>,
-                Option<turso_parser::ast::NullsOrder>,
+                CollationSeq,
+                Option<crate::ast::NullsOrder>,
             )> = group_by
                 .exprs
                 .iter()
                 .zip(sort_order.iter())
                 .zip(group_by.nulls_order.iter())
                 .map(|((expr, ord), nulls)| {
-                    let collation = get_collseq_from_expr_with_symbols(
-                        expr,
-                        &plan.table_references,
-                        Some(t_ctx.resolver.symbol_table),
-                    )?;
+                    let collation = ExprContext::new(Some(&plan.table_references), &t_ctx.resolver)
+                        .expr_collation(expr)?;
                     Ok::<_, crate::LimboError>((*ord, collation, *nulls))
                 })
                 .try_collect::<Result<crate::alloc::Vec<_>>>()??;
-
-            // Resolve custom type comparators for GROUP BY columns (e.g. array_lt).
-            let comparators = group_by
-                .exprs
-                .iter()
-                .map(|expr| {
-                    custom_type_comparator(expr, &plan.table_references, t_ctx.resolver.schema())
-                })
-                .try_collect()?;
 
             program.emit_insn(Insn::SorterOpen {
                 data: Box::new(SorterOpenData {
                     cursor_id: sort_cursor,
                     columns: column_count,
                     order_collations_nulls,
-                    comparators,
                 }),
             });
             emit_explain!(
@@ -308,11 +298,7 @@ pub fn is_orderby_agg_or_const(resolver: &Resolver, e: &ast::Expr, aggs: &[Aggre
 /// appears in ORDER BY, and the remaining keys default to `ASC`.
 pub fn compute_group_by_sort_order(
     group_by_exprs: &[ast::Expr],
-    order_by: &[(
-        Box<ast::Expr>,
-        SortOrder,
-        Option<turso_parser::ast::NullsOrder>,
-    )],
+    order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     aggs: &[Aggregate],
     resolver: &Resolver,
 ) -> (Vec<SortOrder>, Vec<Option<ast::NullsOrder>>) {
@@ -357,9 +343,18 @@ pub fn compute_group_by_sort_order(
 /// scan loop, stored in the sorter, and read back during the sorter loop so that
 /// each sorted row sees the correct subquery result instead of a stale register
 /// value left over from the last scanned row.
+///
+/// An expression that the selected index stores is saved whole, as in SQLite,
+/// so the sorter row keeps the index value instead of recomputing it.
 fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Result<Vec<ast::Expr>> {
     let mut leaf_columns: Vec<ast::Expr> = Vec::new();
     let mut collect = |expr: &ast::Expr| -> Result<WalkControl> {
+        if selected_expression_index(expr, &plan.table_references).is_some() {
+            if !leaf_columns.iter().any(|e| exprs_are_equivalent(e, expr)) {
+                leaf_columns.push(expr.clone());
+            }
+            return Ok(WalkControl::SkipChildren);
+        }
         match expr {
             ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } => {
                 if plan
@@ -372,7 +367,12 @@ fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Resu
                 }
                 Ok(WalkControl::SkipChildren)
             }
-            ast::Expr::SubqueryResult { subquery_id, .. } => {
+            ast::Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let is_correlated = plan
                     .non_from_clause_subqueries
                     .iter()
@@ -395,11 +395,8 @@ fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Resu
         }
     };
     for agg in aggregates {
-        for arg in &agg.args {
-            walk_expr(arg, &mut collect)?;
-        }
-        if let Some(filter_expr) = &agg.filter_expr {
-            walk_expr(filter_expr, &mut collect)?;
+        for expr in agg.input_exprs() {
+            walk_expr(expr, &mut collect)?;
         }
     }
     Ok(leaf_columns)
@@ -413,7 +410,7 @@ fn collect_non_aggregate_expressions<'a>(
     order_by: &'a [(
         Box<ast::Expr>,
         ast::SortOrder,
-        Option<turso_parser::ast::NullsOrder>,
+        Option<crate::ast::NullsOrder>,
     )],
 ) -> Result<()> {
     let mut result_columns = Vec::new();
@@ -425,14 +422,23 @@ fn collect_non_aggregate_expressions<'a>(
     {
         collect_result_columns(expr, plan, &mut result_columns)?;
     }
+    result_columns.extend(&group_by.columns_read_by_group_subqueries);
 
+    let distinct_on_keys: &[ast::Expr] = match &plan.distinctness {
+        Distinctness::DistinctOnRowsInOrder { keys, .. } => keys,
+        _ => &[],
+    };
     for group_expr in &group_by.exprs {
         let expr_appears_in_result_columns = result_columns
             .iter()
             .any(|expr| exprs_are_equivalent(expr, group_expr))
-            || root_result_columns
+            || distinct_on_keys
                 .iter()
-                .any(|rc| exprs_are_equivalent(&rc.expr, group_expr));
+                .any(|key| expr_contains(key, group_expr))
+            || (!can_return_json_subtype(group_expr)
+                && root_result_columns
+                    .iter()
+                    .any(|rc| exprs_are_equivalent(&rc.expr, group_expr)));
         non_aggregate_expressions.push((group_expr, expr_appears_in_result_columns));
     }
     for expr in result_columns {
@@ -447,6 +453,16 @@ fn collect_non_aggregate_expressions<'a>(
     Ok(())
 }
 
+fn expr_contains(expr: &ast::Expr, part: &ast::Expr) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        found |= exprs_are_equivalent(e, part);
+        Ok(WalkControl::Continue)
+    })
+    .expect("walking an expression cannot fail");
+    found
+}
+
 /// Collects columns from different parts of a SELECT that are needed for
 /// GROUP BY.
 fn collect_result_columns<'a>(
@@ -456,7 +472,7 @@ fn collect_result_columns<'a>(
 ) -> Result<()> {
     fn is_deferred_grouped_output_subquery(
         plan: &SelectPlan,
-        subquery_id: turso_parser::ast::TableInternalId,
+        subquery_id: crate::ast::TableInternalId,
     ) -> bool {
         plan.non_from_clause_subqueries
             .iter()
@@ -466,6 +482,15 @@ fn collect_result_columns<'a>(
 
     walk_expr(root_expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         match expr {
+            // An expression that the selected index stores is saved whole, as
+            // in `collect_agg_leaf_columns`. Its columns may not be readable
+            // when the index covers the query and the table cursor is not open.
+            _ if !plan.aggregates.iter().any(|a| a.original_expr == *expr)
+                && selected_expression_index(expr, &plan.table_references).is_some() =>
+            {
+                result_columns.push(expr);
+                return Ok(WalkControl::SkipChildren);
+            }
             ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } => {
                 if plan
                     .table_references
@@ -483,10 +508,15 @@ fn collect_result_columns<'a>(
             // However, if the subquery is of the form: 'aggregate_result IN (SELECT...)', we need to skip it because the aggregation
             // is done later.
             ast::Expr::SubqueryResult {
-                subquery_id, lhs, ..
+                subquery_id,
+                lhs,
+                not_in: _not_in,
+                query_type: _query_type,
             } => {
+                // The subquery's value does not exist yet when the row is saved,
+                // but the left side of an IN still needs its columns saved.
                 if is_deferred_grouped_output_subquery(plan, *subquery_id) {
-                    return Ok(WalkControl::SkipChildren);
+                    return Ok(WalkControl::Continue);
                 }
                 if let Some(ref lhs) = lhs {
                     let mut lhs_contains_agg = false;
@@ -511,10 +541,13 @@ fn collect_result_columns<'a>(
                 // may need its value afterward. We add it to result_columns so that
                 // value is read back even when the expression isn't selected, and skip
                 // its children because we reuse the expression's computed value.
-                if plan
-                    .group_by
-                    .as_ref()
-                    .is_some_and(|gb| gb.exprs.iter().any(|ge| exprs_are_equivalent(ge, expr)))
+                // A value read back from the GROUP BY sorter has lost its JSON subtype,
+                // so like SQLite we compute such an expression again from its columns.
+                if !can_return_json_subtype(expr)
+                    && plan
+                        .group_by
+                        .as_ref()
+                        .is_some_and(|gb| gb.exprs.iter().any(|ge| exprs_are_equivalent(ge, expr)))
                 {
                     result_columns.push(expr);
                     return Ok(WalkControl::SkipChildren);
@@ -524,6 +557,36 @@ fn collect_result_columns<'a>(
         Ok(WalkControl::Continue)
     })?;
     Ok(())
+}
+
+fn can_return_json_subtype(expr: &ast::Expr) -> bool {
+    let mut can_return_subtype = false;
+    walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
+        can_return_subtype |= match expr {
+            #[cfg(feature = "json")]
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => matches!(
+                crate::function::Func::resolve_function(name.as_str(), args.len()),
+                Ok(Some(crate::function::Func::Json(_)))
+            ),
+            ast::Expr::Binary(_, ast::Operator::ArrowRight, _) => true,
+            _ => false,
+        };
+        Ok(if can_return_subtype {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })
+    .expect("walking an expression cannot fail");
+    can_return_subtype
 }
 
 /// In case sorting is needed for GROUP BY, creates a pseudo table that matches
@@ -668,27 +731,18 @@ pub fn group_by_process_single_group(
         GroupByRowSource::MainLoop { start_reg_src, .. } => *start_reg_src,
     };
 
-    let mut compare_key_info = group_by
+    let compare_key_info = group_by
         .exprs
         .iter()
-        .map(|_| KeyInfo {
-            sort_order: SortOrder::Asc,
-            collation: CollationSeq::default(),
-            nulls_order: None,
+        .map(|expr| {
+            Ok(KeyInfo {
+                sort_order: SortOrder::Asc,
+                collation: ExprContext::new(Some(&plan.table_references), &t_ctx.resolver)
+                    .expr_collation(expr)?,
+                nulls_order: None,
+            })
         })
-        .collect::<Vec<_>>();
-    for (i, c) in compare_key_info
-        .iter_mut()
-        .enumerate()
-        .take(group_by.exprs.len())
-    {
-        let maybe_collation = get_collseq_from_expr_with_symbols(
-            &group_by.exprs[i],
-            &plan.table_references,
-            Some(t_ctx.resolver.symbol_table),
-        )?;
-        c.collation = maybe_collation.unwrap_or_default();
-    }
+        .collect::<Result<Vec<_>>>()?;
 
     // Compare the group by columns to the previous group by columns to see if we are at a new group or not
     program.emit_insn(Insn::Compare {
@@ -742,6 +796,12 @@ pub fn group_by_process_single_group(
 
     // Process each aggregate function for the current row
     program.preassign_label_to_next_insn(labels.label_grouping_agg_step);
+    let bare_column_row_check = BareColumnRowCheck::new(
+        program,
+        &plan.aggregates,
+        registers.reg_data_in_acc_flag,
+        true,
+    );
 
     match &row_source {
         GroupByRowSource::Sorter { pseudo_cursor, .. } => {
@@ -756,12 +816,9 @@ pub fn group_by_process_single_group(
             let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
             let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
             for (i, leaf_expr) in t_ctx.agg_leaf_columns.drain(..).enumerate() {
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(leaf_expr),
-                    leaf_regs + i,
-                    false,
-                    None,
-                );
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Owned(leaf_expr), leaf_regs + i);
             }
             t_ctx.resolver.enable_expr_to_reg_cache();
 
@@ -770,6 +827,7 @@ pub fn group_by_process_single_group(
                     .reg_agg_start
                     .expect("aggregate registers must be initialized");
                 let agg_result_reg = agg_start_reg + i;
+                let minmax_keeps_best_reg = bare_column_row_check.emit_before_step(program, agg);
 
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
@@ -794,15 +852,16 @@ pub fn group_by_process_single_group(
 
                 let agg_arg_source =
                     AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness);
-                translate_aggregation_step(
+                emit_aggregate_step(
                     program,
                     &plan.table_references,
+                    agg,
                     agg_arg_source,
                     agg_result_reg,
                     &t_ctx.resolver,
-                    agg.fraction_reg,
+                    minmax_keeps_best_reg,
                 )?;
-                if let Distinctness::Distinct { ctx } = &agg.distinctness {
+                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
                     let ctx = ctx
                         .as_ref()
                         .expect("distinct aggregate context not populated");
@@ -824,6 +883,7 @@ pub fn group_by_process_single_group(
                     .reg_agg_start
                     .expect("aggregate registers must be initialized");
                 let agg_result_reg = agg_start_reg + i;
+                let minmax_keeps_best_reg = bare_column_row_check.emit_before_step(program, agg);
 
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
@@ -847,17 +907,21 @@ pub fn group_by_process_single_group(
                 };
 
                 let start_reg_aggs = start_reg_src + t_ctx.non_aggregate_expressions.len();
-                let agg_arg_source =
-                    AggArgumentSource::new_from_registers(start_reg_aggs + offset, agg);
-                translate_aggregation_step(
+                let agg_arg_source = if agg.order_by().is_empty() {
+                    AggArgumentSource::new_from_registers(start_reg_aggs + offset, agg)
+                } else {
+                    AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness)
+                };
+                emit_aggregate_step(
                     program,
                     &plan.table_references,
+                    agg,
                     agg_arg_source,
                     agg_result_reg,
                     &t_ctx.resolver,
-                    agg.fraction_reg,
+                    minmax_keeps_best_reg,
                 )?;
-                if let Distinctness::Distinct { ctx } = &agg.distinctness {
+                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
                     let ctx = ctx
                         .as_ref()
                         .expect("distinct aggregate context not populated");
@@ -873,15 +937,15 @@ pub fn group_by_process_single_group(
         }
     }
 
-    // We only need to store non-aggregate columns once per group
-    // Skip if we've already stored them for this group
+    // Store the non-aggregate columns once per group, or on each row that sets
+    // a new minimum or maximum.
     program.add_comment(
         program.offset(),
         "don't emit group columns if continuing existing group",
     );
     program.emit_insn(Insn::If {
         target_pc: labels.label_acc_indicator_set_flag_true,
-        reg: registers.reg_data_in_acc_flag,
+        reg: bare_column_row_check.skip_reg(),
         jump_if_null: false,
     });
 
@@ -899,12 +963,9 @@ pub fn group_by_process_single_group(
             {
                 if *expr_appears_in_result_columns {
                     program.emit_column_or_rowid(*pseudo_cursor, sorter_column_index, next_reg);
-                    t_ctx.resolver.cache_scalar_expr_reg(
-                        std::borrow::Cow::Borrowed(expr),
-                        next_reg,
-                        false,
-                        &plan.table_references,
-                    )?;
+                    t_ctx
+                        .resolver
+                        .cache_expr_reg(std::borrow::Cow::Borrowed(expr), next_reg);
                     next_reg += 1;
                 }
             }
@@ -927,12 +988,9 @@ pub fn group_by_process_single_group(
                     dest_reg,
                     &t_ctx.resolver,
                 )?;
-                t_ctx.resolver.cache_scalar_expr_reg(
-                    std::borrow::Cow::Borrowed(expr),
-                    dest_reg,
-                    false,
-                    &plan.table_references,
-                )?;
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg);
             }
         }
     }
@@ -1032,7 +1090,7 @@ pub fn group_by_emit_row_phase<'a>(
     // If no data, return without outputting a row
     program.preassign_label_to_next_insn(labels.label_group_by_end_without_emitting_row);
     // SELECT DISTINCT also jumps here if there is a duplicate.
-    if let Distinctness::Distinct { ctx } = &plan.distinctness {
+    if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
         let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
         program.preassign_label_to_next_insn(distinct_ctx.label_on_conflict);
     }
@@ -1049,15 +1107,16 @@ pub fn group_by_emit_row_phase<'a>(
             .reg_agg_start
             .expect("aggregate registers must be initialized");
         let agg_result_reg = agg_start_reg + i;
-        program.emit_insn(Insn::AggFinal {
-            register: agg_result_reg,
-            func: AccumulatorFunc::Agg(agg.func.clone()),
-        });
-        t_ctx.resolver.cache_expr_reg(
+        emit_aggregate_final(
+            program,
+            &plan.table_references,
+            agg,
+            agg_result_reg,
+            &t_ctx.resolver,
+        )?;
+        t_ctx.resolver.cache_aggregate_reg(
             std::borrow::Cow::Owned(agg.original_expr.clone()),
             agg_result_reg,
-            false,
-            None,
         );
     }
 
@@ -1067,7 +1126,7 @@ pub fn group_by_emit_row_phase<'a>(
     // Constants hoisted to the init section would cause the IfPos jump
     // (targeting label_agg_final) to land in the init block, which ends
     // with Goto back to the start of the program, creating an infinite loop.
-    let span_idx = program.constant_spans_next_idx();
+    let span_idx = program.constants_in_place_start();
 
     if let Some(having) = &group_by.having {
         emit_non_from_clause_subqueries_for_phase(
@@ -1151,7 +1210,7 @@ pub fn group_by_emit_row_phase<'a>(
     plan.aggregates
         .iter()
         .filter_map(|agg| {
-            if let Distinctness::Distinct { ctx } = &agg.distinctness {
+            if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
                 Some(ctx)
             } else {
                 None
@@ -1161,9 +1220,7 @@ pub fn group_by_emit_row_phase<'a>(
             let ctx = ctx
                 .as_ref()
                 .expect("distinct aggregate context not populated");
-            program.emit_insn(Insn::HashClear {
-                hash_table_id: ctx.hash_table_id,
-            });
+            ctx.emit_reset(program);
         });
 
     program.emit_insn(Insn::Integer {

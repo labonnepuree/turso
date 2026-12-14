@@ -1,21 +1,22 @@
+use crate::ast::SortOrder;
 use crate::turso_debug_assert;
 use branches::{mark_unlikely, unlikely};
 use either::Either;
 use turso_ext::{AggCtx, ContextDestructor, FinalizeFunction, StepFunction, ValueDestructor};
-use turso_parser::ast::SortOrder;
 
 use crate::alloc::*;
 use crate::error::LimboError;
 use crate::ext::{ExtValue, ExtValueType};
 use crate::index_method::IndexMethodCursor;
-use crate::numeric::format_float;
-use crate::numeric::nonnan::NonNan;
+use crate::numeric::double::Double;
 use crate::numeric::Numeric;
+use crate::numeric::{format_float, IntegerText};
 use crate::pseudo::PseudoCursor;
 use crate::schema::Index;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::{
-    read_integer, read_value, read_value_serial_type, read_varint, varint_len, write_varint,
+    read_integer, read_value, read_value_serial_type, read_varint, try_read_integer, varint_len,
+    write_varint,
 };
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
@@ -32,6 +33,16 @@ use std::iter::{FusedIterator, Peekable};
 use std::ops::Deref;
 use std::task::{Poll, Waker};
 
+mod custom_type;
+mod enum_type;
+
+pub use custom_type::{
+    Conversion, ConversionFn, Order, Subscript, TextInput, TextOutput, TextOutputFn, Type, UserType,
+};
+pub use enum_type::{
+    alter_enum_values, enum_identity_of, resolve_enum_values, AlteredEnum, EnumValue, NewLabelId,
+};
+
 /// SQLite by default uses 2000 as maximum numbers in a row.
 /// It controlld by the constant called SQLITE_MAX_COLUMN
 /// But the hard limit of number of columns is 32,767 columns i16::MAX
@@ -45,6 +56,76 @@ pub enum ValueType {
     Text,
     Blob,
     Error,
+}
+
+/// What a STRICT column of a plain type stores.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StrictType {
+    /// INTEGER, INT, REAL, TEXT or BLOB: only values of this storage class.
+    Stores(StorageClass),
+    /// ANY: every value, unchanged.
+    Any,
+}
+
+impl StrictType {
+    /// The STRICT column type named `type_name`, which may be quoted as a
+    /// whole like `"INT"`. None for a name a STRICT table refuses, such as
+    /// FLOAT.
+    pub fn named(type_name: &str) -> Option<Self> {
+        let name = crate::util::strip_type_name_quotes(type_name).unwrap_or(type_name);
+        turso_macros::match_ignore_ascii_case!(match name.as_bytes() {
+            b"INTEGER" | b"INT" => Some(Self::Stores(StorageClass::Integer)),
+            b"REAL" => Some(Self::Stores(StorageClass::Real)),
+            b"BLOB" => Some(Self::Stores(StorageClass::Blob)),
+            b"TEXT" => Some(Self::Stores(StorageClass::Text)),
+            b"ANY" => Some(Self::Any),
+            _ => None,
+        })
+    }
+
+    /// The type name a STRICT column of this type is declared with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stores(StorageClass::Integer) => "INTEGER",
+            Self::Stores(StorageClass::Real) => "REAL",
+            Self::Stores(StorageClass::Text) => "TEXT",
+            Self::Stores(StorageClass::Blob) => "BLOB",
+            Self::Any => "ANY",
+        }
+    }
+}
+
+/// A storage class other than NULL: the kind of value a STRICT column of
+/// type INTEGER, REAL, TEXT or BLOB holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StorageClass {
+    Integer,
+    Real,
+    Text,
+    Blob,
+}
+
+impl StorageClass {
+    pub fn value_type(self) -> ValueType {
+        match self {
+            Self::Integer => ValueType::Integer,
+            Self::Real => ValueType::Float,
+            Self::Text => ValueType::Text,
+            Self::Blob => ValueType::Blob,
+        }
+    }
+
+    /// The affinity of a column of this type: what turns '5' into 5 for
+    /// INTEGER and 5 into 5.0 for REAL.
+    pub fn affinity(self) -> crate::vdbe::affinity::Affinity {
+        use crate::vdbe::affinity::Affinity;
+        match self {
+            Self::Integer => Affinity::Integer,
+            Self::Real => Affinity::Real,
+            Self::Text => Affinity::Text,
+            Self::Blob => Affinity::Blob,
+        }
+    }
 }
 
 impl Display for ValueType {
@@ -64,9 +145,28 @@ impl Display for ValueType {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TextSubtype {
-    Text,
+    Text = 0,
     #[cfg(feature = "json")]
-    Json,
+    Json = 74,
+}
+
+impl From<TextSubtype> for i64 {
+    fn from(subtype: TextSubtype) -> Self {
+        subtype as Self
+    }
+}
+
+impl TryFrom<i64> for TextSubtype {
+    type Error = i64;
+
+    fn try_from(value: i64) -> std::result::Result<Self, Self::Error> {
+        match value {
+            value if value == i64::from(Self::Text) => Ok(Self::Text),
+            #[cfg(feature = "json")]
+            value if value == i64::from(Self::Json) => Ok(Self::Json),
+            _ => Err(value),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +199,32 @@ impl Text {
 
     pub fn as_str(&self) -> &str {
         &self.value
+    }
+
+    /// Replaces the text with `lhs` followed by `rhs`, in the same buffer
+    /// when the buffer is large enough. The subtype becomes TEXT, as for
+    /// [Text::new]. An allocation failure leaves the text as it was.
+    pub(crate) fn replace_with_concat(&mut self, lhs: &str, rhs: &str) -> Result<()> {
+        let needed = lhs.len() + rhs.len();
+        match &mut self.value {
+            Cow::Owned(string) => {
+                if string.capacity() < needed {
+                    string.try_reserve(needed - string.len())?;
+                }
+                string.clear();
+                string.push_str(lhs);
+                string.push_str(rhs);
+            }
+            Cow::Borrowed(_) => {
+                let mut string = String::new();
+                string.try_reserve(needed)?;
+                string.push_str(lhs);
+                string.push_str(rhs);
+                self.value = Cow::Owned(string);
+            }
+        }
+        self.subtype = TextSubtype::Text;
+        Ok(())
     }
 }
 
@@ -344,7 +470,12 @@ impl<T: AnyText> Extendable<T> for Text {
                         s.as_mut_vec().set_len(needed);
                     }
                 } else {
-                    other_str.clone_into(s);
+                    // Growing the old buffer copies its bytes, which this
+                    // write replaces, so copy into a new buffer instead.
+                    // The capacity is the one that growing gives.
+                    let mut text = String::with_capacity(needed.max(s.capacity() * 2));
+                    text.push_str(other_str);
+                    *s = text;
                 }
             }
             Cow::Borrowed(_) => {
@@ -373,10 +504,14 @@ impl<T: AnyBlob> Extendable<T> for ValueBlob {
                 self.set_len(needed);
             }
         } else {
-            // Reserve before mutation so an allocation failure leaves the old value intact.
-            self.try_reserve(needed - self.len())?;
-            self.clear();
-            self.extend_from_slice(other_slice);
+            // Growing the old buffer copies its bytes, which this write
+            // replaces, so copy into a new buffer instead. The capacity is
+            // the one that growing gives. An allocation failure leaves the
+            // old value intact.
+            let mut blob = <ValueBlob as TursoAllocExt>::new();
+            blob.try_reserve(needed.max(self.capacity() * 2))?;
+            blob.extend_from_slice(other_slice);
+            *self = blob;
         }
         Ok(())
     }
@@ -464,7 +599,7 @@ impl From<Text> for String {
 pub type ValueBlob = crate::alloc::Vec<u8>;
 
 #[inline]
-pub(crate) fn value_blob_from_slice(
+pub fn value_blob_from_slice(
     bytes: &[u8],
 ) -> std::result::Result<ValueBlob, crate::alloc::TryReserveError> {
     bytes.try_to_vec()
@@ -672,12 +807,38 @@ impl<V: AsValueRef> AsValueRef for &V {
     }
 }
 
-impl Value {
-    pub const fn from_f64(f: f64) -> Self {
-        match NonNan::new(f) {
-            Some(nn) => Self::Numeric(Numeric::Float(nn)),
-            None => Self::Null,
+/// What a SQL dialect does with a floating-point NaN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NanPolicy {
+    Null,
+    Preserve,
+}
+
+impl NanPolicy {
+    pub(crate) fn for_dialect(dialect: &dyn crate::Dialect) -> Self {
+        if dialect.nan_is_a_value() {
+            Self::Preserve
+        } else {
+            Self::Null
         }
+    }
+
+    #[inline]
+    pub(crate) fn normalize(self, value: &mut Value) {
+        if self == Self::Null && value.is_nan() {
+            *value = Value::Null;
+        }
+    }
+}
+
+impl Value {
+    /// Constructs a REAL without applying SQL dialect rules.
+    pub const fn from_f64(f: f64) -> Self {
+        Self::Numeric(Numeric::Float(Double::new(f)))
+    }
+
+    pub fn is_nan(&self) -> bool {
+        matches!(self, Self::Numeric(Numeric::Float(f)) if f.is_nan())
     }
 
     pub const fn from_i64(i: i64) -> Self {
@@ -796,10 +957,7 @@ impl Value {
                     _ => unreachable!(),
                 }
             }
-            Value::Numeric(Numeric::Float(f)) => {
-                let fval: f64 = (*f).into();
-                out.extend_from_slice(&fval.to_be_bytes());
-            }
+            Value::Numeric(Numeric::Float(f)) => out.extend_from_slice(&f.to_record_bytes()),
             Value::Text(t) => out.extend_from_slice(t.value.as_bytes()),
             Value::Blob(b) => out.extend_from_slice(b),
         };
@@ -817,7 +975,19 @@ impl Value {
         match self {
             Value::Null => None,
             Value::Text(text) => Some(Cow::Borrowed(text.as_str())),
-            other => Some(Cow::Owned(other.to_string())),
+            other => Some(Cow::Owned(other.non_text_to_string())),
+        }
+    }
+
+    /// The same text as `to_string()`, for a value that is not TEXT. A
+    /// number does not go through the formatting machinery. Out of line, so
+    /// that `cast_text_ref` stays small enough to inline.
+    #[inline(never)]
+    fn non_text_to_string(&self) -> String {
+        match self {
+            Value::Numeric(Numeric::Integer(i)) => IntegerText::new(*i).as_str().to_owned(),
+            Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)),
+            other => other.to_string(),
         }
     }
 }
@@ -847,7 +1017,7 @@ impl Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Null => write!(f, ""),
-            Self::Numeric(Numeric::Integer(i)) => write!(f, "{i}"),
+            Self::Numeric(Numeric::Integer(i)) => f.write_str(IntegerText::new(*i).as_str()),
             Self::Numeric(Numeric::Float(fl)) => f.write_str(&format_float(f64::from(*fl))),
             Self::Text(s) => write!(f, "{}", s.as_str()),
             Self::Blob(b) => write!(f, "{}", String::from_utf8_lossy(b)),
@@ -866,7 +1036,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn from_ffi_ref(v: &ExtValue) -> Result<Self> {
+    pub fn from_ffi_ref(v: &ExtValue) -> Result<Self> {
         match v.value_type() {
             ExtValueType::Null => Ok(Value::Null),
             ExtValueType::Integer => {
@@ -1055,36 +1225,16 @@ impl Default for SumAggState {
 /// Aggregate context for accumulating values during GROUP BY.
 /// Built-in aggregates use a flat payload representation for efficiency and
 /// to share code between register-based and hash-based aggregation (future enhancement).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum AggContext {
-    /// Built-in aggregates store state as a flat Vec<Value> payload.
+    /// Built-in aggregates store state as a flat `Vec<Value>` payload.
     /// The layout depends on the aggregate function (see init_agg_payload).
     Builtin(Vec<Value>),
     /// External (extension) aggregates need FFI state that can't be serialized.
-    External(ExternalAggState),
-}
-
-impl TryClone for AggContext {
-    type Error = TryReserveError;
-
-    /// Fallible clone: the builtin payload's Vec and each contained Text/Blob
-    /// go through fallible reservation. External state holds only FFI
-    /// pointers and copies without allocating.
-    #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::CloneFrom)]
-    fn try_clone(&self) -> Result<Self, Self::Error> {
-        match self {
-            Self::Builtin(payload) => {
-                let mut values = Vec::try_with_capacity_ext(payload.len())?;
-                for value in payload {
-                    let mut copy = Value::Null;
-                    copy.try_clone_from(value)?;
-                    values.push(copy);
-                }
-                Ok(Self::Builtin(values))
-            }
-            Self::External(_) => Ok(self.clone()),
-        }
-    }
+    /// Boxed because `ExternalAggState` is 56 bytes and rare; keeping it inline
+    /// would inflate every `Register` in the register file.
+    External(Box<ExternalAggState>),
+    Native(crate::native_ext::AggregateState),
 }
 
 impl AggContext {
@@ -1111,7 +1261,9 @@ impl AggContext {
     pub fn payload_mut(&mut self) -> &mut [Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) => panic!("payload_mut() called on External aggregate"),
+            Self::External(_) | Self::Native(_) => {
+                panic!("payload_mut() called on extension aggregate")
+            }
         }
     }
 
@@ -1120,7 +1272,9 @@ impl AggContext {
     pub fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) => panic!("payload_vec_mut() called on External aggregate"),
+            Self::External(_) | Self::Native(_) => {
+                panic!("payload_vec_mut() called on extension aggregate")
+            }
         }
     }
 
@@ -1128,7 +1282,9 @@ impl AggContext {
     pub fn payload(&self) -> &[Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) => panic!("payload() called on External aggregate"),
+            Self::External(_) | Self::Native(_) => {
+                panic!("payload() called on extension aggregate")
+            }
         }
     }
 }
@@ -1252,7 +1408,7 @@ impl std::ops::AddAssign<f64> for Value {
     fn add_assign(&mut self, rhs: f64) {
         let sum = (|| {
             let lhs_num = Numeric::from_value(&self)?;
-            let rhs_num = NonNan::new(rhs).map(Numeric::Float)?;
+            let rhs_num = Double::non_nan(rhs).map(Numeric::Float)?;
             lhs_num.checked_add(rhs_num)
         })();
 
@@ -1321,6 +1477,7 @@ impl<'a> TryFrom<ValueRef<'a>> for &'a str {
 
 mod immutable_record {
     use super::*;
+    use smallvec::SmallVec;
 
     /// This struct serves the purpose of not allocating multiple vectors of bytes if not needed.
     /// A value in a record that has already been serialized can stay serialized and what this struct offsers
@@ -1447,54 +1604,27 @@ mod immutable_record {
         write_varint(out, value)
     }
 
-    /// Writes the bytes of `value` for `serial_type` at the start of `out`
-    /// and returns how many it wrote.
+    /// Appends the bytes of `value` for `serial_type` to `out`.
     #[inline(always)]
-    fn write_value(out: &mut [u8], value: ValueRef<'_>, serial_type: SerialType) -> usize {
-        let bytes: &[u8] = match value {
-            ValueRef::Null => return 0,
-            ValueRef::Numeric(Numeric::Integer(i)) => {
-                return match serial_type.kind() {
-                    SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => 0,
-                    SerialTypeKind::I8 => {
-                        out[0] = i as u8;
-                        1
-                    }
-                    SerialTypeKind::I16 => {
-                        out[..2].copy_from_slice(&(i as i16).to_be_bytes());
-                        2
-                    }
-                    // Without the most significant byte.
-                    SerialTypeKind::I24 => {
-                        out[..3].copy_from_slice(&(i as i32).to_be_bytes()[1..]);
-                        3
-                    }
-                    SerialTypeKind::I32 => {
-                        out[..4].copy_from_slice(&(i as i32).to_be_bytes());
-                        4
-                    }
-                    // Without the two most significant bytes.
-                    SerialTypeKind::I48 => {
-                        out[..6].copy_from_slice(&i.to_be_bytes()[2..]);
-                        6
-                    }
-                    SerialTypeKind::I64 => {
-                        out[..8].copy_from_slice(&i.to_be_bytes());
-                        8
-                    }
-                    other => panic!("Serial type is not an integer: {other:?}"),
-                };
-            }
-            ValueRef::Numeric(Numeric::Float(f)) => {
-                let fval: f64 = f.into();
-                out[..8].copy_from_slice(&fval.to_be_bytes());
-                return 8;
-            }
-            ValueRef::Text(t) => t.value.as_bytes(),
-            ValueRef::Blob(b) => b,
-        };
-        out[..bytes.len()].copy_from_slice(bytes);
-        bytes.len()
+    fn append_value(out: &mut ValueBlob, value: ValueRef<'_>, serial_type: SerialType) {
+        match value {
+            ValueRef::Null => {}
+            ValueRef::Numeric(Numeric::Integer(i)) => match serial_type.kind() {
+                SerialTypeKind::ConstInt0 | SerialTypeKind::ConstInt1 => {}
+                SerialTypeKind::I8 => out.push(i as u8),
+                SerialTypeKind::I16 => out.extend_from_slice(&(i as i16).to_be_bytes()),
+                // Without the most significant byte.
+                SerialTypeKind::I24 => out.extend_from_slice(&(i as i32).to_be_bytes()[1..]),
+                SerialTypeKind::I32 => out.extend_from_slice(&(i as i32).to_be_bytes()),
+                // Without the two most significant bytes.
+                SerialTypeKind::I48 => out.extend_from_slice(&i.to_be_bytes()[2..]),
+                SerialTypeKind::I64 => out.extend_from_slice(&i.to_be_bytes()),
+                other => panic!("Serial type is not an integer: {other:?}"),
+            },
+            ValueRef::Numeric(Numeric::Float(f)) => out.extend_from_slice(&f.to_record_bytes()),
+            ValueRef::Text(t) => out.extend_from_slice(t.value.as_bytes()),
+            ValueRef::Blob(b) => out.extend_from_slice(b),
+        }
     }
 
     #[inline(always)]
@@ -1507,6 +1637,11 @@ mod immutable_record {
         let values = iter.try_collect::<Result<_>>()??;
         Ok(values)
     }
+
+    /// The values of a record, decoded by `get_values_inline`. A record with at
+    /// most 8 values keeps them in place, without a heap allocation. A larger
+    /// inline capacity makes each move of the vector a larger copy.
+    pub type InlineValues<'a> = SmallVec<[ValueRef<'a>; 8]>;
 
     fn values_range(payload: &[u8], range: std::ops::Range<usize>) -> Result<Vec<ValueRef<'_>>> {
         let mut iter = iter(payload)?;
@@ -1689,6 +1824,10 @@ mod immutable_record {
         pub fn alloc() -> Self {
             Self(crate::alloc::vec![])
         }
+
+        pub fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
     }
 
     impl ImmutableRecord {
@@ -1788,6 +1927,20 @@ mod immutable_record {
 
         pub fn get_values(&self) -> Result<Vec<ValueRef<'_>>> {
             values(self.get_payload())
+        }
+
+        /// Decodes all values, like `get_values`, without a heap allocation for
+        /// a record with at most 8 values.
+        #[inline]
+        pub fn get_values_inline(&self) -> Result<InlineValues<'_>> {
+            let mut values = InlineValues::new();
+            for value in iter(self.get_payload())? {
+                let value = value?;
+                // A failed allocation for a longer record is an error, as in `values`.
+                values.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                values.push(value);
+            }
+            Ok(values)
         }
 
         pub fn get_two_values(
@@ -1925,22 +2078,27 @@ mod immutable_record {
 
             let header_size = Record::calc_header_size(size_header);
             let total_size = header_size + size_values;
+            if total_size > Value::MAX_BLOB_LENGTH as usize {
+                return Err(LimboError::TooBig);
+            }
             buf.try_reserve_exact(total_size)?;
-            buf.resize(total_size, 0);
+            // Only the header is zeroed before the writing pass. The values
+            // are appended after it, so the bytes of a large text or blob are
+            // written once.
+            buf.resize(header_size, 0);
 
             // Writing pass: each serial type goes into the header and each
             // value after it, the varints straight into their place.
             let mut header_pos = write_short_varint(&mut buf[..header_size], header_size as u64);
-            let mut value_pos = header_size;
             for value in values {
                 let value = value.as_value_ref();
                 let serial_type = SerialType::from(value);
                 header_pos +=
                     write_short_varint(&mut buf[header_pos..header_size], serial_type.into());
-                value_pos += write_value(&mut buf[value_pos..], value, serial_type);
+                append_value(&mut buf, value, serial_type);
             }
             crate::turso_assert!(
-                header_pos == header_size && value_pos == total_size,
+                header_pos == header_size && buf.len() == total_size,
                 "record sizing pass and writing pass disagree"
             );
             Ok(Self {
@@ -1977,7 +2135,9 @@ mod immutable_record {
             &self.payload
         }
 
-        #[inline]
+        // The sorter and the MVCC cursors call this once per row. The
+        // compiler inlines it into Sorter::next only in some builds.
+        #[inline(always)]
         #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::RecordCopy)]
         pub fn start_serialization(&mut self, payload: &[u8]) -> Result<()> {
             let blob = self.as_blob_mut();
@@ -1989,6 +2149,13 @@ mod immutable_record {
         #[inline]
         pub fn invalidate(&mut self) {
             self.as_blob_mut().clear();
+        }
+
+        /// Makes `payload` the bytes of the record. The record takes the
+        /// buffer, so the bytes are not copied.
+        #[inline]
+        pub fn set_payload(&mut self, payload: ValueBlob) {
+            *self.as_blob_mut() = payload;
         }
 
         #[inline]
@@ -2045,7 +2212,7 @@ mod immutable_record {
     }
 }
 
-pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, RecordBuf};
+pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Record {
@@ -2165,6 +2332,41 @@ impl<'a> ValueIterator<'a> {
     #[inline(always)]
     pub fn set_data_section(&self, data: &'a [u8]) {
         self.data_section.set(data);
+    }
+
+    /// The next value and its number of data bytes, if the value is an
+    /// integer and all of its bytes are in the record. Else None, also for a
+    /// corrupt record: [Iterator::next] then gives the error. The iterator
+    /// does not move. [Self::skip_value] moves it past the integer.
+    #[inline(always)]
+    pub fn peek_integer(&self) -> Option<(i64, usize)> {
+        let &serial_type = self.header_section.get().first()?;
+        try_read_integer(self.data_section.get(), serial_type)
+    }
+
+    /// The next value, its number of serial type bytes and its number of
+    /// data bytes, if the value is a TEXT whose bytes are all in the record
+    /// and are valid UTF-8. Else None, also for a corrupt record:
+    /// [Iterator::next] then gives the error. The iterator does not move.
+    #[inline(always)]
+    pub fn peek_text(&self) -> Option<(&'a str, usize, usize)> {
+        let (serial_type, header_len) = read_varint(self.header_section.get()).ok()?;
+        if serial_type < 13 || serial_type % 2 == 0 {
+            return None;
+        }
+        let size = usize::try_from((serial_type - 13) / 2).ok()?;
+        let text = validate_utf8(self.data_section.get().get(..size)?)?;
+        Some((text, header_len, size))
+    }
+
+    /// Moves the iterator past a value that [Self::peek_integer] or
+    /// [Self::peek_text] gave, which has `header_len` serial type bytes and
+    /// `data_len` data bytes.
+    #[inline(always)]
+    pub fn skip_value(&self, header_len: usize, data_len: usize) {
+        self.header_section
+            .set(&self.header_section.get()[header_len..]);
+        self.data_section.set(&self.data_section.get()[data_len..]);
     }
 }
 
@@ -2352,9 +2554,15 @@ impl<'a> Clone for ValueIterator<'a> {
 }
 
 impl<'a> ValueRef<'a> {
-    pub fn from_f64(f: f64) -> Self {
-        match NonNan::new(f) {
-            Some(nn) => Self::Numeric(Numeric::Float(nn)),
+    /// Constructs a REAL without applying SQL dialect rules.
+    pub const fn from_f64(f: f64) -> Self {
+        Self::Numeric(Numeric::Float(Double::new(f)))
+    }
+
+    /// Reads the 8 bytes of a REAL in a record.
+    pub const fn from_record_real(bytes: [u8; 8]) -> Self {
+        match Double::from_record_bytes(bytes) {
+            Some(real) => Self::Numeric(Numeric::Float(real)),
             None => Self::Null,
         }
     }
@@ -2508,11 +2716,11 @@ impl<'a> Ord for ValueRef<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInfo {
     pub sort_order: SortOrder,
     pub collation: CollationSeq,
-    pub nulls_order: Option<turso_parser::ast::NullsOrder>,
+    pub nulls_order: Option<crate::ast::NullsOrder>,
 }
 
 #[cfg(not(nightly))]
@@ -2629,12 +2837,12 @@ impl IndexInfo {
             .iter()
             .map(|c| KeyInfo {
                 sort_order: c.order,
-                collation: c.collation.unwrap_or_default(),
+                collation: c.collation.clone(),
                 nulls_order: c.nulls_order,
             })
             .chain(has_rowid.then_some(KeyInfo {
                 sort_order: SortOrder::Asc,
-                collation: CollationSeq::Binary,
+                collation: CollationSeq::BINARY,
                 nulls_order: None,
             }));
         Self::new_in(
@@ -2702,7 +2910,7 @@ where
             Some(v) => v,
             None => break,
         };
-        let cmp = cmp_in_column(&l?.as_value_ref(), &r?.as_value_ref(), col_info);
+        let cmp = try_cmp_in_column(&l?.as_value_ref(), &r?.as_value_ref(), col_info)?;
         if !cmp.is_eq() {
             return Ok(cmp);
         }
@@ -2710,22 +2918,15 @@ where
     Ok(std::cmp::Ordering::Equal)
 }
 
-/// Treats `NULL` as equal to itself and smaller than other values.
-pub fn compare_immutable_single<V1, V2>(l: V1, r: V2, collation: CollationSeq) -> std::cmp::Ordering
-where
-    V1: AsValueRef,
-    V2: AsValueRef,
-{
-    let l = l.as_value_ref();
-    let r = r.as_value_ref();
-    match (l, r) {
-        (ValueRef::Text(left), ValueRef::Text(right)) => collation.compare_strings(&left, &right),
-        _ => l.cmp(&r),
-    }
+/// [cmp_in_column] that fails for a stored value its type cannot read.
+pub fn try_cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Result<Ordering> {
+    key.collation.check_stored(*a)?;
+    key.collation.check_stored(*b)?;
+    Ok(cmp_in_column(a, b, key))
 }
 
 pub fn cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
-    cmp_with_sort(compare_immutable_single(a, b, key.collation), a, b, key)
+    cmp_with_sort(key.collation.compare(*a, *b), a, b, key)
 }
 
 /// Outputs a modified [Ordering] that takes into account the sort order and the NULLS order.
@@ -2739,8 +2940,8 @@ pub fn cmp_with_sort(cmp: Ordering, a: &ValueRef, b: &ValueRef, key: &KeyInfo) -
                 // NULLS FIRST: keep that natural order regardless of ASC/DESC.
                 // NULLS LAST: reverse it regardless of ASC/DESC.
                 return match nulls_order {
-                    turso_parser::ast::NullsOrder::First => cmp,
-                    turso_parser::ast::NullsOrder::Last => cmp.reverse(),
+                    crate::ast::NullsOrder::First => cmp,
+                    crate::ast::NullsOrder::Last => cmp.reverse(),
                 };
             }
         }
@@ -2790,7 +2991,7 @@ impl RecordCompare {
     ) -> Result<std::cmp::Ordering>
     where
         V: AsValueRef,
-        E: ExactSizeIterator<Item = V>,
+        E: ExactSizeIterator<Item = V> + Clone,
         I: IntoIterator<IntoIter = E, Item = E::Item>,
     {
         let right_values = right_values.into_iter();
@@ -2815,13 +3016,16 @@ where
 {
     if right_values.len() != 0 && index_info.num_cols <= 13 {
         let val = right_values.peek().unwrap();
+        let collation = &index_info.key_info[0].collation;
         match val.as_value_ref() {
-            ValueRef::Numeric(Numeric::Integer(key)) => RecordCompare::Int {
-                rhs_first_value: key,
-            },
-            ValueRef::Text(_) if index_info.key_info[0].collation == CollationSeq::Binary => {
-                RecordCompare::String
+            ValueRef::Numeric(Numeric::Integer(key))
+                if matches!(collation, CollationSeq::Text(_)) =>
+            {
+                RecordCompare::Int {
+                    rhs_first_value: key,
+                }
             }
+            ValueRef::Text(_) if *collation == CollationSeq::BINARY => RecordCompare::String,
             _ => RecordCompare::Generic,
         }
     } else {
@@ -2988,6 +3192,102 @@ fn compare_payload_string<V, I>(
 ) -> Result<std::cmp::Ordering>
 where
     V: AsValueRef,
+    I: ExactSizeIterator<Item = V> + Clone,
+{
+    // A seek on a text key compares a valid TEXT value with BINARY on each
+    // cell that it visits. This case has its own path, without the error
+    // paths of compare_payload_string_slow and the values that they keep.
+    let key_info = &index_info.key_info[0];
+    if key_info.collation == CollationSeq::BINARY {
+        let first = right_unpacked.clone().next();
+        if let Some(ValueRef::Text(rhs_text)) = first.as_ref().map(AsValueRef::as_value_ref) {
+            match compare_first_text_binary(left_packed, rhs_text.as_str().as_bytes()) {
+                None => {}
+                // Equal bytes have equal lengths, so the next field decides.
+                Some(std::cmp::Ordering::Equal) if right_unpacked.len() > 1 => {
+                    return compare_payload_after_first(
+                        left_packed,
+                        right_unpacked,
+                        index_info,
+                        tie_breaker,
+                    );
+                }
+                Some(std::cmp::Ordering::Equal) => return Ok(tie_breaker),
+                Some(comparison) => {
+                    return Ok(match key_info.sort_order {
+                        SortOrder::Asc => comparison,
+                        SortOrder::Desc => comparison.reverse(),
+                    });
+                }
+            }
+        }
+    }
+    compare_payload_string_slow(left_packed, right_unpacked, index_info, tie_breaker)
+}
+
+/// Compares the fields after the first one of `left_packed` and
+/// `right_unpacked`, for a first field that is equal. It is not inlined, so
+/// that [compare_payload_string] keeps a small stack frame.
+#[inline(never)]
+fn compare_payload_after_first<V, I>(
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+    tie_breaker: std::cmp::Ordering,
+) -> Result<std::cmp::Ordering>
+where
+    V: AsValueRef,
+    I: ExactSizeIterator<Item = V>,
+{
+    compare_payload_generic(left_packed, right_unpacked, index_info, 1, tie_breaker)
+}
+
+/// Compares the first column of the record `left_packed` with `rhs` byte by
+/// byte, as the BINARY collation does, when this column is an ASCII TEXT value
+/// that is in the payload. Returns `None` in all other cases, and
+/// [compare_payload_string_slow] then compares the record or returns its error.
+/// Thus this function does not need the code of the full UTF-8 validation and
+/// of the errors, and [compare_payload_string] keeps a small stack frame.
+#[inline(always)]
+fn compare_first_text_binary(left_packed: &[u8], rhs: &[u8]) -> Option<std::cmp::Ordering> {
+    let (header_size, first_serial_type_offset) = read_short_varint(left_packed)?;
+    let (serial_type, _) = read_short_varint(left_packed.get(first_serial_type_offset..)?)?;
+    if serial_type < 13 || serial_type & 1 == 0 {
+        return None;
+    }
+    let start = header_size as usize;
+    let len = ((serial_type - 13) / 2) as usize;
+    let lhs = left_packed.get(start..start + len)?;
+    if !is_ascii(lhs) {
+        return None;
+    }
+    Some(lhs.cmp(rhs))
+}
+
+/// The value and the length of a varint of one or two bytes at the start of
+/// `buf`, as [read_varint] reads it. `None` for a longer varint, and for a
+/// `buf` that is too short.
+#[inline(always)]
+fn read_short_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    match *buf {
+        [b0, ..] if b0 < 0x80 => Some((b0 as u64, 1)),
+        [b0, b1, ..] if b1 < 0x80 => Some(((((b0 & 0x7f) as u64) << 7) | b1 as u64, 2)),
+        _ => None,
+    }
+}
+
+/// [compare_payload_string] for the records that its fast path does not
+/// compare: a first column that is equal to the key or is not a valid TEXT
+/// value, a key that is not TEXT, and the collations other than BINARY.
+#[inline(never)]
+fn compare_payload_string_slow<V, I>(
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+    tie_breaker: std::cmp::Ordering,
+) -> Result<std::cmp::Ordering>
+where
+    V: AsValueRef,
     I: ExactSizeIterator<Item = V>,
 {
     if left_packed.len() < 2 {
@@ -3030,8 +3330,8 @@ where
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
     };
 
-    let collation = index_info.key_info[0].collation;
-    let comparison = collation.compare_strings(&lhs_text, &rhs_text);
+    let collation = &index_info.key_info[0].collation;
+    let comparison = collation.compare(ValueRef::Text(lhs_text), ValueRef::Text(rhs_text));
 
     let final_comparison = match index_info.key_info[0].sort_order {
         SortOrder::Asc => comparison,
@@ -3160,12 +3460,9 @@ where
         };
 
         let key_info = &index_info.key_info[field_idx];
-        let comparison = match (&lhs_value, rhs_value) {
-            (ValueRef::Text(lhs_text), ValueRef::Text(rhs_text)) => {
-                key_info.collation.compare_strings(lhs_text, rhs_text)
-            }
-            _ => lhs_value.cmp(rhs_value),
-        };
+        key_info.collation.check_stored(lhs_value)?;
+        key_info.collation.check_stored(*rhs_value)?;
+        let comparison = key_info.collation.compare(lhs_value, *rhs_value);
 
         let final_comparison = cmp_with_sort(comparison, &lhs_value, rhs_value, key_info);
 
@@ -3191,7 +3488,7 @@ const I48_LOW: i64 = -140737488355328;
 const I48_HIGH: i64 = 140737488355327;
 
 /// Sqlite Serial Types
-/// https://www.sqlite.org/fileformat.html#record_format
+/// <https://www.sqlite.org/fileformat.html#record_format>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct SerialType(u64);
@@ -3461,9 +3758,7 @@ impl Record {
                         }
                     }
                 }
-                Value::Numeric(Numeric::Float(f)) => {
-                    buf.extend_from_slice(&f64::from(*f).to_be_bytes())
-                }
+                Value::Numeric(Numeric::Float(f)) => buf.extend_from_slice(&f.to_record_bytes()),
                 Value::Text(t) => buf.extend_from_slice(t.value.as_bytes()),
                 Value::Blob(b) => buf.extend_from_slice(b),
             };
@@ -3488,10 +3783,11 @@ pub enum Cursor {
     Pseudo(Box<PseudoCursor>),
     Sorter(Box<Sorter>),
     Virtual(VirtualTableCursor),
-    MaterializedView(Box<crate::incremental::cursor::MaterializedViewCursor>),
     /// Permanently-null placeholder installed by `NullRow` on a
     /// never-opened cursor slot; all reads yield NULL.
     NullRow,
+    /// In-memory cursor over a transaction's captured materialized-view delta.
+    Delta(Box<crate::incremental::vdbe_maintenance::DeltaCursor>),
 }
 
 impl Debug for Cursor {
@@ -3503,8 +3799,8 @@ impl Debug for Cursor {
             Self::Pseudo(..) => f.debug_tuple("Pseudo").finish(),
             Self::Sorter(..) => f.debug_tuple("Sorter").finish(),
             Self::Virtual(..) => f.debug_tuple("Virtual").finish(),
-            Self::MaterializedView(..) => f.debug_tuple("MaterializedView").finish(),
             Self::NullRow => f.debug_tuple("NullRow").finish(),
+            Self::Delta(..) => f.debug_tuple("Delta").finish(),
         }
     }
 }
@@ -3531,10 +3827,18 @@ impl Cursor {
         Self::Sorter(Box::new(cursor))
     }
 
-    pub fn new_materialized_view(
-        cursor: crate::incremental::cursor::MaterializedViewCursor,
-    ) -> Self {
-        Self::MaterializedView(Box::new(cursor))
+    pub fn new_delta(cursor: crate::incremental::vdbe_maintenance::DeltaCursor) -> Self {
+        Self::Delta(Box::new(cursor))
+    }
+
+    pub fn as_delta_mut(&mut self) -> &mut crate::incremental::vdbe_maintenance::DeltaCursor {
+        match self {
+            Self::Delta(cursor) => cursor,
+            _ => {
+                mark_unlikely();
+                panic!("Cursor is not a delta cursor");
+            }
+        }
     }
 
     pub fn as_btree_mut(&mut self) -> &mut dyn CursorTrait {
@@ -3544,6 +3848,29 @@ impl Cursor {
             _ => {
                 mark_unlikely();
                 panic!("Cursor is not a btree cursor");
+            }
+        }
+    }
+
+    /// The record of the index entry that the cursor points to, and the index
+    /// info, as `as_index_cursor_mut` and `record_payload` give them. A b-tree
+    /// cursor gets a direct call, so the fast path of its `record_payload` is
+    /// inlined, without a call through `dyn CursorTrait`.
+    #[inline(always)]
+    pub fn index_record_payload(&mut self) -> (IOResultOr<Option<&[u8]>>, &IndexInfo) {
+        match self {
+            Self::BTree(cursor, Some(index_info)) => {
+                crate::turso_debug_assert!(
+                    cursor
+                        .index_info()
+                        .is_some_and(|own| Arc::ptr_eq(own, index_info)),
+                    "the cursor's index info is not the one stored beside it"
+                );
+                (cursor.record_payload(), index_info)
+            }
+            cursor => {
+                let (cursor, index_info) = cursor.as_index_cursor_mut();
+                (cursor.record_payload(), index_info)
             }
         }
     }
@@ -3601,18 +3928,6 @@ impl Cursor {
         }
     }
 
-    pub fn as_materialized_view_mut(
-        &mut self,
-    ) -> &mut crate::incremental::cursor::MaterializedViewCursor {
-        match self {
-            Self::MaterializedView(cursor) => cursor,
-            _ => {
-                mark_unlikely();
-                panic!("Cursor is not a materialized view cursor");
-            }
-        }
-    }
-
     pub fn as_index_method_mut(&mut self) -> &mut dyn IndexMethodCursor {
         match self {
             Self::IndexMethod(cursor) => cursor.as_mut(),
@@ -3645,6 +3960,17 @@ impl Cursor {
                 mark_unlikely();
                 panic!("set_null_flag on unexpected cursor type");
             }
+        }
+    }
+
+    /// Whether the cursor is on a synthetic null row. See [Insn::NullRow]
+    pub fn get_null_flag(&self) -> bool {
+        match self {
+            Self::BTree(cursor, ..) => cursor.get_null_flag(),
+            Self::Dyn(cursor, ..) => cursor.get_null_flag(),
+            Self::Virtual(cursor) => cursor.get_null_flag(),
+            Self::NullRow => true,
+            Self::IndexMethod(_) | Self::Pseudo(_) | Self::Sorter(_) | Self::Delta(_) => false,
         }
     }
 }
@@ -3754,7 +4080,7 @@ impl<T> IOResult<T> {
     }
 }
 
-/// Evaluate a IOResultOr<T>, if IO return IO.
+/// Evaluate a [`IOResultOr<T>`], if IO return IO.
 #[macro_export]
 macro_rules! return_if_io {
     ($expr:expr) => {
@@ -3797,7 +4123,7 @@ pub enum SeekResult {
     /// In this case Seek can position cursor to the leaf page boundaries (before the start, after the end)
     /// (e.g. if leaf page holds rows with keys from range [1..10], key 10 is absent and [SeekOp] is >= 10)
     ///
-    /// turso-db has this extra [SeekResult] in order to make [BTreeCursor::seek] method to position cursor at
+    /// turso-db has this extra [SeekResult] in order to make `BTreeCursor::seek` method to position cursor at
     /// the leaf of potential insertion, but also communicate to caller the fact that current cursor position
     /// doesn't hold a matching entry
     /// (necessary for Seek{XX} VM op-codes, so these op-codes will try to advance cursor in order to move it to matching entry)
@@ -3920,6 +4246,22 @@ mod tests {
     use crate::alloc::vec;
     use crate::translate::collate::CollationSeq;
     use asserting::prelude::*;
+
+    #[test]
+    fn text_subtype_integer_conversion() {
+        assert_eq!(i64::from(TextSubtype::Text), 0);
+        assert_eq!(TextSubtype::try_from(0_i64), Ok(TextSubtype::Text));
+        #[cfg(feature = "json")]
+        {
+            assert_eq!(i64::from(TextSubtype::Json), 74);
+            assert_eq!(TextSubtype::try_from(74_i64), Ok(TextSubtype::Json));
+        }
+        #[cfg(not(feature = "json"))]
+        assert_eq!(TextSubtype::try_from(74_i64), Err(74));
+        for value in [-1, 1, 73, 75, 256, i64::MAX] {
+            assert_eq!(TextSubtype::try_from(value), Err(value));
+        }
+    }
 
     #[test]
     fn is_ascii_checks_every_byte_of_every_length() {
@@ -4179,6 +4521,34 @@ mod tests {
         let _ = iter.next();
     }
 
+    #[test]
+    fn get_values_inline_matches_get_values() {
+        for count in 0..20usize {
+            let values: Vec<Value> = (0..count)
+                .map(|i| match i % 3 {
+                    0 => Value::from_i64(i as i64),
+                    1 => Value::build_text(format!("text-{i}")),
+                    _ => Value::Null,
+                })
+                .try_collect()
+                .unwrap();
+            let record = create_record(values);
+            let record_ref = ImmutableRecordRef::from_bin_record(record.get_payload());
+            let inline = record_ref.get_values_inline().unwrap();
+            assert_eq!(
+                inline.as_slice(),
+                record_ref.get_values().unwrap().as_slice()
+            );
+            assert_eq!(inline.spilled(), count > 8);
+        }
+        // The header says that the second value is a TEXT of 10 bytes, but
+        // the payload ends after 2 of them.
+        let corrupt = [3u8, 1, 33, 7, b'a', b'b'];
+        let record_ref = ImmutableRecordRef::from_bin_record(&corrupt);
+        assert!(record_ref.get_values().is_err());
+        assert!(record_ref.get_values_inline().is_err());
+    }
+
     pub fn compare_immutable_for_testing(
         l: &[ValueRef],
         r: &[ValueRef],
@@ -4189,14 +4559,9 @@ mod tests {
 
         for i in 0..min_len {
             let column_order = index_key_info[i].sort_order;
-            let collation = index_key_info[i].collation;
+            let collation = &index_key_info[i].collation;
 
-            let cmp = match (&l[i], &r[i]) {
-                (ValueRef::Text(left), ValueRef::Text(right)) => {
-                    collation.compare_strings(left, right)
-                }
-                _ => l[i].partial_cmp(&r[i]).unwrap_or(std::cmp::Ordering::Equal),
-            };
+            let cmp = collation.compare(l[i], r[i]);
 
             if cmp != std::cmp::Ordering::Equal {
                 return match column_order {
@@ -4376,7 +4741,7 @@ mod tests {
         let index_info = create_index_info(
             2,
             vec![SortOrder::Asc, SortOrder::Asc],
-            vec![CollationSeq::Binary; 2],
+            vec![CollationSeq::BINARY; 2],
         );
 
         let test_cases = vec![
@@ -4451,8 +4816,83 @@ mod tests {
         let index_info = create_index_info(
             2,
             vec![SortOrder::Asc, SortOrder::Asc],
-            vec![CollationSeq::Binary; 2],
+            vec![CollationSeq::BINARY; 2],
         );
+        let desc_index_info = create_index_info(
+            2,
+            vec![SortOrder::Desc, SortOrder::Asc],
+            vec![CollationSeq::BINARY; 2],
+        );
+        // A text of 100 bytes has a serial type of two bytes, and a text of
+        // 9000 bytes has a serial type of three bytes.
+        let long = "x".repeat(100);
+        let shorter = "x".repeat(99);
+        let very_long = "y".repeat(9000);
+
+        let other_cases = vec![
+            (
+                vec![Value::Text(Text::new(long))],
+                vec![ValueRef::Text(TextRef::new(&shorter, TextSubtype::Text))],
+                &index_info,
+                "long_strings",
+            ),
+            (
+                vec![Value::Text(Text::new(very_long))],
+                vec![ValueRef::Text(TextRef::new(&shorter, TextSubtype::Text))],
+                &index_info,
+                "very_long_strings",
+            ),
+            (
+                vec![Value::Text(Text::new("h\u{e9}llo"))],
+                vec![ValueRef::Text(TextRef::new("hello", TextSubtype::Text))],
+                &index_info,
+                "non_ascii_strings",
+            ),
+            (
+                vec![Value::Null],
+                vec![ValueRef::Text(TextRef::new("a", TextSubtype::Text))],
+                &index_info,
+                "null_vs_string",
+            ),
+            (
+                vec![Value::from_i64(1)],
+                vec![ValueRef::Text(TextRef::new("a", TextSubtype::Text))],
+                &index_info,
+                "integer_vs_string",
+            ),
+            (
+                vec![Value::Text(Text::new("abc"))],
+                vec![ValueRef::Text(TextRef::new("def", TextSubtype::Text))],
+                &desc_index_info,
+                "desc_less_than_strings",
+            ),
+            (
+                vec![Value::Text(Text::new("xyz")), Value::from_i64(1)],
+                vec![
+                    ValueRef::Text(TextRef::new("abc", TextSubtype::Text)),
+                    ValueRef::from_i64(1),
+                ],
+                &desc_index_info,
+                "desc_greater_than_strings",
+            ),
+            (
+                vec![Value::Text(Text::new("abc")), Value::from_i64(1)],
+                vec![
+                    ValueRef::Text(TextRef::new("abc", TextSubtype::Text)),
+                    ValueRef::from_i64(2),
+                ],
+                &desc_index_info,
+                "desc_equal_strings_integer_different",
+            ),
+        ];
+        for (serialized_values, unpacked_values, index_info, test_name) in other_cases {
+            assert_compare_matches_full_comparison(
+                serialized_values,
+                unpacked_values,
+                index_info,
+                test_name,
+            );
+        }
 
         let test_cases = vec![
             (
@@ -4509,9 +4949,25 @@ mod tests {
         }
     }
 
+    /// A first TEXT value that is not valid UTF-8 makes the string
+    /// comparison fail with a corrupt error.
+    #[test]
+    fn test_string_comparison_rejects_invalid_utf8() {
+        let index_info = create_index_info(1, vec![SortOrder::Asc], vec![CollationSeq::BINARY]);
+        // A header of 2 bytes with one TEXT of 2 bytes (serial type 17).
+        let payload = [2u8, 17, 0xff, 0xfe];
+        let key = [ValueRef::Text(TextRef::new("a", TextSubtype::Text))];
+        assert!(matches!(
+            find_compare(key.iter().peekable(), &index_info),
+            RecordCompare::String
+        ));
+        let result = compare_record(&payload, key.iter(), &index_info, std::cmp::Ordering::Equal);
+        assert!(matches!(result, Err(LimboError::Corrupt(_))), "{result:?}");
+    }
+
     #[test]
     fn test_type_precedence() {
-        let index_info = create_index_info(1, vec![SortOrder::Asc], vec![CollationSeq::Binary]);
+        let index_info = create_index_info(1, vec![SortOrder::Asc], vec![CollationSeq::BINARY]);
 
         // Test SQLite type precedence: NULL < Numbers < Text < Blob
         let test_cases = vec![
@@ -4596,7 +5052,7 @@ mod tests {
         let index_info = create_index_info(
             2,
             vec![SortOrder::Desc, SortOrder::Asc],
-            vec![CollationSeq::Binary; 2],
+            vec![CollationSeq::BINARY; 2],
         );
 
         let test_cases = vec![
@@ -4635,7 +5091,7 @@ mod tests {
     #[test]
     fn test_edge_cases() {
         let index_info =
-            create_index_info(15, vec![SortOrder::Asc; 15], vec![CollationSeq::Binary; 15]);
+            create_index_info(15, vec![SortOrder::Asc; 15], vec![CollationSeq::BINARY; 15]);
 
         let test_cases = vec![
             (
@@ -4691,7 +5147,7 @@ mod tests {
     #[test]
     fn compare_record_preserves_prefix_tie_breakers() {
         let index_info =
-            create_index_info(2, vec![SortOrder::Asc; 2], vec![CollationSeq::Binary; 2]);
+            create_index_info(2, vec![SortOrder::Asc; 2], vec![CollationSeq::BINARY; 2]);
         for first in [Value::from_i64(42), Value::build_text("key"), Value::Null] {
             let serialized = create_record(vec![first.clone(), Value::from_i64(99)]);
             for tie_breaker in [Ordering::Less, Ordering::Equal, Ordering::Greater] {
@@ -4715,7 +5171,7 @@ mod tests {
         let index_info = create_index_info(
             3,
             vec![SortOrder::Asc, SortOrder::Asc, SortOrder::Asc],
-            vec![CollationSeq::Binary; 3],
+            vec![CollationSeq::BINARY; 3],
         );
 
         let serialized = create_record(vec![
@@ -4754,8 +5210,8 @@ mod tests {
 
     #[test]
     fn test_strategy_selection() {
-        let collations_small = vec![CollationSeq::Binary; 3];
-        let collations_large = vec![CollationSeq::Binary; 15];
+        let collations_small = vec![CollationSeq::BINARY; 3];
+        let collations_large = vec![CollationSeq::BINARY; 15];
         let index_info_small = create_index_info(
             3,
             vec![SortOrder::Asc, SortOrder::Asc, SortOrder::Asc],
@@ -4962,6 +5418,31 @@ mod tests {
     }
 
     #[test]
+    fn a_nan_in_a_record_is_read_back_as_a_nan() {
+        let values = [Value::from_f64(-f64::NAN), Value::from_f64(1.5)];
+        let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+        assert!(!record.contains_null().unwrap());
+        let read = record.get_values_owned().unwrap();
+        assert!(read[0].is_nan());
+        assert_eq!(read[1], Value::from_f64(1.5));
+
+        let mut serialized = std::vec::Vec::new();
+        Record::new(vec![Value::from_f64(-f64::NAN), Value::from_f64(1.5)])
+            .serialize(&mut serialized);
+        assert_eq!(serialized, record.get_payload());
+    }
+
+    #[test]
+    fn nan_bits_that_no_record_writer_makes_are_read_as_null() {
+        for bits in [0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0001] {
+            let mut payload = vec![2, 7];
+            payload.extend_from_slice(&bits.to_be_bytes());
+            let record = ImmutableRecordRef::from_bin_record(&payload);
+            assert_eq!(record.get_values_owned().unwrap(), vec![Value::Null]);
+        }
+    }
+
+    #[test]
     fn test_serialize_text() {
         let text = "hello";
         let record = Record::new(vec![Value::Text(Text::new(text))]);
@@ -5052,24 +5533,22 @@ mod tests {
     /// Before the Numeric refactor, ValueRef had separate Float(f64) and Integer(i64)
     /// variants. A raw f64::NAN could be stored in Float, and comparing two NaN floats
     /// via partial_cmp returned None. The .unwrap() in Ord::cmp and
-    /// compare_immutable_single would then panic.
+    /// the single-value compare would then panic.
     ///
-    /// Now Numeric::Float wraps NonNan, which rejects NaN at construction time.
-    /// This makes it impossible to represent NaN in a ValueRef, so partial_cmp
-    /// is total and can never return None for any representable value.
+    /// Now Numeric::Float wraps Double, whose order is total even for NaN, so
+    /// partial_cmp can never return None, including for a value made from NaN.
     #[test]
     fn test_valueref_partial_cmp_no_panic_on_nan() {
-        use crate::numeric::nonnan::NonNan;
+        use crate::numeric::double::Double;
 
-        // NonNan::new rejects NaN — this is the type-level guarantee that
-        // prevents the old panic. No ValueRef::Float(NAN) can be constructed.
-        assert!(NonNan::new(f64::NAN).is_none());
+        assert!(Double::non_nan(f64::NAN).is_none());
 
-        // from_f64(NAN) falls back to Null instead of storing a NaN float.
-        assert_eq!(ValueRef::from_f64(f64::NAN), ValueRef::Null);
+        assert!(
+            matches!(ValueRef::from_f64(f64::NAN), ValueRef::Numeric(Numeric::Float(f)) if f.is_nan())
+        );
 
         // Exercise every representable float edge case through partial_cmp,
-        // Ord::cmp, and compare_immutable_single — none of these can panic now.
+        // Ord::cmp, and CollationSeq::compare — none of these can panic now.
         let values: Vec<ValueRef> = vec![
             ValueRef::Null,
             ValueRef::from_i64(0),
@@ -5085,7 +5564,7 @@ mod tests {
             ValueRef::from_f64(f64::MIN_POSITIVE),
             ValueRef::from_f64(f64::INFINITY),
             ValueRef::from_f64(f64::NEG_INFINITY),
-            ValueRef::from_f64(f64::NAN), // becomes Null
+            ValueRef::from_f64(f64::NAN),
             ValueRef::Text(TextRef::new("hello", TextSubtype::Text)),
             ValueRef::Text(TextRef::new("", TextSubtype::Text)),
             ValueRef::Blob(&[1, 2, 3]),
@@ -5106,10 +5585,10 @@ mod tests {
             }
         }
 
-        // compare_immutable_single is where the unwrap panic originally surfaced.
+        // The single-value compare, now CollationSeq::compare, is where the unwrap panic originally surfaced.
         for a in &values {
             for b in &values {
-                let _ = compare_immutable_single(*a, *b, CollationSeq::Binary);
+                let _ = CollationSeq::BINARY.compare(*a, *b);
             }
         }
 

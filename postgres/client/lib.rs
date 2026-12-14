@@ -2,9 +2,9 @@
 
 //! Minimal synchronous PostgreSQL wire-protocol client.
 //!
-//! This crate exists for Turso's test tooling: the sqltest runner's `pg`
-//! backend and the upstream regression-test runner both drive `tursopg`
-//! (or a real PostgreSQL server) over the simple query protocol. It speaks
+//! This crate exists for Turso's test tooling: the sqltest runner's `tursopg`
+//! and `postgres` backends and the upstream regression-test runner drive
+//! `tursopg` or a real PostgreSQL server over the simple query protocol. It speaks
 //! protocol 3.0 over TCP, handles the startup handshake with optional
 //! cleartext password authentication, and decodes the backend messages the
 //! simple query protocol produces. Values are returned in the text format
@@ -60,6 +60,7 @@ pub struct Column {
 pub enum BackendEvent {
     RowDescription(Vec<Column>),
     DataRow(Vec<Option<String>>),
+    CopyData(Vec<u8>),
     CommandComplete(String),
     EmptyQueryResponse,
     ErrorResponse(ErrorFields),
@@ -187,7 +188,11 @@ impl PgConn {
                 b'Z' => return Ok(conn),
                 b'E' => {
                     let fields = parse_error_fields(&body)?;
-                    return Err(Error::Rejected(error_message(&fields).to_string()));
+                    let code = fields.get(&b'C').map(String::as_str).unwrap_or("?????");
+                    return Err(Error::Rejected(format!(
+                        "{code}: {}",
+                        error_message(&fields)
+                    )));
                 }
                 other => {
                     return Err(Error::Protocol(format!(
@@ -240,6 +245,7 @@ impl PgConn {
         Ok(match tag {
             b'T' => BackendEvent::RowDescription(parse_row_description(&body)?),
             b'D' => BackendEvent::DataRow(parse_data_row(&body)?),
+            b'd' => BackendEvent::CopyData(body),
             b'C' => {
                 let mut r = Reader::new(&body);
                 BackendEvent::CommandComplete(r.cstring()?)
@@ -270,7 +276,8 @@ impl PgConn {
         }
     }
 
-    fn write_message(&mut self, tag: u8, body: &[u8]) -> Result<()> {
+    /// Writes one raw frontend message frame.
+    pub fn write_message(&mut self, tag: u8, body: &[u8]) -> Result<()> {
         self.writer.write_all(&[tag])?;
         self.writer
             .write_all(&((body.len() as u32 + 4).to_be_bytes()))?;

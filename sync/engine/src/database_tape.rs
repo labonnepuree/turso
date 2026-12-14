@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use turso_core::{types::WalFrameInfo, LimboError, StepResult};
+use turso_core::{types::WalFrameInfo, ConnectOpts, LimboError, StepResult};
 
 use crate::{
     database_replay_generator::{DatabaseReplayGenerator, ReplayInfo},
@@ -16,8 +16,9 @@ use crate::{
     wal_session::WalSession,
     Result,
 };
+use turso_core::SessionRole;
 
-/// Simple wrapper over [turso::Database] which extends its intereface with few methods
+/// Simple wrapper over `turso::Database` which extends its intereface with few methods
 /// to collect changes made to the database and apply/revert arbitrary changes to the database
 pub struct DatabaseTape {
     inner: Arc<turso_core::Database>,
@@ -25,6 +26,8 @@ pub struct DatabaseTape {
     pragma_query: String,
     cdc_version: std::sync::RwLock<Option<turso_core::CdcVersion>>,
     disable_auto_checkpoint: bool,
+    encryption_key: Option<turso_core::EncryptionKey>,
+    busy_timeout: std::time::Duration,
 }
 
 const DEFAULT_CDC_TABLE_NAME: &str = "turso_cdc";
@@ -37,6 +40,9 @@ pub struct DatabaseTapeOpts {
     pub cdc_table: Option<String>,
     pub cdc_mode: Option<String>,
     pub disable_auto_checkpoint: bool,
+    /// How long the tape's connections wait for a lock held by another connection before
+    /// they fail with `Busy`.
+    pub busy_timeout: std::time::Duration,
 }
 
 /// Async, coro-threaded counterpart to
@@ -85,9 +91,7 @@ pub(crate) async fn run_stmt_once<'a, Ctx>(
                     "statement was interrupted".to_string(),
                 ))
             }
-            StepResult::Busy => {
-                return Err(Error::DatabaseTapeError("database is busy".to_string()))
-            }
+            StepResult::Busy => return Err(LimboError::Busy.into()),
             StepResult::Row => return Ok(Some(stmt.row().unwrap())),
         }
     }
@@ -119,25 +123,21 @@ pub(crate) async fn exec_stmt<Ctx>(
     coro: &Coro<Ctx>,
     stmt: &mut turso_core::Statement,
 ) -> Result<()> {
-    loop {
-        match stmt.step()? {
-            StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
-                coro.yield_(SyncEngineIoResult::IO).await?;
-            }
-            StepResult::Done => {
-                return Ok(());
-            }
-            StepResult::Interrupt => {
-                return Err(Error::DatabaseTapeError(
-                    "statement was interrupted".to_string(),
-                ))
-            }
-            StepResult::Busy => {
-                return Err(Error::DatabaseTapeError("database is busy".to_string()))
-            }
-            StepResult::Row => panic!("statement should not return any rows"),
-        }
+    if run_stmt_once(coro, stmt).await?.is_some() {
+        panic!("statement should not return any rows");
     }
+    Ok(())
+}
+
+/// Runs `BEGIN IMMEDIATE`, returning control to the caller while it waits for the busy
+/// timeout. `Connection::execute` would block the thread for the whole wait, so an app
+/// on the same thread could not finish the transaction that holds the lock.
+pub(crate) async fn begin_immediate<Ctx>(
+    coro: &Coro<Ctx>,
+    conn: &Arc<turso_core::Connection>,
+) -> Result<()> {
+    let mut stmt = conn.prepare("BEGIN IMMEDIATE")?;
+    exec_stmt(coro, &mut stmt).await
 }
 
 impl DatabaseTape {
@@ -146,6 +146,7 @@ impl DatabaseTape {
             cdc_table: None,
             cdc_mode: None,
             disable_auto_checkpoint: false,
+            busy_timeout: crate::database_sync_engine::DEFAULT_SYNC_BUSY_TIMEOUT,
         };
         Self::new_with_opts(database, opts)
     }
@@ -160,23 +161,41 @@ impl DatabaseTape {
             pragma_query,
             cdc_version: std::sync::RwLock::new(None),
             disable_auto_checkpoint: opts.disable_auto_checkpoint,
+            encryption_key: None,
+            busy_timeout: opts.busy_timeout,
         }
     }
+    pub fn with_encryption_key(mut self, key: Option<turso_core::EncryptionKey>) -> Self {
+        self.encryption_key = key;
+        self
+    }
+    pub(crate) fn mvcc_enabled(&self) -> bool {
+        self.inner.mvcc_enabled()
+    }
+    pub(crate) fn database(&self) -> &Arc<turso_core::Database> {
+        &self.inner
+    }
     pub(crate) fn connect_untracked(&self) -> Result<Arc<turso_core::Connection>> {
-        let connection = self.inner.connect()?;
+        let connection = self.inner.connect(self.connect_options())?;
         if self.disable_auto_checkpoint {
             connection.wal_auto_actions_disable();
         }
+        connection.set_busy_timeout(self.busy_timeout);
         Ok(connection)
     }
     pub async fn connect<Ctx>(&self, coro: &Coro<Ctx>) -> Result<Arc<turso_core::Connection>> {
-        let connection = self.inner.connect()?;
+        let connection = self.inner.connect(self.connect_options())?;
         if self.disable_auto_checkpoint {
             connection.wal_auto_actions_disable();
         }
         tracing::debug!("set '{CDC_PRAGMA_NAME}' for new connection");
+        // The CDC pragma takes a write transaction, so it must wait for other writers
+        // instead of failing a sync operation with "database is busy".
+        connection.set_busy_timeout(self.busy_timeout);
         let mut stmt = connection.prepare(&self.pragma_query)?;
         run_stmt_ignore_rows(coro, &mut stmt).await?;
+        drop(stmt);
+        connection.set_busy_timeout(std::time::Duration::ZERO);
         // Cache CDC version from turso_cdc_version table
         if self.cdc_version.read().unwrap().is_none() {
             let version = Self::read_cdc_version(coro, &connection, &self.cdc_table).await?;
@@ -226,7 +245,7 @@ impl DatabaseTape {
         opts: DatabaseChangesIteratorOpts,
     ) -> Result<DatabaseChangesIterator> {
         tracing::debug!("opening changes iterator with options {:?}", opts);
-        let conn = self.inner.connect()?;
+        let conn = self.inner.connect(self.connect_options())?;
         if self.disable_auto_checkpoint {
             conn.wal_auto_actions_disable();
         }
@@ -251,11 +270,15 @@ impl DatabaseTape {
             max_change_id_exclusive: opts.max_change_id_exclusive,
         })
     }
+    fn connect_options(&self) -> ConnectOpts {
+        ConnectOpts::new(SessionRole::Superuser).with_encryption_key(self.encryption_key.clone())
+    }
+
     /// Start raw WAL edit session which can append or rollback pages directly in the current WAL
     pub async fn start_wal_session<Ctx>(&self, coro: &Coro<Ctx>) -> Result<DatabaseWalSession> {
         let conn = self.connect(coro).await?;
         let mut wal_session = WalSession::new(conn);
-        wal_session.begin()?;
+        wal_session.begin(coro, self.busy_timeout).await?;
         DatabaseWalSession::new(coro, wal_session).await
     }
 
@@ -267,15 +290,8 @@ impl DatabaseTape {
     ) -> Result<DatabaseReplaySession> {
         tracing::debug!("opening replay session");
         let conn = self.connect(coro).await?;
-        conn.execute("BEGIN IMMEDIATE")?;
-        Ok(DatabaseReplaySession {
-            conn: conn.clone(),
-            cached_delete_stmt: HashMap::new(),
-            cached_insert_stmt: HashMap::new(),
-            cached_update_stmt: HashMap::new(),
-            in_txn: true,
-            generator: DatabaseReplayGenerator { conn, opts },
-        })
+        begin_immediate(coro, &conn).await?;
+        Ok(DatabaseReplaySession::new(conn, opts))
     }
 }
 
@@ -603,6 +619,31 @@ async fn replay_stmt<Ctx>(
 }
 
 impl DatabaseReplaySession {
+    /// Starts a replay session on `conn`. The session reproduces a captured
+    /// transaction's complete effect (user writes and trigger writes are both
+    /// captured as plain rows) by replaying each captured row as data, so
+    /// `conn` must not also run its own triggers on top of that — it would
+    /// apply a trigger's effect twice (#10147).
+    ///
+    /// This turns triggers off on `conn` but never turns them back on: every
+    /// caller except one hands this a connection from `connect_untracked`
+    /// that is only ever used for replay and then dropped, so there is
+    /// nothing to restore. The one exception (`phase_conn` in
+    /// `DatabaseSyncEngine::apply_changes_internal`, which keeps using the
+    /// connection after replay) turns triggers back on itself once its
+    /// replay loop is done.
+    pub(crate) fn new(conn: Arc<turso_core::Connection>, opts: DatabaseReplaySessionOpts) -> Self {
+        conn.set_triggers_enabled(false);
+        Self {
+            conn: conn.clone(),
+            cached_delete_stmt: HashMap::new(),
+            cached_insert_stmt: HashMap::new(),
+            cached_update_stmt: HashMap::new(),
+            in_txn: true,
+            generator: DatabaseReplayGenerator { conn, opts },
+        }
+    }
+
     fn clear_cached_statements(&mut self) {
         self.cached_delete_stmt.clear();
         self.cached_insert_stmt.clear();
@@ -618,6 +659,29 @@ impl DatabaseReplaySession {
         };
         format!("DROP {object} IF EXISTS {}", quote_ident(name))
     }
+}
+
+/// Runs `body` with triggers off on `conn`, then turns them back on whether
+/// `body` succeeds or fails. For the one replay connection that keeps being
+/// used after its replay loop ends (`phase_conn` in
+/// `DatabaseSyncEngine::apply_changes_internal`, which reuses an existing
+/// connection to rebase unpushed local changes instead of replaying onto a
+/// fresh one): a captured change's trigger writes are replayed as their own
+/// rows, so `conn` must not also re-fire its own copy of the trigger while
+/// `body` runs (#10147), but it must have triggers back on for whatever runs
+/// after.
+pub(crate) async fn replay_without_triggers<F, Fut, T>(
+    conn: &Arc<turso_core::Connection>,
+    body: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    conn.set_triggers_enabled(false);
+    let result = body().await;
+    conn.set_triggers_enabled(true);
+    result
 }
 
 impl DatabaseReplaySession {
@@ -649,7 +713,7 @@ impl DatabaseReplaySession {
                 match replay {
                     DatabaseSchemaReplay::Create { sql } | DatabaseSchemaReplay::Alter { sql } => {
                         self.generator
-                            .execute_ddl_idempotent(coro, &sql)
+                            .execute_ddl_idempotent(coro, &sql, true)
                             .await
                             .map_err(|err| {
                                 Error::DatabaseTapeError(format!(
@@ -672,7 +736,7 @@ impl DatabaseReplaySession {
                             self.conn.execute(Self::schema_drop_sql(kind, &name))?;
                         }
                         self.generator
-                            .execute_ddl_idempotent(coro, &sql)
+                            .execute_ddl_idempotent(coro, &sql, true)
                             .await
                             .map_err(refresh_error)?;
                     }
@@ -686,7 +750,7 @@ impl DatabaseReplaySession {
             DatabaseTapeOperation::RowChange(change) => {
                 if !self.in_txn {
                     tracing::trace!("replay: start txn for replaying changes");
-                    self.conn.execute("BEGIN IMMEDIATE")?;
+                    begin_immediate(coro, &self.conn).await?;
                     self.in_txn = true;
                 }
                 let table = &change.table_name;
@@ -701,7 +765,7 @@ impl DatabaseReplaySession {
                         )
                     {
                         self.generator
-                            .execute_ddl_idempotent(coro, &replay_info.query)
+                            .execute_ddl_idempotent(coro, &replay_info.query, false)
                             .await?;
                     } else {
                         self.conn.execute(replay_info.query.as_str())?;
@@ -908,18 +972,22 @@ fn quote_ident(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use turso_core::SqliteDialect;
+    use turso_core::{ConnectOpts, SessionRole};
+    use turso_sqlite::SqliteDialect;
 
     use tempfile::NamedTempFile;
 
     use crate::{
         database_tape::{
-            run_stmt_once, DatabaseChangesIteratorOpts, DatabaseReplaySessionOpts, DatabaseTape,
+            replay_without_triggers, run_stmt_once, DatabaseChangesIteratorOpts,
+            DatabaseReplaySessionOpts, DatabaseTape,
         },
+        errors::Error,
         types::{
             Coro, DatabaseSchemaKind, DatabaseSchemaReplay, DatabaseStatementReplay,
             DatabaseTapeOperation, DatabaseTapeRowChange, DatabaseTapeRowChangeType,
         },
+        Result,
     };
 
     #[test]
@@ -951,6 +1019,112 @@ mod tests {
             }
         };
         assert_eq!(rows, vec![] as Vec<Vec<turso_core::Value>>);
+    }
+
+    fn replay_opts() -> DatabaseReplaySessionOpts {
+        DatabaseReplaySessionOpts {
+            use_implicit_rowid: true,
+        }
+    }
+
+    // `DatabaseReplaySession::new` turns triggers off on its connection but never
+    // turns them back on: every caller except the rebase of unpushed local changes
+    // in `DatabaseSyncEngine::apply_changes_internal` hands it a connection that is
+    // only ever used for replay and then dropped, so there is nothing to restore.
+    #[test]
+    pub fn test_database_replay_session_turns_off_triggers_and_does_not_restore_on_drop() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let db_path = temp_file.path().to_str().unwrap();
+
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db =
+            turso_core::Database::open_file(io.clone(), db_path, Arc::new(SqliteDialect)).unwrap();
+        let db = Arc::new(DatabaseTape::new(db));
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db = db.clone();
+            |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let conn = db.connect(&coro).await.unwrap();
+                assert!(conn.triggers_enabled());
+
+                let session = super::DatabaseReplaySession::new(conn.clone(), replay_opts());
+                assert!(!conn.triggers_enabled());
+                drop(session);
+                assert!(!conn.triggers_enabled());
+            }
+        });
+        while let genawaiter::GeneratorState::Yielded(..) = gen.resume_with(Ok(())) {
+            io.step().unwrap();
+        }
+    }
+
+    // `replay_without_triggers` is what the rebase of unpushed local changes uses
+    // to turn triggers back on for `phase_conn`, which (unlike every other replay
+    // connection) keeps being used after its replay loop ends. It must restore
+    // triggers whether the body succeeds or fails.
+    #[test]
+    pub fn test_replay_without_triggers_restores_on_success() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let db_path = temp_file.path().to_str().unwrap();
+
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db =
+            turso_core::Database::open_file(io.clone(), db_path, Arc::new(SqliteDialect)).unwrap();
+        let db = Arc::new(DatabaseTape::new(db));
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db = db.clone();
+            |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let conn = db.connect(&coro).await.unwrap();
+                assert!(conn.triggers_enabled());
+
+                let result: Result<()> = replay_without_triggers(&conn, || async {
+                    assert!(!conn.triggers_enabled());
+                    Ok(())
+                })
+                .await;
+                assert!(result.is_ok());
+                assert!(conn.triggers_enabled());
+            }
+        });
+        while let genawaiter::GeneratorState::Yielded(..) = gen.resume_with(Ok(())) {
+            io.step().unwrap();
+        }
+    }
+
+    #[test]
+    pub fn test_replay_without_triggers_restores_on_error() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let db_path = temp_file.path().to_str().unwrap();
+
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db =
+            turso_core::Database::open_file(io.clone(), db_path, Arc::new(SqliteDialect)).unwrap();
+        let db = Arc::new(DatabaseTape::new(db));
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db = db.clone();
+            |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let conn = db.connect(&coro).await.unwrap();
+                assert!(conn.triggers_enabled());
+
+                let result: Result<()> = replay_without_triggers(&conn, || async {
+                    assert!(!conn.triggers_enabled());
+                    Err(Error::DatabaseSyncEngineError(
+                        "injected failure".to_string(),
+                    ))
+                })
+                .await;
+                assert!(result.is_err());
+                assert!(conn.triggers_enabled());
+            }
+        });
+        while let genawaiter::GeneratorState::Yielded(..) = gen.resume_with(Ok(())) {
+            io.step().unwrap();
+        }
     }
 
     #[test]
@@ -1533,7 +1707,7 @@ mod tests {
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
             turso_core::Database::open_file(io.clone(), db_path1, Arc::new(SqliteDialect)).unwrap();
-        db1.connect()
+        db1.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
             .execute("PRAGMA journal_mode = 'mvcc'")
             .unwrap();
@@ -1621,7 +1795,7 @@ mod tests {
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
             turso_core::Database::open_file(io.clone(), db_path1, Arc::new(SqliteDialect)).unwrap();
-        db1.connect()
+        db1.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
             .execute("PRAGMA journal_mode = 'mvcc'")
             .unwrap();
@@ -1922,6 +2096,364 @@ mod tests {
                 turso_core::Value::Text(turso_core::types::Text::new("b"))
             ]]
         );
+    }
+
+    /// A `DatabaseReplaySession` (what the MVCC logical pull and the rebase of
+    /// unpushed local changes use locally, not the push to a remote server —
+    /// see #10147) replaying onto a database with the same AFTER INSERT
+    /// trigger as the source must not also re-fire its own copy of the
+    /// trigger: the trigger's write was already captured as its own CDC row
+    /// and is replayed directly. Replaying the user's write with triggers off
+    /// leaves exactly one `audit` row, not two.
+    ///
+    /// `audit` has no INTEGER PRIMARY KEY, so a second physical INSERT can
+    /// never be hidden by an `ON CONFLICT(id) DO UPDATE` match the way it
+    /// could with one (see #10149): two writes to `audit` always mean two
+    /// separate rows.
+    #[test]
+    pub fn test_database_tape_replay_session_applies_trigger_write_once_no_audit_pk() {
+        let temp_file1 = NamedTempFile::new().unwrap();
+        let db_path1 = temp_file1.path().to_str().unwrap();
+        let temp_file2 = NamedTempFile::new().unwrap();
+        let db_path2 = temp_file2.path().to_str().unwrap();
+
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db1 =
+            turso_core::Database::open_file(io.clone(), db_path1, Arc::new(SqliteDialect)).unwrap();
+        let db1 = Arc::new(DatabaseTape::new(db1));
+
+        let db2 =
+            turso_core::Database::open_file(io.clone(), db_path2, Arc::new(SqliteDialect)).unwrap();
+        let db2 = Arc::new(DatabaseTape::new(db2));
+
+        let schema = [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, x)",
+            "CREATE TABLE audit(msg)",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             INSERT INTO audit(msg) VALUES ('inserted ' || new.id); END",
+        ];
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db1 = db1.clone();
+            let db2 = db2.clone();
+            |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let conn1 = db1.connect(&coro).await.unwrap();
+                for stmt in schema {
+                    conn1.execute(stmt).unwrap();
+                }
+                conn1.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+
+                // The remote has the exact same schema, including the trigger.
+                let conn2 = db2.connect(&coro).await.unwrap();
+                for stmt in schema {
+                    conn2.execute(stmt).unwrap();
+                }
+
+                {
+                    let opts = DatabaseReplaySessionOpts {
+                        use_implicit_rowid: false,
+                    };
+                    let mut session = db2.start_replay_session(&coro, opts).await.unwrap();
+                    let opts = Default::default();
+                    let mut iterator = db1.iterate_changes(opts).unwrap();
+                    while let Some(operation) = iterator.next(&coro).await.unwrap() {
+                        session.replay(&coro, operation).await.unwrap();
+                    }
+                }
+                let mut stmt = conn2
+                    .prepare("SELECT msg FROM audit ORDER BY rowid")
+                    .unwrap();
+                let mut rows = Vec::new();
+                while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
+                    rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                }
+                rows
+            }
+        });
+        let rows = loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(rows) => break rows,
+            }
+        };
+        tracing::info!("rows: {:?}", rows);
+        assert_eq!(
+            rows,
+            vec![vec![turso_core::Value::Text(turso_core::types::Text::new(
+                "inserted 1"
+            ))]],
+            "remote must end up with exactly 1 audit row with no PK to hide a second insert behind"
+        );
+    }
+
+    /// A `DatabaseReplaySession` (local pull/rebase replay, not the push to a
+    /// remote server — see #10147) replaying onto a database that does NOT
+    /// have the trigger (only the source database does). The trigger's write
+    /// still must reach the destination: it was captured as its own CDC row,
+    /// and that is the only place the destination can ever get it from
+    /// (triggers are never pushed, only their writes are). A "skip trigger
+    /// rows" fix would get this case wrong.
+    #[test]
+    pub fn test_database_tape_replay_session_applies_trigger_write_without_the_trigger() {
+        let temp_file1 = NamedTempFile::new().unwrap();
+        let db_path1 = temp_file1.path().to_str().unwrap();
+        let temp_file2 = NamedTempFile::new().unwrap();
+        let db_path2 = temp_file2.path().to_str().unwrap();
+
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db1 =
+            turso_core::Database::open_file(io.clone(), db_path1, Arc::new(SqliteDialect)).unwrap();
+        let db1 = Arc::new(DatabaseTape::new(db1));
+
+        let db2 =
+            turso_core::Database::open_file(io.clone(), db_path2, Arc::new(SqliteDialect)).unwrap();
+        let db2 = Arc::new(DatabaseTape::new(db2));
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db1 = db1.clone();
+            let db2 = db2.clone();
+            |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let conn1 = db1.connect(&coro).await.unwrap();
+                conn1
+                    .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x)")
+                    .unwrap();
+                conn1
+                    .execute("CREATE TABLE audit(id INTEGER PRIMARY KEY, msg)")
+                    .unwrap();
+                conn1
+                    .execute(
+                        "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+                         INSERT INTO audit(msg) VALUES ('inserted ' || new.id); END",
+                    )
+                    .unwrap();
+                conn1.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+
+                // The remote has the same tables, but not the trigger.
+                let conn2 = db2.connect(&coro).await.unwrap();
+                conn2
+                    .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x)")
+                    .unwrap();
+                conn2
+                    .execute("CREATE TABLE audit(id INTEGER PRIMARY KEY, msg)")
+                    .unwrap();
+
+                {
+                    let opts = DatabaseReplaySessionOpts {
+                        use_implicit_rowid: false,
+                    };
+                    let mut session = db2.start_replay_session(&coro, opts).await.unwrap();
+                    let opts = Default::default();
+                    let mut iterator = db1.iterate_changes(opts).unwrap();
+                    while let Some(operation) = iterator.next(&coro).await.unwrap() {
+                        session.replay(&coro, operation).await.unwrap();
+                    }
+                }
+                let mut rows = Vec::new();
+                let mut stmt = conn2
+                    .prepare("SELECT id, msg FROM audit ORDER BY id")
+                    .unwrap();
+                while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
+                    rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                }
+                let mut t_rows = Vec::new();
+                let mut stmt = conn2.prepare("SELECT id FROM t").unwrap();
+                while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
+                    t_rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                }
+                (rows, t_rows)
+            }
+        });
+        let (rows, t_rows) = loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(rows) => break rows,
+            }
+        };
+        tracing::info!("rows: {:?}, t_rows: {:?}", rows, t_rows);
+        assert_eq!(
+            rows,
+            vec![vec![
+                turso_core::Value::from_i64(1),
+                turso_core::Value::Text(turso_core::types::Text::new("inserted 1"))
+            ]],
+            "the trigger's captured write must reach the remote even though the \
+             remote has no copy of the trigger to produce it locally"
+        );
+        assert_eq!(t_rows, vec![vec![turso_core::Value::from_i64(1)]]);
+    }
+
+    /// A `DatabaseReplaySession` (local pull/rebase replay, not the push to a
+    /// remote server — see #10147) replaying a local UPDATE that fired an
+    /// AFTER UPDATE trigger must advance the destination's step count by
+    /// exactly one, not two (once from the destination's own trigger
+    /// re-firing when the `t` UPDATE is replayed, once from replaying the
+    /// trigger's own captured step row). The trigger records each step as its
+    /// own row rather than mutating an absolute column value: replaying an
+    /// UPDATE writes the captured column's exact after-value, which would
+    /// silently absorb an extra step from the destination's own trigger
+    /// re-firing and hide the bug.
+    #[test]
+    pub fn test_database_tape_replay_session_applies_trigger_counter_step_once() {
+        let temp_file1 = NamedTempFile::new().unwrap();
+        let db_path1 = temp_file1.path().to_str().unwrap();
+        let temp_file2 = NamedTempFile::new().unwrap();
+        let db_path2 = temp_file2.path().to_str().unwrap();
+
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db1 =
+            turso_core::Database::open_file(io.clone(), db_path1, Arc::new(SqliteDialect)).unwrap();
+        let db1 = Arc::new(DatabaseTape::new(db1));
+
+        let db2 =
+            turso_core::Database::open_file(io.clone(), db_path2, Arc::new(SqliteDialect)).unwrap();
+        let db2 = Arc::new(DatabaseTape::new(db2));
+
+        let schema = [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, x)",
+            "CREATE TABLE counter_steps(n INTEGER)",
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             INSERT INTO counter_steps(n) VALUES (1); END",
+        ];
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db1 = db1.clone();
+            let db2 = db2.clone();
+            |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let conn1 = db1.connect(&coro).await.unwrap();
+                for stmt in schema {
+                    conn1.execute(stmt).unwrap();
+                }
+                conn1.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+                conn1.execute("UPDATE t SET x = 'b' WHERE id = 1").unwrap();
+
+                // The remote has the exact same schema, including the trigger.
+                let conn2 = db2.connect(&coro).await.unwrap();
+                for stmt in schema {
+                    conn2.execute(stmt).unwrap();
+                }
+
+                {
+                    let opts = DatabaseReplaySessionOpts {
+                        use_implicit_rowid: false,
+                    };
+                    let mut session = db2.start_replay_session(&coro, opts).await.unwrap();
+                    let opts = Default::default();
+                    let mut iterator = db1.iterate_changes(opts).unwrap();
+                    while let Some(operation) = iterator.next(&coro).await.unwrap() {
+                        session.replay(&coro, operation).await.unwrap();
+                    }
+                }
+                let mut stmt = conn2.prepare("SELECT n FROM counter_steps").unwrap();
+                let mut rows = Vec::new();
+                while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
+                    rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                }
+                rows
+            }
+        });
+        let rows = loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(rows) => break rows,
+            }
+        };
+        tracing::info!("rows: {:?}", rows);
+        assert_eq!(
+            rows,
+            vec![vec![turso_core::Value::from_i64(1)]],
+            "remote must end up with exactly one counter step for one local update"
+        );
+    }
+
+    /// `ON DELETE CASCADE`: the remote has the same FK. Pushing a local DELETE
+    /// on the parent replays both the user's DELETE and the FK-action DELETE on
+    /// the child. Unlike the trigger case this is harmless: re-deleting an
+    /// already-deleted (or already-cascaded) child row is a no-op.
+    #[test]
+    pub fn test_database_tape_replay_fk_cascade_delete_is_harmless_on_remote() {
+        let temp_file1 = NamedTempFile::new().unwrap();
+        let db_path1 = temp_file1.path().to_str().unwrap();
+        let temp_file2 = NamedTempFile::new().unwrap();
+        let db_path2 = temp_file2.path().to_str().unwrap();
+
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db1 =
+            turso_core::Database::open_file(io.clone(), db_path1, Arc::new(SqliteDialect)).unwrap();
+        let db1 = Arc::new(DatabaseTape::new(db1));
+
+        let db2 =
+            turso_core::Database::open_file(io.clone(), db_path2, Arc::new(SqliteDialect)).unwrap();
+        let db2 = Arc::new(DatabaseTape::new(db2));
+
+        let schema = [
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER \
+             REFERENCES parent(id) ON DELETE CASCADE)",
+        ];
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db1 = db1.clone();
+            let db2 = db2.clone();
+            |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let conn1 = db1.connect(&coro).await.unwrap();
+                conn1.execute("PRAGMA foreign_keys = ON").unwrap();
+                for stmt in schema {
+                    conn1.execute(stmt).unwrap();
+                }
+                conn1.execute("INSERT INTO parent VALUES (1)").unwrap();
+                conn1.execute("INSERT INTO child VALUES (1, 1)").unwrap();
+                conn1.execute("DELETE FROM parent WHERE id = 1").unwrap();
+
+                // The remote has the exact same schema, including the FK.
+                let conn2 = db2.connect(&coro).await.unwrap();
+                conn2.execute("PRAGMA foreign_keys = ON").unwrap();
+                for stmt in schema {
+                    conn2.execute(stmt).unwrap();
+                }
+                conn2.execute("INSERT INTO parent VALUES (1)").unwrap();
+                conn2.execute("INSERT INTO child VALUES (1, 1)").unwrap();
+
+                {
+                    let opts = DatabaseReplaySessionOpts {
+                        use_implicit_rowid: false,
+                    };
+                    let mut session = db2.start_replay_session(&coro, opts).await.unwrap();
+                    let opts = Default::default();
+                    let mut iterator = db1.iterate_changes(opts).unwrap();
+                    while let Some(operation) = iterator.next(&coro).await.unwrap() {
+                        session.replay(&coro, operation).await.unwrap();
+                    }
+                }
+                let mut parent_rows = Vec::new();
+                let mut stmt = conn2.prepare("SELECT id FROM parent").unwrap();
+                while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
+                    parent_rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                }
+                let mut child_rows = Vec::new();
+                let mut stmt = conn2.prepare("SELECT id FROM child").unwrap();
+                while let Some(row) = run_stmt_once(&coro, &mut stmt).await.unwrap() {
+                    child_rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                }
+                (parent_rows, child_rows)
+            }
+        });
+        let (parent_rows, child_rows) = loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(rows) => break rows,
+            }
+        };
+        tracing::info!(
+            "parent_rows: {:?}, child_rows: {:?}",
+            parent_rows,
+            child_rows
+        );
+        assert_eq!(parent_rows, Vec::<Vec<turso_core::Value>>::new());
+        assert_eq!(child_rows, Vec::<Vec<turso_core::Value>>::new());
     }
 
     #[test]
@@ -3425,8 +3957,7 @@ mod tests {
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let open = |path: &str| {
-            let opts = turso_core::OpenOptions::new(Arc::new(SqliteDialect))
-                .db_opts(turso_core::DatabaseOpts::new().with_generated_columns(true));
+            let opts = turso_core::OpenOptions::new(Arc::new(SqliteDialect));
             let db = turso_core::Database::open(io.clone(), path, opts).unwrap();
             Arc::new(DatabaseTape::new(db))
         };
@@ -3563,6 +4094,60 @@ mod tests {
         assert_eq!(redefine_in_one_refresh, expected);
     }
 
+    /// A CREATE TABLE replay onto an existing table changes the generated
+    /// column `next`, which `twice` uses, so the replay must drop `twice` and
+    /// add it again at the end. `note` comes after `twice`, so that changes the
+    /// column order. The replay must fail instead.
+    #[test]
+    pub fn test_create_table_replay_keeps_column_order_around_changed_generated_column() {
+        let error = replay_on_table_with_generated_columns(
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, next INT AS (a + 1), twice INT AS (next * 2), note TEXT)",
+                "INSERT INTO t (id, a, note) VALUES (1, 10, 'x')",
+            ],
+            vec![DatabaseTapeOperation::SchemaReplay(
+                DatabaseSchemaReplay::Create {
+                    sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, next INT AS (a + 2), twice INT AS (next * 2), note TEXT)"
+                        .to_string(),
+                },
+            )],
+            "SELECT * FROM t",
+        )
+        .unwrap_err();
+        let crate::errors::Error::DatabaseTapeError(message) = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(
+            message.contains(
+                "the generated columns twice of table t use a dropped column, but they are not the last columns of the remote table"
+            ),
+            "{message}"
+        );
+    }
+
+    /// A CREATE TABLE replay onto an existing table changes the generated
+    /// column `next`, which `twice` uses. Both are the last columns, so the
+    /// replay drops `twice` first and adds both again in the same order.
+    #[test]
+    pub fn test_create_table_replay_redefines_generated_column_that_another_uses() {
+        let rows = replay_on_table_with_generated_columns(
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, next INT AS (a + 1), twice INT AS (next * 2))",
+                "INSERT INTO t (id, a) VALUES (1, 10)",
+            ],
+            vec![DatabaseTapeOperation::SchemaReplay(
+                DatabaseSchemaReplay::Create {
+                    sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, next INT AS (a + 2), twice INT AS (next * 2))"
+                        .to_string(),
+                },
+            )],
+            "SELECT * FROM t",
+        )
+        .unwrap();
+        let int = turso_core::Value::from_i64;
+        assert_eq!(rows, vec![vec![int(1), int(10), int(12), int(24)]]);
+    }
+
     #[test]
     pub fn test_schema_refresh_drops_removed_generated_column() {
         let rows = replay_on_table_with_generated_columns(
@@ -3649,7 +4234,7 @@ mod tests {
         };
         assert!(
             message.contains(
-                "failed to execute DDL `ALTER TABLE core ADD COLUMN note TEXT`: Parse error: no such table: core"
+                "failed to execute DDL `ALTER TABLE core ADD COLUMN note TEXT`: no such table: core"
             ),
             "{message}"
         );
@@ -3809,8 +4394,7 @@ mod tests {
         let db = turso_core::Database::open(
             io.clone(),
             db_path,
-            turso_core::OpenOptions::new(Arc::new(SqliteDialect))
-                .db_opts(turso_core::DatabaseOpts::new().with_generated_columns(true)),
+            turso_core::OpenOptions::new(Arc::new(SqliteDialect)),
         )?;
         let db = Arc::new(DatabaseTape::new(db));
         let setup = setup.iter().map(|sql| sql.to_string()).collect::<Vec<_>>();

@@ -19,6 +19,8 @@ CREATE VIRTUAL TABLE [IF NOT EXISTS] [schema-name.]table-name
 
 A virtual table delegates row storage and retrieval to a module. The module determines what columns the table has, what data it returns, and how queries against it are optimized. Virtual tables can be queried with SELECT just like regular tables, but they cannot be targets of INSERT, UPDATE, or DELETE unless the module implements write support.
 
+An INSERT into a writable virtual table reads its rows from `VALUES`, a `SELECT` or `DEFAULT VALUES`, as for an ordinary table. It cannot have an `ON CONFLICT` (UPSERT) clause. Its `RETURNING` clause is computed from the values that the INSERT passes to the module, before the module writes the row, as in SQLite. So `rowid` is `-1` unless the INSERT gives one, `*` leaves out hidden columns, and a subquery does not see the new row. UPDATE and DELETE on a virtual table cannot have a `RETURNING` clause.
+
 ### Clauses
 
 | Clause | Description |
@@ -27,7 +29,7 @@ A virtual table delegates row storage and retrieval to a module. The module dete
 | `schema-name` | The name of the attached database in which to create the virtual table. Defaults to `main`. |
 | `table-name` | The name for the new virtual table. |
 | `module-name` | The name of the module that provides the virtual table implementation. |
-| `module-arguments` | Comma-separated arguments passed to the module. The format and meaning of these arguments are module-specific. |
+| `module-arguments` | Comma-separated arguments passed to the module, each as the exact text written in the statement. Empty arguments, as in `(a,,b)`, are skipped. The format and meaning of these arguments are module-specific. |
 
 ## Available Modules
 
@@ -38,7 +40,7 @@ The `csv` module reads data from a CSV file and exposes its contents as a read-o
 | Argument | Description |
 |----------|-------------|
 | `filename` | Path to the CSV file to read. |
-| `header` | Set to `yes` if the first row contains column names. Defaults to `no`. |
+| `header` | Set to `yes` if the first row contains column names. A bare `header` means `header=yes`. Defaults to `no`. |
 | `columns` | Number of columns to expect when `header` is `no`. |
 | `schema` | Explicit CREATE TABLE schema for column names and types. |
 

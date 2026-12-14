@@ -110,6 +110,8 @@ BEGIN
 END;
 ```
 
+The trigger fires when one of its columns is named in the SET list of the UPDATE or of an `ON CONFLICT DO UPDATE`. Names are compared as written, so `SET rowid = 5` fires `UPDATE OF rowid` but not `UPDATE OF oid`, and not `UPDATE OF id` where `id` is the `INTEGER PRIMARY KEY` column.
+
 ## RAISE Function
 
 The `RAISE` function is used inside trigger bodies (and other contexts) to interrupt execution and signal an error. It takes one of four forms:
@@ -120,6 +122,8 @@ The `RAISE` function is used inside trigger bodies (and other contexts) to inter
 | `RAISE(ABORT, message)` | Aborts the current statement and rolls back any changes made by that statement, but preserves prior changes in the transaction. This is the default error handling behavior. |
 | `RAISE(ROLLBACK, message)` | Aborts the current statement and rolls back the entire transaction. |
 | `RAISE(FAIL, message)` | Aborts the current statement. Changes already made by the statement (previous rows) are preserved, but the current row and subsequent rows are not processed. |
+
+`RAISE(FAIL)` does not keep the changes of a statement that leaves a foreign key violation. As with the `FAIL` [conflict action](/docs/sql-reference/statements/insert#conflict-handling), the statement then fails with `FOREIGN KEY constraint failed` and its changes are undone.
 
 ```sql
 CREATE TRIGGER validate_age

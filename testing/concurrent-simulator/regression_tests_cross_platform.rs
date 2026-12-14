@@ -1,7 +1,8 @@
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 use std::sync::Arc;
-use turso_core::{Database, DatabaseOpts, IO, OpenFlags, SqliteDialect, Statement};
+use turso_core::{ConnectOpts, Database, DatabaseOpts, IO, OpenFlags, SessionRole, Statement};
+use turso_sqlite::SqliteDialect;
 use turso_whopper::{IOFaultConfig, SimulatorIO};
 
 fn run_to_done(stmt: &mut Statement, io: &SimulatorIO) {
@@ -42,7 +43,9 @@ fn test_concurrent_commit_no_yield_spin() {
     )
     .expect("open db");
 
-    let setup = db.connect().expect("setup conn");
+    let setup = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .expect("setup conn");
     setup
         .execute("PRAGMA journal_mode = 'mvcc'")
         .expect("enable mvcc");
@@ -51,8 +54,12 @@ fn test_concurrent_commit_no_yield_spin() {
         .expect("create table");
     setup.close().expect("close setup");
 
-    let conn1 = db.connect().expect("conn1");
-    let conn2 = db.connect().expect("conn2");
+    let conn1 = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .expect("conn1");
+    let conn2 = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .expect("conn2");
 
     let mut stmt = conn1.prepare("BEGIN CONCURRENT").expect("prepare");
     run_to_done(&mut stmt, &io);
@@ -107,7 +114,9 @@ fn test_concurrent_commit_no_yield_spin() {
     assert!(done1, "commit1 should have completed");
     assert!(done2, "commit2 should have completed");
 
-    let verify = db.connect().expect("verify conn");
+    let verify = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .expect("verify conn");
     let mut stmt = verify.prepare("SELECT COUNT(*) FROM t").expect("prepare");
     let mut count = 0i64;
     loop {
@@ -240,16 +249,16 @@ fn test_dropped_failed_statement_keeps_suspended_sibling_commit_intact() {
     }
 }
 
-/// The FTS workloads must exercise the index, not `fts_match`'s scalar
-/// fallback, and a seeded run must replay: segment ids and index
-/// incarnations are drawn from the seeded IO, so two runs of one seed end
-/// with byte-identical database files. Before the fix the MVCC log of two
-/// same-seed runs differed in every `fts2/chunk/<uuid>` path.
+/// FTS workloads must use the index rather than scan the table.
+/// Two runs with the same seed must produce the same database file bytes.
+/// The simulator uses the seed to generate segment and index IDs.
+/// Before the fix, two runs with the same seed had different MVCC log paths
+/// for every `fts2/chunk/<uuid>` entry.
 #[test]
 fn test_fts_workloads_use_the_index_and_replay_with_the_seed() {
     use turso_whopper::operations::Operation;
     use turso_whopper::properties::{
-        FtsSelfDifferentialProperty, IntegrityCheckProperty, Property,
+        FtsResultComparisonProperty, IntegrityCheckProperty, Property,
     };
     use turso_whopper::workloads::{
         BeginWorkload, CommitWorkload, FtsDeleteWorkload, FtsInsertWorkload, FtsMatchWorkload,
@@ -270,7 +279,7 @@ fn test_fts_workloads_use_the_index_and_replay_with_the_seed() {
         ];
         let properties: Vec<Box<dyn Property>> = vec![
             Box::new(IntegrityCheckProperty),
-            Box::new(FtsSelfDifferentialProperty),
+            Box::new(FtsResultComparisonProperty),
         ];
         let opts = WhopperOpts {
             seed: Some(seed),
@@ -285,14 +294,14 @@ fn test_fts_workloads_use_the_index_and_replay_with_the_seed() {
         let mut whopper = Whopper::new(opts).expect("create whopper");
         whopper
             .run()
-            .expect("FTS workloads must not violate a property");
+            .expect("FTS workloads failed a result comparison");
         (whopper.stats.clone(), whopper.db_file_bytes())
     }
 
     let (first_stats, first_files) = run(0xF75);
     assert!(
         first_stats.fts_checks > 0,
-        "no FTS differential completed, so the workloads tested nothing"
+        "no FTS result comparison completed"
     );
 
     let (second_stats, second_files) = run(0xF75);
@@ -303,13 +312,12 @@ fn test_fts_workloads_use_the_index_and_replay_with_the_seed() {
         assert_eq!(name, other_name);
         assert!(
             first == second,
-            "{name} differs between two runs of one seed: something (FTS segment ids, index \
-             incarnations) is not drawn from the seeded IO, so seeds do not replay"
+            "{name} differs between two runs with the same seed. \
+             FTS segment and index IDs must come from the simulator's seeded random generator"
         );
     }
 
-    // The differential's `fts_match` side must be planned through the
-    // index method; the scalar fallback would make the comparison vacuous.
+    // The FTS search must use the index. Otherwise, both queries scan the table.
     let io = Arc::new(SimulatorIO::new(
         false,
         ChaCha8Rng::seed_from_u64(7),
@@ -327,16 +335,18 @@ fn test_fts_workloads_use_the_index_and_replay_with_the_seed() {
         Arc::new(SqliteDialect),
     )
     .expect("open db");
-    let conn = db.connect().expect("connect");
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .expect("connect");
     for (_, sql) in fts_sim_schema() {
-        conn.execute(&sql).expect("bootstrap FTS schema");
+        conn.execute(&sql).expect("create the FTS table and index");
     }
-    let differential = Operation::FtsMatchDifferential {
-        token: "alpha".to_string(),
+    let comparison_sql = Operation::CompareFtsResults {
+        word: "alpha".to_string(),
     }
     .sql();
     let mut stmt = conn
-        .prepare(format!("EXPLAIN {differential}"))
+        .prepare(format!("EXPLAIN {comparison_sql}"))
         .expect("prepare explain");
     let mut opcodes = Vec::new();
     loop {
@@ -352,8 +362,44 @@ fn test_fts_workloads_use_the_index_and_replay_with_the_seed() {
     }
     assert!(
         opcodes.iter().any(|opcode| opcode == "IndexMethodQuery"),
-        "the FTS differential is not planned through the index method: {opcodes:?}"
+        "the FTS search does not use the index: {opcodes:?}"
     );
+}
+
+/// `--swarm` picks the workloads, the connection count and the fault
+/// probabilities from the seed. Two runs with the same seed and flags must
+/// print the same output, so that a seed that fails in CI fails again locally.
+#[test]
+fn test_swarm_runs_repeat_with_the_seed() {
+    fn run(seed: u64) -> String {
+        let directory = tempfile::tempdir().expect("create a directory for the run");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_turso_whopper"))
+            .args(["--mode", "fast", "--swarm", "--max-steps", "2000"])
+            .env("SEED", seed.to_string())
+            .env_remove("RUST_LOG")
+            .current_dir(directory.path())
+            .output()
+            .expect("start turso_whopper");
+        let stdout = String::from_utf8(output.stdout).expect("the output is UTF-8");
+        assert!(
+            output.status.success(),
+            "seed {seed} failed:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+    }
+
+    fn swarm_lines(output: &str) -> Vec<&str> {
+        output
+            .lines()
+            .filter(|line| line.starts_with("swarm:"))
+            .collect()
+    }
+
+    let first = run(11);
+    assert_eq!(swarm_lines(&first).len(), 3, "{first}");
+    assert_eq!(first, run(11));
+    assert_ne!(swarm_lines(&first), swarm_lines(&run(12)));
 }
 
 /// Seed 7705886949262960907 with allocation faults off reads k6 as [] after
@@ -498,4 +544,43 @@ fn parse_edn_read(slice: &str) -> Option<(String, bool, &str)> {
         return Some((key.to_string(), true, rest));
     }
     Some((key.to_string(), false, rest))
+}
+
+/// Regression test for #8067 under Whopper's MVCC checkpoint + integrity-check loop.
+#[test]
+fn test_mvcc_checkpointed_upsert_changing_ipk() {
+    use turso_whopper::properties::IntegrityCheckProperty;
+    use turso_whopper::workloads::{
+        BeginWorkload, CommitWorkload, IntegrityCheckWorkload, RollbackWorkload,
+        TruncateCheckpointWorkload, UpsertRowidWorkload, Workload, upsert_sim_schema,
+    };
+    use turso_whopper::{StepResult, Whopper, WhopperOpts};
+
+    let workloads: Vec<(u32, Box<dyn Workload>)> = vec![
+        (35, Box::new(UpsertRowidWorkload)),
+        (10, Box::new(TruncateCheckpointWorkload)),
+        (10, Box::new(IntegrityCheckWorkload)),
+        (20, Box::new(BeginWorkload)),
+        (15, Box::new(CommitWorkload)),
+        (5, Box::new(RollbackWorkload)),
+    ];
+    let opts = WhopperOpts::fast()
+        .with_seed(8067)
+        .with_max_steps(2_500)
+        .with_max_connections(3)
+        .with_enable_mvcc(true)
+        .with_allocation_fault_probability(0.0)
+        .with_elle_tables(upsert_sim_schema())
+        .with_workloads(workloads)
+        .with_properties(vec![Box::new(IntegrityCheckProperty)]);
+
+    let mut whopper = Whopper::new(opts).expect("create whopper");
+    while !whopper.is_done() {
+        match whopper.step() {
+            Ok(StepResult::Ok) => {}
+            Ok(StepResult::WalSizeLimitExceeded) => break,
+            Err(e) => panic!("mvcc upsert changing ipk simulation failed: {e}"),
+        }
+    }
+    whopper.finalize_properties().expect("finalize properties");
 }

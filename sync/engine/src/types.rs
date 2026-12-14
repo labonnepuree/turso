@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,25 @@ impl From<genawaiter::sync::Co<SyncEngineIoResult, Result<()>>> for Coro<()> {
             gen: value,
             ctx: Mutex::new(()),
         }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
     }
 }
 
@@ -83,7 +102,7 @@ pub enum DbChangesStreamKind {
 pub struct DbChangesStatus {
     pub time: turso_core::WallClockInstant,
     pub revision: DatabasePullRevision,
-    pub file_slot: Option<MutexSlot<Arc<dyn turso_core::File>>>,
+    pub(crate) file_slot: Option<MutexSlot<crate::changes_file::ChangesFile>>,
     pub stream_kind: DbChangesStreamKind,
 }
 
@@ -163,6 +182,8 @@ pub struct DatabaseMetadata {
     pub partial_bootstrap_server_revision: Option<DatabasePullRevision>,
     #[serde(default)]
     pub fresh_bootstrap_pending_cdc_ack: bool,
+    #[serde(default)]
+    pub fresh_bootstrap_catch_up_pending: bool,
     /// Detected remote sync protocol; source of truth for pull dispatch.
     /// Metadata files written before this field existed deserialize to
     /// `Unknown` and are pinned to `Pages` in [`DatabaseMetadata::load`]
@@ -202,6 +223,33 @@ pub enum DatabaseSyncEngineProtocolVersion {
 }
 
 impl DatabaseMetadata {
+    pub fn load_with_encryption(
+        data: &[u8],
+        crypto: Option<&turso_core::EncryptionContext>,
+    ) -> Result<Self> {
+        let Some(crypto) = crypto else {
+            if data.starts_with(b"TSYNMETA") {
+                return Err(Error::DatabaseSyncEngineError(
+                    "encrypted sync metadata requires a local key".into(),
+                ));
+            }
+            return Self::load(data);
+        };
+        let plaintext = crate::sync_cipher::open_metadata(crypto, data)?;
+        Self::load(&plaintext)
+    }
+
+    pub fn dump_with_encryption(
+        &self,
+        crypto: Option<&turso_core::EncryptionContext>,
+    ) -> Result<Vec<u8>> {
+        let plaintext = self.dump()?;
+        match crypto {
+            Some(crypto) => crate::sync_cipher::seal_metadata(crypto, &plaintext),
+            None => Ok(plaintext),
+        }
+    }
+
     pub fn remote_url(&self) -> Option<String> {
         self.saved_configuration
             .as_ref()
@@ -569,7 +617,7 @@ impl From<&DatabaseTapeRowChangeType> for DatabaseChangeType {
 
 /// [DatabaseTapeOperation] extends [DatabaseTapeRowChange] by adding information about transaction boundary
 ///
-/// This helps [crate::database_tape::DatabaseTapeSession] to properly maintain transaction state and COMMIT or ROLLBACK changes in appropriate time
+/// This helps `crate::database_tape::DatabaseTapeSession` to properly maintain transaction state and COMMIT or ROLLBACK changes in appropriate time
 /// by consuming events from [crate::database_tape::DatabaseChangesIterator]
 #[derive(Debug)]
 pub enum DatabaseTapeOperation {
@@ -773,6 +821,7 @@ mod tests {
 
         assert_eq!(meta.last_pushed_replay_floor_change_id_hint, 0);
         assert!(!meta.fresh_bootstrap_pending_cdc_ack);
+        assert!(!meta.fresh_bootstrap_catch_up_pending);
         assert!(!meta.logical_mvcc_pull_active());
         assert!(meta.logical_table_names_by_stable_id.is_empty());
     }
@@ -851,5 +900,32 @@ mod tests {
             RemotePullProtocol::MvccLogical
         );
         assert!(reloaded.logical_mvcc_pull_active());
+        let crypto = turso_core::EncryptionContext::new(
+            turso_core::CipherMode::Aes256Gcm,
+            &turso_core::EncryptionKey::new_256([7; 32]),
+            4096,
+        )
+        .unwrap();
+        let sealed = meta.dump_with_encryption(Some(&crypto)).unwrap();
+        let json = crate::sync_cipher::open_metadata(&crypto, &sealed).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(value.get("encryption_cipher").is_none());
+        assert_eq!(
+            DatabaseMetadata::load_with_encryption(&sealed, Some(&crypto)).unwrap(),
+            meta
+        );
+        assert!(DatabaseMetadata::load_with_encryption(&sealed, None).is_err());
+        assert!(DatabaseMetadata::load_with_encryption(&[], Some(&crypto)).is_err());
+        assert!(DatabaseMetadata::load_with_encryption(&json, Some(&crypto)).is_err());
+        // Previously serialized cipher names are harmless unknown JSON fields.
+        let mut previous = value;
+        previous["encryption_cipher"] = serde_json::json!("aes256gcm");
+        let previous =
+            crate::sync_cipher::seal_metadata(&crypto, &serde_json::to_vec(&previous).unwrap())
+                .unwrap();
+        assert_eq!(
+            DatabaseMetadata::load_with_encryption(&previous, Some(&crypto)).unwrap(),
+            meta
+        );
     }
 }

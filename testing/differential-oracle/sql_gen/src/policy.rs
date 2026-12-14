@@ -7,7 +7,10 @@
 use crate::Schema;
 use crate::context::Context;
 use crate::error::GenError;
-use crate::functions::{FunctionCategory, FunctionDef, SCALAR_FUNCTIONS};
+use crate::functions::{
+    AGGREGATE_FUNCTIONS, FunctionCategory, FunctionDef, SCALAR_FUNCTIONS,
+    aggregate_result_depends_on_input_order,
+};
 use crate::trace::StmtKind;
 
 /// Runtime policy controlling generation weights and limits.
@@ -380,7 +383,10 @@ pub struct StmtWeights {
     // Transactions
     pub begin: u32,
     pub commit: u32,
+    /// Covers both ROLLBACK and ROLLBACK TO.
     pub rollback: u32,
+    pub savepoint: u32,
+    pub release: u32,
 
     // Stubs (not yet implemented, weight 0)
     pub create_view: u32,
@@ -388,8 +394,6 @@ pub struct StmtWeights {
     pub vacuum: u32,
     pub reindex: u32,
     pub analyze: u32,
-    pub savepoint: u32,
-    pub release: u32,
 }
 
 impl Default for StmtWeights {
@@ -409,18 +413,20 @@ impl Default for StmtWeights {
             pragma_foreign_key_list: 1,
             create_trigger: 1,
             drop_trigger: 1,
-            // Transactions (disabled by default)
-            begin: 0,
-            commit: 0,
-            rollback: 0,
+            // Transactions. The generator emits only the ones that are valid
+            // in the current transaction state, so these weights apply among
+            // the valid ones.
+            begin: 2,
+            commit: 1,
+            rollback: 1,
+            savepoint: 1,
+            release: 1,
             // Stubs (not yet implemented)
             create_view: 0,
             drop_view: 0,
             vacuum: 0,
             reindex: 0,
             analyze: 0,
-            savepoint: 0,
-            release: 0,
         }
     }
 }
@@ -739,11 +745,11 @@ impl Default for BinOpWeights {
             mul: 4,
             div: 3,
             modulo: 2,
-            // Bitwise (disabled by default)
-            bit_and: 0,
-            bit_or: 0,
-            left_shift: 0,
-            right_shift: 0,
+            // Bitwise
+            bit_and: 3,
+            bit_or: 3,
+            left_shift: 2,
+            right_shift: 2,
             // String
             concat: 5,
             like: 8,
@@ -867,6 +873,10 @@ pub struct LiteralConfig {
 
     /// Maximum array size for array literal generation.
     pub array_max_size: usize,
+
+    /// Probability [0.0, 1.0] of generating a boundary value (empty string,
+    /// 1e308, -0.0, multibyte text, ...) instead of a random one.
+    pub edge_probability: f64,
 }
 
 impl Default for LiteralConfig {
@@ -885,6 +895,7 @@ impl Default for LiteralConfig {
             type_weights: LiteralTypeWeights::default(),
             array_min_size: 0,
             array_max_size: 10,
+            edge_probability: 0.1,
         }
     }
 }
@@ -974,12 +985,25 @@ pub struct JoinConfig {
     /// Weights for choosing which type of JOIN to generate.
     pub join_type_weights: JoinTypeWeights,
 
-    /// Probability that a JOIN ON condition uses an equi-join
-    /// (`left.col = right.col`) rather than a general expression.
+    /// Probability that NATURAL modifies a non-CROSS join [0.0, 1.0].
+    pub natural_join_probability: f64,
+
+    /// Probability that a non-NATURAL join has ON or USING [0.0, 1.0].
+    pub join_constraint_probability: f64,
+
+    /// Probability that a join constraint uses USING when columns permit it.
+    pub using_probability: f64,
+
+    /// Probability that a JOIN ON condition uses `left.col = right.col`.
+    /// Other conditions compare these columns with a non-equality operator.
     pub equi_join_probability: f64,
 
     /// Probability of joining the same table again (self-join).
     pub self_join_probability: f64,
+
+    /// Probability of wrapping the FROM table and some of the joins after it
+    /// in parentheses, as in `(t1 JOIN t2 ON ...) AS g JOIN t3 ON ...`.
+    pub parenthesized_group_probability: f64,
 }
 
 impl Default for JoinConfig {
@@ -988,8 +1012,12 @@ impl Default for JoinConfig {
             join_probability: 0.0,
             max_joins: 2,
             join_type_weights: JoinTypeWeights::default(),
+            natural_join_probability: 0.15,
+            join_constraint_probability: 0.9,
+            using_probability: 0.25,
             equi_join_probability: 0.7,
             self_join_probability: 0.15,
+            parenthesized_group_probability: 0.0,
         }
     }
 }
@@ -999,8 +1027,10 @@ impl Default for JoinConfig {
 pub struct JoinTypeWeights {
     pub inner: u32,
     pub left: u32,
+    pub right: u32,
+    pub full: u32,
     pub cross: u32,
-    pub natural: u32,
+    pub comma: u32,
 }
 
 impl Default for JoinTypeWeights {
@@ -1008,8 +1038,10 @@ impl Default for JoinTypeWeights {
         Self {
             inner: 40,
             left: 30,
+            right: 30,
+            full: 30,
             cross: 15,
-            natural: 15,
+            comma: 15,
         }
     }
 }
@@ -1215,8 +1247,14 @@ pub struct SelectConfig {
     /// Highest window-frame feature set the generator may use.
     pub window_frame_policy: WindowFramePolicy,
 
-    // Stubs (not yet implemented, probability 0.0)
-    /// Probability of generating a derived table (subquery in FROM).
+    /// Probability that a top-level SELECT has no FROM clause.
+    pub tableless_probability: f64,
+
+    /// Probability that a SELECT without FROM has a WHERE clause.
+    pub tableless_where_probability: f64,
+
+    /// Probability that a top-level SELECT reads from a subquery in FROM
+    /// instead of a table.
     pub derived_table_probability: f64,
 }
 
@@ -1260,8 +1298,9 @@ impl Default for SelectConfig {
             compound_limit_probability: 0.3,
             compound_where_probability: 0.5,
             compound_operator_weights: CompoundOperatorWeights::default(),
-            // Stubs
-            derived_table_probability: 0.0,
+            tableless_probability: 0.05,
+            tableless_where_probability: 0.3,
+            derived_table_probability: 0.1,
             // Off by default — the differential fuzzer's window_fuzzer
             // mode and any explicit window-function test should set
             // this themselves.
@@ -1690,7 +1729,7 @@ impl Default for CreateTableConfig {
             // Stubs
             foreign_key_probability: 0.0,
             autoincrement_probability: 0.0,
-            generated_column_probability: 0.0,
+            generated_column_probability: 0.15,
             as_select_probability: 0.0,
             array_column_probability: 0.0,
         }
@@ -1982,15 +2021,29 @@ pub struct ExprConfig {
     /// Weights for compound condition operators (AND vs OR).
     pub compound_op_weights: CompoundOpWeights,
 
-    // Stubs (not yet implemented, probability 0.0)
-    /// Probability of LIKE ... ESCAPE.
+    /// Probability that a WHERE condition compares indexed columns with
+    /// literals (`col = lit AND col2 > lit`, BETWEEN, IN list, IS NULL)
+    /// instead of being a random expression, so that index seeks are tested.
+    pub indexed_column_condition_probability: f64,
+
+    /// Probability that a LIKE expression has an ESCAPE clause.
     pub like_escape_probability: f64,
+
+    /// Probability that a LIKE or GLOB expression compares a column in scope
+    /// with a pattern built from a value stored in that column, instead of
+    /// comparing two random expressions.
+    pub pattern_from_column_probability: f64,
+
+    /// Probability that an aggregate call is `COUNT(*)` instead of an
+    /// aggregate function over a column.
+    pub count_star_probability: f64,
 
     /// Probability of COUNT(DISTINCT ...).
     pub aggregate_distinct_probability: f64,
 
     /// Probability of aggregate FILTER clause.
     pub aggregate_filter_probability: f64,
+    pub aggregate_order_by_probability: f64,
 }
 
 impl Default for ExprConfig {
@@ -2006,10 +2059,13 @@ impl Default for ExprConfig {
             max_compound_condition_depth: 3,
             binop_category_weights: BinOpCategoryWeights::default(),
             compound_op_weights: CompoundOpWeights::default(),
-            // Stubs
-            like_escape_probability: 0.0,
-            aggregate_distinct_probability: 0.0,
+            indexed_column_condition_probability: 0.25,
+            like_escape_probability: 0.25,
+            pattern_from_column_probability: 0.7,
+            count_star_probability: 0.25,
+            aggregate_distinct_probability: 0.2,
             aggregate_filter_probability: 0.3,
+            aggregate_order_by_probability: 0.3,
         }
     }
 }
@@ -2042,6 +2098,10 @@ pub struct BinOpCategoryWeights {
     pub comparison: u32,
     pub logical: u32,
     pub arithmetic: u32,
+    /// `||`, LIKE and GLOB; `BinOpWeights` picks among them.
+    pub string: u32,
+    /// `&`, `|`, `<<` and `>>`; `BinOpWeights` picks among them.
+    pub bitwise: u32,
     pub array: u32,
 }
 
@@ -2051,6 +2111,8 @@ impl Default for BinOpCategoryWeights {
             comparison: 40,
             logical: 30,
             arithmetic: 30,
+            string: 15,
+            bitwise: 6,
             array: 0,
         }
     }
@@ -2063,6 +2125,8 @@ impl BinOpCategoryWeights {
             comparison: 100,
             logical: 0,
             arithmetic: 0,
+            string: 0,
+            bitwise: 0,
             array: 0,
         }
     }
@@ -2088,8 +2152,10 @@ impl Default for CompoundOpWeights {
 /// Configuration for function call generation.
 #[derive(Debug, Clone)]
 pub struct FunctionConfig {
-    /// Available functions with their weights. Functions with weight 0 are disabled.
+    /// Available scalar functions with their weights. A weight of 0 disables a function.
     pub function_weights: Vec<(&'static FunctionDef, u32)>,
+    /// Available aggregate functions with their weights.
+    pub aggregate_function_weights: Vec<(&'static FunctionDef, u32)>,
     /// Whether to only use deterministic functions.
     pub deterministic_only: bool,
     pub allow_order_dependent_aggregates: bool,
@@ -2112,6 +2178,7 @@ impl Default for FunctionConfig {
                     (f, weight)
                 })
                 .collect(),
+            aggregate_function_weights: default_aggregate_function_weights(),
             deterministic_only: false,
             allow_order_dependent_aggregates: true,
             category_weights: FunctionCategoryWeights::default(),
@@ -2134,6 +2201,7 @@ impl FunctionConfig {
                     (f, weight)
                 })
                 .collect(),
+            aggregate_function_weights: default_aggregate_function_weights(),
             deterministic_only: false,
             allow_order_dependent_aggregates: true,
             category_weights: FunctionCategoryWeights::default(),
@@ -2154,6 +2222,7 @@ impl FunctionConfig {
                     (f, weight)
                 })
                 .collect(),
+            aggregate_function_weights: default_aggregate_function_weights(),
             deterministic_only: false,
             allow_order_dependent_aggregates: true,
             category_weights: FunctionCategoryWeights::default(),
@@ -2176,6 +2245,7 @@ impl FunctionConfig {
                     (f, weight)
                 })
                 .collect(),
+            aggregate_function_weights: default_aggregate_function_weights(),
             deterministic_only: true,
             allow_order_dependent_aggregates: true,
             category_weights: FunctionCategoryWeights::default(),
@@ -2189,7 +2259,11 @@ impl FunctionConfig {
 
     /// Disable specific functions by name (sets their weight to 0).
     pub fn disable(mut self, names: &[&str]) -> Self {
-        for (f, w) in &mut self.function_weights {
+        let all_weights = self
+            .function_weights
+            .iter_mut()
+            .chain(&mut self.aggregate_function_weights);
+        for (f, w) in all_weights {
             if names.contains(&f.name) {
                 *w = 0;
             }
@@ -2199,7 +2273,11 @@ impl FunctionConfig {
 
     /// Enable all functions in a category (sets their weight to 10).
     pub fn enable_category(mut self, category: FunctionCategory) -> Self {
-        for (f, w) in &mut self.function_weights {
+        let all_weights = self
+            .function_weights
+            .iter_mut()
+            .chain(&mut self.aggregate_function_weights);
+        for (f, w) in all_weights {
             if f.category == category {
                 *w = 10;
             }
@@ -2214,21 +2292,70 @@ impl FunctionConfig {
             .iter()
             .filter(|(f, w)| *w > 0 && (!self.deterministic_only || f.is_deterministic))
             .collect();
-
-        if eligible.is_empty() {
-            return Err(GenError::exhausted(
-                "function_call",
-                "no functions configured or all have zero weight",
-            ));
-        }
-
-        let weights: Vec<u32> = eligible.iter().map(|(_, w)| *w).collect();
-        let idx = ctx.weighted_index(&weights).ok_or_else(|| {
-            GenError::exhausted("function_call", "all functions have zero weight")
-        })?;
-
-        Ok(eligible[idx].0)
+        choose_weighted_function(
+            ctx,
+            &eligible,
+            "function_call",
+            "no functions configured or all have zero weight",
+        )
     }
+
+    /// Select an aggregate function based on weights.
+    pub fn select_aggregate_function(
+        &self,
+        ctx: &mut Context,
+    ) -> Result<&'static FunctionDef, GenError> {
+        let eligible: Vec<_> = self
+            .aggregate_function_weights
+            .iter()
+            .filter(|(f, w)| {
+                *w > 0
+                    && (!self.deterministic_only || f.is_deterministic)
+                    && (self.allow_order_dependent_aggregates
+                        || !aggregate_result_depends_on_input_order(f.name))
+            })
+            .collect();
+        choose_weighted_function(
+            ctx,
+            &eligible,
+            "aggregate_function_call",
+            "no aggregate functions configured or all have zero weight",
+        )
+    }
+}
+
+fn choose_weighted_function(
+    ctx: &mut Context,
+    eligible: &[&(&'static FunctionDef, u32)],
+    scope: &str,
+    empty_reason: &str,
+) -> Result<&'static FunctionDef, GenError> {
+    if eligible.is_empty() {
+        return Err(GenError::exhausted(scope, empty_reason));
+    }
+
+    let weights: Vec<u32> = eligible.iter().map(|(_, w)| *w).collect();
+    let idx = ctx
+        .weighted_index(&weights)
+        .ok_or_else(|| GenError::exhausted(scope, "all functions have zero weight"))?;
+
+    Ok(eligible[idx].0)
+}
+
+/// Give each SQLite aggregate the same starting weight. Array aggregates stay
+/// disabled because SQLite does not support them.
+fn default_aggregate_function_weights() -> Vec<(&'static FunctionDef, u32)> {
+    AGGREGATE_FUNCTIONS
+        .iter()
+        .map(|function| {
+            let weight = if function.category == FunctionCategory::Array {
+                0
+            } else {
+                10
+            };
+            (function, weight)
+        })
+        .collect()
 }
 
 /// Weights for function categories.

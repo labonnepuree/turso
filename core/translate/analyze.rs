@@ -1,13 +1,18 @@
+use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::sync::Arc;
+use crate::translate::collate::CollationSeq;
+use crate::translate::emitter::emit_jump_if_other_spelling;
 
+use crate::ast;
 use crate::{
     bail_parse_error,
     function::{Func, FuncCtx, ScalarFunc},
     schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
     storage::pager::CreateBTreeFlags,
     translate::{
+        catalog::CatalogContext,
         emitter::Resolver,
-        schema::{emit_schema_entry, SchemaEntryType, SQLITE_TABLEID},
+        schema::{emit_schema_entry, open_sqlite_schema_for_write, SchemaEntryType},
     },
     util::normalize_ident,
     vdbe::{
@@ -17,7 +22,6 @@ use crate::{
     },
     Result,
 };
-use turso_parser::ast;
 
 /// A table paired with an optional specific index to analyze.
 type AnalyzeTarget = (Arc<BTreeTable>, Option<Arc<Index>>);
@@ -26,70 +30,89 @@ type AnalyzeTarget = (Arc<BTreeTable>, Option<Arc<Index>>);
 ///
 /// ANALYZE can target:
 /// - Nothing (None): analyze all tables in main (database_id = 0)
-/// - A database name ("main", "aux"): analyze all tables in that database
+/// - A database name ("main", "temp", "aux"): analyze all tables in that database
 /// - A table name: analyze all indexes on that table
 /// - A qualified table name (db.table): analyze in the specified database
 /// - An index name: analyze just that index
 fn resolve_analyze_targets(
     target_opt: &Option<ast::QualifiedName>,
-    resolver: &Resolver,
-) -> Result<(usize, Vec<AnalyzeTarget>)> {
+    resolver: &CatalogContext,
+) -> Result<(NamespaceRef, Vec<AnalyzeTarget>)> {
     match target_opt {
         Some(target) => {
             let normalized = normalize_ident(target.name.as_str());
 
             // If db_name is specified, resolve to that database
-            if let Some(db_name) = &target.db_name {
-                let database_id = resolver.resolve_database_id(target)?;
+            if let Some(db_name) = &target.namespace {
+                let namespace = resolver.resolve_namespace(target)?;
                 let db_normalized = normalize_ident(db_name.as_str());
 
                 // "ANALYZE db.table" — the name part is the table/index
                 // But first check if the name is actually a database name too (shouldn't be with db_name set)
-                let targets = resolve_targets_in_db(&normalized, database_id, resolver)?;
+                let targets = resolve_targets_in_db(&normalized, namespace, resolver)?;
                 if targets.is_empty() {
                     bail_parse_error!("no such table or index: {}.{}", db_normalized, normalized);
                 }
-                return Ok((database_id, targets));
+                return Ok((namespace, targets));
             }
 
             // No db_name — check if the name is a database name first
             if normalized.eq_ignore_ascii_case("main") {
-                let targets = collect_all_tables_in_db(0, resolver);
-                return Ok((0, targets));
+                let namespace = NamespaceRef::root_of(crate::MAIN_DB_ID);
+                let targets = collect_all_tables_in_db(namespace, resolver);
+                return Ok((namespace, targets));
             }
 
-            // Check if it's an attached database name
-            if let Some((db_id, _)) = resolver.get_attached_database(&normalized) {
-                let targets = collect_all_tables_in_db(db_id, resolver);
-                return Ok((db_id, targets));
+            // Check if it's the temp or an attached database name
+            if let Some(db_id) = resolver
+                .namespace_database_id(&normalized)
+                .filter(|&db_id| db_id != crate::MAIN_DB_ID)
+            {
+                let namespace = NamespaceRef::root_of(db_id);
+                let targets = collect_all_tables_in_db(namespace, resolver);
+                return Ok((namespace, targets));
             }
 
-            // Not a database name — search main schema for table/index
-            let targets = resolve_targets_in_db(&normalized, 0, resolver)?;
+            // Like SQLite, look the name up as an index before a table, in the
+            // same database order as other unqualified names (temp first).
+            let index_namespace = resolver
+                .find_existing_index(target)?
+                .unwrap_or(NamespaceRef::root_of(crate::MAIN_DB_ID));
+            if let Some(target) = find_index_target(&normalized, index_namespace, resolver) {
+                return Ok((index_namespace, vec![target]));
+            }
+            let table_namespace = resolver
+                .find_existing_table(target)?
+                .unwrap_or(NamespaceRef::root_of(crate::MAIN_DB_ID));
+            let targets = resolve_targets_in_db(&normalized, table_namespace, resolver)?;
             if targets.is_empty() {
                 bail_parse_error!("no such table or index: {}", target.name);
             }
-            Ok((0, targets))
+            Ok((table_namespace, targets))
         }
         None => {
             // ANALYZE with no target — analyze all tables in main
-            let targets = collect_all_tables_in_db(0, resolver);
-            Ok((0, targets))
+            let namespace = NamespaceRef::root_of(crate::MAIN_DB_ID);
+            let targets = collect_all_tables_in_db(namespace, resolver);
+            Ok((namespace, targets))
         }
     }
 }
 
 /// Collect all user tables in the given database.
-fn collect_all_tables_in_db(database_id: usize, resolver: &Resolver) -> Vec<AnalyzeTarget> {
-    resolver.with_schema(database_id, |schema| {
+fn collect_all_tables_in_db(
+    namespace: NamespaceRef,
+    resolver: &CatalogContext,
+) -> Vec<AnalyzeTarget> {
+    resolver.with_schema(namespace.database_id, |schema| {
         schema
-            .tables
-            .iter()
-            .filter_map(|(name, table)| {
-                if RESERVED_TABLE_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-                {
+            .tables(namespace.id)
+            .filter_map(|table| {
+                let name = table.name();
+                if RESERVED_TABLE_PREFIXES.iter().any(|prefix| {
+                    name.get(..prefix.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                }) {
                     return None;
                 }
                 table.btree().map(|bt| (bt, None))
@@ -101,36 +124,34 @@ fn collect_all_tables_in_db(database_id: usize, resolver: &Resolver) -> Vec<Anal
 /// Resolve a name as a table or index within a specific database.
 fn resolve_targets_in_db(
     name: &str,
-    database_id: usize,
-    resolver: &Resolver,
+    namespace: NamespaceRef,
+    resolver: &CatalogContext,
 ) -> Result<Vec<AnalyzeTarget>> {
     // Try as a table first
-    let table_opt: Option<Arc<BTreeTable>> =
-        resolver.with_schema(database_id, |s| s.get_btree_table(name));
+    let table_opt: Option<Arc<BTreeTable>> = resolver.with_schema(namespace.database_id, |s| {
+        s.get_btree_table(namespace.id, name)
+    });
     if let Some(table) = table_opt {
         return Ok(vec![(table, None)]);
     }
 
-    // Try as an index
-    let found: Option<(Arc<BTreeTable>, Arc<Index>)> =
-        resolver.with_schema(database_id, |schema| {
-            for (table_name, indexes) in schema.indexes.iter() {
-                if let Some(index) = indexes
-                    .iter()
-                    .find(|idx| idx.name.eq_ignore_ascii_case(name))
-                {
-                    if let Some(table) = schema.get_btree_table(table_name) {
-                        return Some((table, index.clone()));
-                    }
-                }
-            }
-            None
-        });
-    if let Some((table, index)) = found {
-        return Ok(vec![(table, Some(index))]);
+    if let Some(target) = find_index_target(name, namespace, resolver) {
+        return Ok(vec![target]);
     }
 
     Ok(vec![])
+}
+
+fn find_index_target(
+    name: &str,
+    namespace: NamespaceRef,
+    resolver: &CatalogContext,
+) -> Option<AnalyzeTarget> {
+    resolver.with_schema(namespace.database_id, |schema| {
+        let index = schema.get_index_by_name(namespace.id, name)?;
+        let table = schema.get_btree_table(namespace.id, &index.table_name)?;
+        Some((table, Some(index.clone())))
+    })
 }
 
 pub fn translate_analyze(
@@ -139,11 +160,8 @@ pub fn translate_analyze(
     program: &mut ProgramBuilder,
 ) -> Result<()> {
     // Resolve the target database and collect analyze targets.
-    let (database_id, analyze_targets) = resolve_analyze_targets(&target_opt, resolver)?;
-
-    if analyze_targets.is_empty() {
-        return Ok(());
-    }
+    let (namespace, analyze_targets) = resolve_analyze_targets(&target_opt, &resolver.catalog)?;
+    let database_id = namespace.database_id;
 
     // Register a write transaction for the target database so that the
     // epilogue emits a Transaction instruction (which starts the MVCC
@@ -165,8 +183,9 @@ pub fn translate_analyze(
     let sqlite_stat1_btreetable: Arc<BTreeTable>;
     let sqlite_stat1_source: RegisterOrLiteral<_>;
 
-    let stat1_table: Option<Arc<BTreeTable>> =
-        resolver.with_schema(database_id, |s| s.get_btree_table("sqlite_stat1"));
+    let stat1_table: Option<Arc<BTreeTable>> = resolver.with_schema(database_id, |s| {
+        s.get_btree_table(NamespaceId::ROOT, "sqlite_stat1")
+    });
     if let Some(sqlite_stat1) = stat1_table {
         sqlite_stat1_btreetable = sqlite_stat1.clone();
         sqlite_stat1_source = RegisterOrLiteral::Literal(sqlite_stat1.root_page);
@@ -194,18 +213,15 @@ pub fn translate_analyze(
         let sql = "CREATE TABLE sqlite_stat1(tbl,idx,stat)";
         // The root_page==0 is false, but we don't rely on it, and there's no
         // way to initialize it with a correct value.
-        sqlite_stat1_btreetable = Arc::new(BTreeTable::from_sql(sql, 0)?);
+        sqlite_stat1_btreetable = Arc::new(BTreeTable::from_stored_sql(
+            resolver.catalog.dialect.as_ref(),
+            sql,
+            0,
+            false,
+        )?);
         sqlite_stat1_source = RegisterOrLiteral::Register(table_root_reg);
 
-        let table = resolver
-            .with_schema(database_id, |s| s.get_btree_table(SQLITE_TABLEID))
-            .unwrap();
-        let sqlite_schema_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table));
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id: sqlite_schema_cursor_id,
-            root_page: 1i64.into(),
-            db: database_id,
-        });
+        let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
 
         // Add the table entry to sqlite_schema
         emit_schema_entry(
@@ -268,21 +284,37 @@ pub fn translate_analyze(
             dest: tbl_col_reg,
             default: None,
         });
+        // The rows of sqlite_stat1 have the names of tables and indexes as
+        // the CREATE statements wrote them, as in SQLite. A row that an
+        // older Turso version wrote has the normalized names, so the deletes
+        // find the rows of both spellings.
+        let mangled_table_name = resolver.mangle_name(namespace, target_table.name.as_str());
+        let normalized_table_name =
+            resolver.mangle_name(namespace, &target_table.name.to_ascii_lowercase());
         let target_tbl_reg = program.alloc_register();
         program.emit_insn(Insn::String8 {
-            value: target_table.name.to_string(),
+            value: normalized_table_name.clone(),
             dest: target_tbl_reg,
         });
         program.mark_last_insn_constant();
 
         let skip_label = program.allocate_label();
+        let table_matches_label = program.allocate_label();
+        emit_jump_if_other_spelling(
+            program,
+            tbl_col_reg,
+            &mangled_table_name,
+            &normalized_table_name,
+            table_matches_label,
+        );
         program.emit_insn(Insn::Ne {
             lhs: tbl_col_reg,
             rhs: target_tbl_reg,
             target_pc: skip_label,
             flags: Default::default(),
-            collation: None,
+            collation: CollationSeq::for_internal_values(),
         });
+        program.preassign_label_to_next_insn(table_matches_label);
 
         if let Some(idx) = target_index.clone() {
             let idx_col_reg = program.alloc_register();
@@ -292,19 +324,29 @@ pub fn translate_analyze(
                 dest: idx_col_reg,
                 default: None,
             });
+            let normalized_index_name = idx.name.to_ascii_lowercase();
             let target_idx_reg = program.alloc_register();
             program.emit_insn(Insn::String8 {
-                value: idx.name.to_string(),
+                value: normalized_index_name.clone(),
                 dest: target_idx_reg,
             });
             program.mark_last_insn_constant();
+            let index_matches_label = program.allocate_label();
+            emit_jump_if_other_spelling(
+                program,
+                idx_col_reg,
+                idx.name.as_str(),
+                &normalized_index_name,
+                index_matches_label,
+            );
             program.emit_insn(Insn::Ne {
                 lhs: idx_col_reg,
                 rhs: target_idx_reg,
                 target_pc: skip_label,
                 flags: Default::default(),
-                collation: None,
+                collation: CollationSeq::for_internal_values(),
             });
+            program.preassign_label_to_next_insn(index_matches_label);
             let rowid_reg = program.alloc_register();
             program.emit_insn(Insn::RowId {
                 cursor_id: stat_cursor,
@@ -357,7 +399,7 @@ pub fn translate_analyze(
         });
         let tablename_reg = program.alloc_register();
         program.emit_insn(Insn::String8 {
-            value: target_table.name.to_string(),
+            value: mangled_table_name.clone(),
             dest: tablename_reg,
         });
         program.mark_last_insn_constant();
@@ -366,7 +408,7 @@ pub fn translate_analyze(
         let indexes: Vec<Arc<Index>> = match target_index {
             Some(idx) => vec![idx],
             None => resolver.with_schema(database_id, |s| {
-                s.get_indices(&target_table.name)
+                s.get_indices(namespace.id, target_table.name.as_str())
                     .filter(|idx| idx.index_method.is_none()) // skip custom for now
                     .cloned()
                     .collect()
@@ -431,7 +473,13 @@ pub fn translate_analyze(
             program.preassign_label_to_next_insn(after_insert);
         }
         for index in indexes {
-            emit_index_stats(program, stat_cursor, &target_table, &index, database_id);
+            emit_index_stats(
+                program,
+                stat_cursor,
+                &mangled_table_name,
+                &index,
+                database_id,
+            );
         }
     }
 
@@ -451,7 +499,7 @@ pub fn translate_analyze(
 fn emit_index_stats(
     program: &mut ProgramBuilder,
     stat_cursor: usize,
-    table: &Arc<BTreeTable>,
+    mangled_table_name: &str,
     index: &Arc<Index>,
     database_id: usize,
 ) {
@@ -484,12 +532,9 @@ fn emit_index_stats(
     });
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: reg_chng,
-        dest: reg_accum,
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatInit),
-            arg_count: 1,
-        },
+        start_reg: crate::vdbe::insn::to_u32(reg_chng),
+        dest: crate::vdbe::insn::to_u32(reg_accum),
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatInit), 1),
     });
 
     // Labels for control flow
@@ -536,7 +581,7 @@ fn emit_index_stats(
             rhs: reg_prev_base + i,
             target_pc: *lbl,
             flags: CmpInsFlags::default().null_eq(),
-            collation: index.columns[i].collation,
+            collation: index.columns[i].collation.clone(),
         });
         // If columns match, increment chng and continue to next column
         if i < n_cols - 1 {
@@ -572,12 +617,9 @@ fn emit_index_stats(
     program.preassign_label_to_next_insn(lbl_stat_push);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: reg_accum,
-        dest: reg_accum,
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatPush),
-            arg_count: 2,
-        },
+        start_reg: crate::vdbe::insn::to_u32(reg_accum),
+        dest: crate::vdbe::insn::to_u32(reg_accum),
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatPush), 2),
     });
 
     // Next iteration
@@ -592,12 +634,9 @@ fn emit_index_stats(
     let reg_stat = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: reg_accum,
-        dest: reg_stat,
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatGet),
-            arg_count: 1,
-        },
+        start_reg: crate::vdbe::insn::to_u32(reg_accum),
+        dest: crate::vdbe::insn::to_u32(reg_stat),
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatGet), 1),
     });
 
     // Skip insert if stat is NULL (empty index)
@@ -610,12 +649,12 @@ fn emit_index_stats(
     // Allocate contiguous registers for MakeRecord: tablename, indexname, stat
     let record_start = program.alloc_registers(3);
     program.emit_insn(Insn::String8 {
-        value: table.name.to_string(),
+        value: mangled_table_name.to_string(),
         dest: record_start,
     });
     program.mark_last_insn_constant();
     program.emit_insn(Insn::String8 {
-        value: index.name.to_string(),
+        value: index.name.as_str().to_string(),
         dest: record_start + 1,
     });
     program.mark_last_insn_constant();

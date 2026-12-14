@@ -324,7 +324,7 @@ func TestConnectionError(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Expected error, got nil")
 	}
-	expectedErr := "turso: error: Parse error: no such function: notafunction"
+	expectedErr := "turso: error: no such function: notafunction"
 	if err.Error() != expectedErr {
 		t.Fatalf("Error test failed, expected: %s, found: %v", expectedErr, err)
 	}
@@ -1972,4 +1972,17 @@ func TestFTS(t *testing.T) {
 		require.Nil(t, err)
 		require.Greater(t, count, 0)
 	})
+}
+
+// A non-integer value written to an INTEGER PRIMARY KEY is SQLITE_MISMATCH in
+// SQLite, so the driver returns ErrTursoMismatch.
+func TestDatatypeMismatchError(t *testing.T) {
+	db := openMem(t)
+	_, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)")
+	require.Nil(t, err)
+	_, err = db.Exec("INSERT INTO t VALUES (1, 1)")
+	require.Nil(t, err)
+	_, err = db.Exec("UPDATE t SET id = NULL")
+	require.ErrorIs(t, err, ErrTursoMismatch)
+	require.NotErrorIs(t, err, ErrTursoConstraint)
 }

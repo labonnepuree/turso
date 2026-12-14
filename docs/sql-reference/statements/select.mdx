@@ -12,7 +12,7 @@ Retrieves rows from one or more tables. SELECT is the primary way to read data i
 
 ```sql
 [WITH cte_name AS (select_statement) [, ...]]
-SELECT [DISTINCT] result_column [, ...]
+SELECT [DISTINCT [ON (expression [, ...])]] result_column [, ...]
   [FROM table_or_subquery [join_clause ...]]
   [WHERE expression]
   [GROUP BY expression [, ...]]
@@ -58,6 +58,8 @@ Use `AS` to assign aliases to columns or tables. The `AS` keyword is optional fo
 SELECT e.name, e.salary * 12 annual_pay
 FROM employees AS e;
 ```
+
+A column alias can be used in `ON`, `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY`, and in subqueries inside them. It cannot be used in the select list or in `LIMIT`. When a name is both a column alias and a column of a table in `FROM`, the table column is used, with one exception: an `ORDER BY` term that is only a name, such as `ORDER BY b` or `ORDER BY b COLLATE nocase`, uses the alias. So `SELECT -b AS b FROM t ORDER BY b + 0` sorts by the column `t.b`.
 
 ## FROM Clause
 
@@ -175,6 +177,7 @@ Combines rows from two or more tables based on a related column.
 | `FULL OUTER JOIN` | Returns all rows from both tables, with NULLs where there is no match on either side |
 | `NATURAL JOIN` | Joins on all columns with the same name in both tables |
 | `JOIN ... USING (column)` | Joins on the specified column that exists in both tables |
+| `LATERAL (subquery)` | Joins a subquery that can read columns of the tables before it in the FROM clause |
 
 ### INNER JOIN
 
@@ -236,6 +239,29 @@ JOIN products p ON oi.product_id = p.id
 WHERE o.order_date > '2024-01-01';
 ```
 
+### Joins After a Comma
+
+With SQLite syntax a comma is one more join operator, so the `ON`, `USING` or `NATURAL` condition of a join can name every table before it. In the PostgreSQL frontend `JOIN` binds tighter than a comma, as in PostgreSQL: `FROM a, b JOIN c ON ...` joins `a` with `b JOIN c`, and the condition can only name `b` and `c`.
+
+```sql
+SELECT * FROM a, b JOIN c ON a.x = c.z;
+-- SQLite syntax: accepted
+-- PostgreSQL frontend: error, a is not visible in the ON condition
+```
+
+### LATERAL Joins
+
+**Turso Extension**: SQLite does not support `LATERAL`.
+
+A subquery in the FROM clause cannot normally read columns of the other tables in the FROM clause. With the `LATERAL` keyword, the subquery can read columns of every table that comes before it.
+
+```sql
+-- One row per quarter for each product (UNPIVOT in some other databases)
+SELECT s.product_name, q.column1 AS quarter, q.column2 AS amount
+FROM quarterly_sales s,
+     LATERAL (VALUES ('Q1', s.q1), ('Q2', s.q2), ('Q3', s.q3), ('Q4', s.q4)) AS q;
+```
+
 ## GROUP BY and HAVING
 
 ### GROUP BY
@@ -273,6 +299,13 @@ GROUP BY department
 HAVING COUNT(*) >= 5;
 ```
 
+Without GROUP BY, all rows form one group, and HAVING decides whether its single row is returned. A column outside an aggregate, in the select list, in HAVING, or in a subquery that references it, takes its value from the first row that reached the aggregates, or NULL when no row did. With a `MIN()` or `MAX()`, it takes its value from the row that set the minimum or maximum instead (see [aggregate functions](/docs/sql-reference/functions/aggregate)).
+
+```sql
+SELECT COUNT(*) FROM employees
+HAVING (SELECT COUNT(*) FROM departments WHERE departments.id = employees.department_id) > 0;
+```
+
 ### GROUP BY with Expressions
 
 ```sql
@@ -296,6 +329,40 @@ SELECT DISTINCT department, title FROM employees;
 <Info>
 DISTINCT applies to the entire result row, not to a single column. Two rows are considered duplicates only if every column value is identical.
 </Info>
+
+Text values are compared with the collation of their result column. A column with a custom collation registered by the application is not supported in `SELECT DISTINCT` or in an aggregate such as `count(DISTINCT x)`, and is an error.
+
+### DISTINCT ON
+
+`DISTINCT ON (expression [, ...])` returns one row for each distinct value of the listed expressions: the first row of each group in ORDER BY order. It is a Turso extension that follows PostgreSQL.
+
+```sql
+-- The highest-paid employee of each department
+SELECT DISTINCT ON (department) department, name, salary
+FROM employees
+ORDER BY department, salary DESC;
+```
+
+The ORDER BY must begin with the DISTINCT ON expressions, written the same way and in any order, and the terms after them decide which row of each group comes first. Without those terms, the row returned for a group is unspecified. An ORDER BY that begins with anything else is an error:
+
+```sql
+SELECT DISTINCT ON (department) department, name FROM employees ORDER BY name;
+-- Error: SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+```
+
+A DISTINCT ON expression follows the rules of an ORDER BY term: an integer is a position in the select list, and a name refers to an output column before a table column. The expressions do not have to appear in the select list. NULL values form one group.
+
+DISTINCT ON is applied after WHERE, GROUP BY, HAVING and window functions, and before LIMIT and OFFSET. When an index already provides the ORDER BY order, the rows are not sorted again.
+
+These forms are not supported:
+
+- DISTINCT ON in a materialized view.
+- A function whose value changes from call to call, such as `random()`, in the select list.
+- In a query with GROUP BY or aggregates, a DISTINCT ON expression that reads a column outside the GROUP BY expressions and outside an aggregate.
+- An aggregate in a DISTINCT ON expression when the query has no GROUP BY and no other aggregate.
+- A DISTINCT ON expression computed on an aggregate, such as `1 / sum(x)`, when the query has no GROUP BY.
+
+`EXPLAIN QUERY PLAN` shows the step as `KEEP FIRST ROW PER DISTINCT ON KEY`.
 
 ## ORDER BY
 
@@ -400,6 +467,13 @@ FROM (
 WHERE avg_salary > 70000;
 ```
 
+A column of a subquery in FROM or of a CTE gets the name of its `AS` alias. Without an
+alias, a column reference gets its name as written: `SELECT t.X` names it `X`, and
+`SELECT rowid` names it `rowid` also when the table has an `INTEGER PRIMARY KEY` column.
+In a trigger, `NEW.x` and `OLD.x` name it `x`. Other expressions get their text as the
+name. A view and CREATE TABLE AS name a column reference by the column it reads instead,
+so there `rowid` gets the name of the `INTEGER PRIMARY KEY` column.
+
 ## Common Table Expressions (CTE)
 
 A WITH clause defines one or more temporary named result sets that exist for the duration of the query.
@@ -433,7 +507,7 @@ GROUP BY ac.name;
 ```
 
 <Info>
-CTEs in Turso are SELECT-only. RECURSIVE CTEs and the MATERIALIZED/NOT MATERIALIZED hints are not supported.
+CTEs in Turso are SELECT-only. Recursive CTEs (`WITH RECURSIVE`) are in beta. The MATERIALIZED/NOT MATERIALIZED hints are not supported.
 </Info>
 
 ## Window Functions
@@ -465,6 +539,7 @@ ORDER BY department, salary;
 function_name() OVER (
   [PARTITION BY expression [, ...]]
   [ORDER BY expression [ASC | DESC] [, ...]]
+  [{ ROWS | RANGE | GROUPS } frame specification]
 )
 ```
 
@@ -472,11 +547,12 @@ function_name() OVER (
 |-----------|-------------|
 | `PARTITION BY` | Divides rows into groups (partitions). The function resets for each partition |
 | `ORDER BY` | Defines the order of rows within each partition |
+| Frame specification | `ROWS`, `RANGE`, or `GROUPS` with explicit bounds, overriding the default frame |
 
 Standard aggregate functions (`SUM`, `AVG`, `COUNT`, `MIN`, `MAX`, `TOTAL`, `GROUP_CONCAT`) can all be used as window functions.
 
 <Info>
-Window functions in Turso use the default frame definition (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW). Custom frame specifications (ROWS, RANGE, GROUPS with explicit bounds) are not supported. The `row_number()` ranking function and the `FILTER (WHERE ...)` clause are supported; other ranking and navigation functions (`rank`, `dense_rank`, `lag`, `lead`, and so on) are not yet available.
+Turso implements the SQLite window function feature set: the default frame (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) plus custom `ROWS`, `RANGE`, and `GROUPS` frames with the `EXCLUDE` clause; the ranking functions `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`, and `ntile()`; the value functions `first_value()`, `last_value()`, and `nth_value()`; the navigational functions `lag()` and `lead()`; and the `FILTER (WHERE ...)` clause. See [Window Functions](/docs/sql-reference/functions/window) for details.
 </Info>
 
 ## Set Operations
@@ -491,6 +567,8 @@ Combine the results of two or more SELECT statements.
 | `EXCEPT` | Returns rows from the first result set that are not in the second |
 
 All set operations require the same number of columns in each SELECT, with compatible types.
+
+For text comparisons in `UNION`, `INTERSECT`, and `EXCEPT`, each result column uses the first defined collation among the corresponding SELECT expressions, from left to right. This also applies to chains of three or more SELECT statements.
 
 ```sql
 -- Customers who are also employees
@@ -576,6 +654,49 @@ WHERE EXISTS (
 ORDER BY p.price DESC
 LIMIT 20;
 ```
+
+## PostgreSQL Catalog Queries
+
+`pg_catalog.pg_class` lists public-schema sequences with `relkind = 'S'`,
+including sequences created for `SERIAL` columns. Their OIDs are distinct from
+table and index OIDs in the same catalog snapshot. Internal SQLite
+AUTOINCREMENT sequences are excluded. Sequence dumping is not yet fully supported.
+
+Through the PostgreSQL frontend, `pg_catalog.pg_statistic_ext` exposes the
+system column `tableoid` for queries such as those sent by `pg_dump`.
+The catalog currently returns no rows. Select `tableoid` explicitly; it is
+not included in `SELECT *`.
+
+`pg_catalog.pg_trigger` exposes `tgparentid` for parent-trigger lookup during
+`pg_dump` discovery. It also exposes the hidden system column `tableoid`, which
+must be selected explicitly and is not included in `SELECT *`. This catalog
+currently returns no rows.
+
+`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL for
+missing trigger OIDs and NULL arguments. PostgreSQL triggers are not currently
+supported, so no trigger definitions are available.
+
+`pg_catalog.pg_rewrite` exposes the hidden system column `tableoid` for rule
+discovery. The catalog currently returns no rows. Select `tableoid` explicitly;
+it is not included in `SELECT *`.
+
+`pg_catalog.pg_policy` exposes the hidden system column `tableoid` for policy
+discovery. The catalog currently returns no rows. Select `tableoid` explicitly;
+it is not included in `SELECT *`.
+
+`pg_catalog.pg_publication`, `pg_catalog.pg_publication_rel`, and
+`pg_catalog.pg_publication_namespace` expose the hidden system column `tableoid`
+for publication discovery. These catalogs currently return no rows. Select `tableoid` explicitly; it is not included in `SELECT *`.
+
+`pg_catalog.pg_seclabels` exposes the security-label columns `objoid`, `classoid`,
+`objsubid`, `objtype`, `objnamespace`, `objname`, `provider`, and `label`. It
+currently returns no rows because security labels are not supported.
+
+In the PostgreSQL frontend, `generate_series(...)` and
+`pg_catalog.generate_series(...)` are available even when `search_path` is empty.
+A table alias also names the output column: `FROM generate_series(1, 3) AS s`
+allows `SELECT s` or `SELECT s.s`. An explicit column alias such as `AS s(n)`
+uses `n` instead. Without an alias the column is named `generate_series`.
 
 ## See Also
 

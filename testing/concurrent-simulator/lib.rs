@@ -16,21 +16,22 @@ use std::fmt::Write;
 use std::ops::Bound;
 use std::sync::Arc;
 use tracing::{debug, error, trace};
-use turso_core::SqliteDialect;
 #[cfg(target_os = "windows")]
 use turso_core::WindowsIOCP;
+use turso_core::ast::{ColumnConstraint, SortOrder};
 use turso_core::schema::SEQ_BACKING_TABLE_PREFIX;
 use turso_core::{
-    CheckpointMode, CipherMode, Connection, Database, DatabaseOpts, EncryptionOpts, IO, LimboError,
-    OpenFlags, Statement, Value,
+    CheckpointMode, CipherMode, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey,
+    EncryptionOpts, IO, LimboError, OpenFlags, Statement, Value,
 };
-use turso_parser::ast::{ColumnConstraint, SortOrder};
+use turso_sqlite::SqliteDialect;
 
 mod allocation_fault;
 pub mod chaotic_btree;
 pub mod chaotic_elle;
 pub mod elle;
 pub mod error_handling;
+pub mod fts;
 mod io;
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
 pub mod multiprocess;
@@ -38,6 +39,7 @@ pub mod operations;
 pub mod properties;
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
 pub mod protocol;
+pub mod swarm;
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
 pub mod worker;
 pub mod workloads;
@@ -68,6 +70,7 @@ pub fn multiprocess_platform_io() -> anyhow::Result<Arc<dyn IO>> {
 }
 pub use io::{IOFaultConfig, SimulatorIO};
 pub use operations::{FiberState, OpContext, OpResult, Operation, TxMode};
+use turso_core::SessionRole;
 use yield_injection::{SimulatorYieldInjector, fiber_yield_seed};
 
 struct InstalledYieldInjector<'a> {
@@ -315,6 +318,7 @@ pub struct WhopperOpts {
     /// invalidate the connection's cursors and page cache, so allowing one
     /// would break the suspended statement.
     pub checkpoint_probe_probability: f64,
+    pub fts_profile: Option<fts::FtsProfile>,
 }
 
 /// Schema-generation bias
@@ -365,6 +369,7 @@ impl Default for WhopperOpts {
             reopen_probability: 0.0,
             allocation_fault_probability: 0.0,
             checkpoint_probe_probability: 0.01,
+            fts_profile: None,
         }
     }
 }
@@ -556,10 +561,19 @@ pub struct Stats {
     pub corruption_events: usize,
     /// Sequence nextval calls
     pub sequence_nextvals: usize,
-    /// FTS self-differential checks that ran to completion
+    /// Completed comparisons between FTS results and a table scan
     pub fts_checks: usize,
+    pub fts_recovery_copies: usize,
+    pub fts_canceled_statements: usize,
+    pub fts_optimize_statements: usize,
+    pub fts_savepoint_rollbacks: usize,
+    pub fts_old_view_reads: usize,
+    pub fts_commits: usize,
+    pub fts_checkpoints: usize,
     /// Same-connection checkpoint probes fired against suspended statements
     pub checkpoint_probes: usize,
+    /// Completed comparisons between the access paths of `scan_sim`
+    pub scan_checks: usize,
 }
 
 /// Result of a single simulation step.
@@ -686,11 +700,22 @@ pub struct Whopper {
     allocation_fault_injector: Option<&'static SimulatorAllocationFaultInjector>,
     /// See [`WhopperOpts::checkpoint_probe_probability`].
     checkpoint_probe_probability: f64,
+    fts_profile: Option<fts::FtsProfile>,
 }
 
 impl Whopper {
     /// Create a new Whopper simulator with the given options.
     pub fn new(opts: WhopperOpts) -> anyhow::Result<Self> {
+        if opts.fts_profile.is_some() {
+            anyhow::ensure!(
+                !opts.enable_encryption,
+                "FTS profiles do not support encryption"
+            );
+            anyhow::ensure!(
+                opts.max_connections >= 2,
+                "FTS profiles require at least two connections"
+            );
+        }
         let seed = opts.seed.unwrap_or_else(|| {
             let mut rng = rand::rng();
             rng.next_u64()
@@ -757,8 +782,15 @@ impl Whopper {
             }
         };
 
-        let bootstrap_conn = match db.connect() {
-            Ok(conn) => may_be_set_encryption(conn, &encryption_opts)?,
+        let bootstrap_conn = match db.connect(
+            ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
+                encryption_opts
+                    .as_ref()
+                    .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
+                    .transpose()?,
+            ),
+        ) {
+            Ok(conn) => conn,
             Err(e) => {
                 return Err(anyhow::anyhow!("Connection failed: {}", e));
             }
@@ -850,6 +882,7 @@ impl Whopper {
             close_connections_gracefully: opts.close_connections_gracefully,
             allocation_fault_injector,
             checkpoint_probe_probability: opts.checkpoint_probe_probability,
+            fts_profile: opts.fts_profile,
         };
 
         whopper.open_connections()?;
@@ -877,9 +910,12 @@ impl Whopper {
             return Ok(StepResult::Ok);
         }
 
+        let _cache_override =
+            fts::FtsCacheOverride::new(self.fts_profile == Some(fts::FtsProfile::Snapshots));
         let fiber_idx = self.current_step % self.context.fibers.len();
         self.perform_work(fiber_idx)?;
         self.io.step()?;
+        self.step_fts_faults(fiber_idx)?;
         self.current_step += 1;
 
         if file_size_soft_limit_exceeded(&self.wal_path, self.file_sizes.clone()) {
@@ -1104,6 +1140,9 @@ impl Whopper {
             }
 
             completed_op.finish_op(&mut ctx, &op_result);
+            if self.fts_profile.is_some() && op_result.is_ok() {
+                ctx.stats.record_fts_op(&completed_op);
+            }
 
             for property in &self.properties {
                 let mut property = property.lock().unwrap();
@@ -1225,10 +1264,12 @@ impl Whopper {
             )));
             if let Err(e) = op.init_op(&mut ctx) {
                 let err = e.to_string().to_lowercase();
-                // Allow "no such table/index" and "already exists" errors
+                // Allow "no such table/index" and "already exists" errors, and
+                // the refusal to drop a sequence that a table still uses
                 if err.contains("no such")
                     || err.contains("already exists")
                     || err.contains("not exist")
+                    || err.contains("other objects depend on it")
                 {
                     debug!("init operation skipped: {}", err);
                     return Ok(());
@@ -1316,6 +1357,9 @@ impl Whopper {
                 StepResult::WalSizeLimitExceeded => break,
             }
         }
+        if self.fts_profile.is_some() {
+            self.reopen()?;
+        }
         self.finalize_properties()?;
         Ok(())
     }
@@ -1390,23 +1434,25 @@ impl Whopper {
         }
     }
 
-    /// Apply an op-finish callback to properties and the operation itself
-    /// for a statement that finished during reopen drain. Mirrors the
-    /// finish-op block of `step()` so the property checker sees drained
-    /// commits and rollbacks rather than silently losing them.
-    fn finalize_drained_statement(&mut self, fiber_idx: usize, op_result: OpResult) {
+    /// Update the operation and compare its results when a statement finishes before reopen.
+    /// Use the same callbacks as `step()` for completed commits and rollbacks.
+    fn finalize_drained_statement(
+        &mut self,
+        fiber_idx: usize,
+        op_result: OpResult,
+    ) -> anyhow::Result<()> {
         let fiber = &mut self.context.fibers[fiber_idx];
         let completed_op = fiber.current_op.take();
         let exec_id = fiber.execution_id.take();
         let txn_id = fiber.txn_id;
 
-        // Drop the statement now that we've taken its result.
+        // Drop the statement after taking its result.
         fiber
             .statement
             .replace(None)
             .unwrap()
             .reset()
-            .expect("statement reset should succeed before restart");
+            .expect("statement reset failed before restart");
         let row_count = fiber.rows.len();
         fiber.rows.clear();
 
@@ -1416,14 +1462,13 @@ impl Whopper {
         );
 
         let Some(completed_op) = completed_op else {
-            return;
+            return Ok(());
         };
         let Some(exec_id) = exec_id else {
-            return;
+            return Ok(());
         };
 
-        // Apply state-machine changes (the same call site as step()'s
-        // finish_op block).
+        // Update the simulator state as `step()` does when an operation finishes.
         let current_exec_id = self.context.state.execution_id;
         let mut ctx = OpContext {
             fiber: &mut self.context.fibers[fiber_idx],
@@ -1432,10 +1477,13 @@ impl Whopper {
             rng: &mut self.rng,
         };
         completed_op.finish_op(&mut ctx, &op_result);
+        if self.fts_profile.is_some() && op_result.is_ok() {
+            ctx.stats.record_fts_op(&completed_op);
+        }
 
         for property in &self.properties {
             let mut property = property.lock().unwrap();
-            if let Err(e) = property.finish_op(
+            property.finish_op(
                 self.current_step,
                 fiber_idx,
                 txn_id,
@@ -1443,10 +1491,13 @@ impl Whopper {
                 current_exec_id,
                 &completed_op,
                 &op_result,
-            ) {
-                error!("property failed during drain: {e}");
-            }
+            )?;
         }
+        let fiber = &mut self.context.fibers[fiber_idx];
+        if let Some(workload) = fiber.chaotic_workload.as_mut() {
+            workload.next(Some(fiber.last_chaotic_result.take().unwrap_or(op_result)));
+        }
+        Ok(())
     }
 
     /// Drain in-flight statements on all fibers. Used before reopen.
@@ -1480,7 +1531,7 @@ impl Whopper {
                 let Some(op_result) = self.step_drained_statement(fiber_idx) else {
                     continue;
                 };
-                self.finalize_drained_statement(fiber_idx, op_result);
+                self.finalize_drained_statement(fiber_idx, op_result)?;
             }
             self.io.step()?;
             drain_iterations += 1;
@@ -1540,6 +1591,7 @@ impl Whopper {
             "Database restarted with {} fibers",
             self.context.fibers.len()
         );
+        self.check_fts_after_reopen()?;
         Ok(())
     }
 
@@ -1686,9 +1738,15 @@ impl Whopper {
 
         for i in 0..self.max_connections {
             let conn = db
-                .connect()
+                .connect(
+                    ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
+                        self.encryption_opts
+                            .as_ref()
+                            .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
+                            .transpose()?,
+                    ),
+                )
                 .map_err(|e| anyhow::anyhow!("Failed to create fiber connection {}: {}", i, e))?;
-            let conn = may_be_set_encryption(conn, &self.encryption_opts)?;
             self.context.fibers.push(SimulatorFiber {
                 connection: conn,
                 yield_injector: Arc::new(SimulatorYieldInjector::new(fiber_yield_seed(
@@ -1707,17 +1765,6 @@ impl Whopper {
 
         Ok(())
     }
-}
-
-fn may_be_set_encryption(
-    conn: Arc<Connection>,
-    opts: &Option<EncryptionOpts>,
-) -> anyhow::Result<Arc<Connection>> {
-    if let Some(opts) = opts {
-        conn.pragma_update("cipher", format!("'{}'", opts.cipher.clone()))?;
-        conn.pragma_update("hexkey", format!("'{}'", opts.hexkey.clone()))?;
-    }
-    Ok(conn)
 }
 
 pub fn create_initial_indexes(rng: &mut ChaCha8Rng, tables: &[Table]) -> Vec<CreateIndex> {

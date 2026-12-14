@@ -1,5 +1,6 @@
 use super::{
-    BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend, parse_list_output,
+    BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend,
+    check_process_crash, parse_list_output,
 };
 use crate::backends::DefaultDatabaseResolver;
 use crate::parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation};
@@ -16,10 +17,8 @@ use tokio::time::timeout;
 
 const TURSO_CLI_EXPERIMENTAL_FLAGS: &[&str] = &[
     "--experimental-views",
-    "--experimental-custom-types",
     "--experimental-attach",
     "--experimental-index-method",
-    "--experimental-generated-columns",
     "--experimental-vacuum",
     "--experimental-without-rowid",
 ];
@@ -100,7 +99,9 @@ impl SqlBackend for CliBackend {
     }
 
     fn capabilities(&self) -> HashSet<Capability> {
-        Capability::all_set()
+        let mut capabilities = Capability::all_set();
+        capabilities.remove(&Capability::CustomTypes);
+        capabilities
     }
 
     fn is_sqlite(&self) -> bool {
@@ -225,10 +226,12 @@ impl CliDatabaseInstance {
     }
 
     fn normalize_sqlite_dot_command_output(dot_command: &str, stdout: &str) -> Vec<Vec<String>> {
+        // The command can have arguments, such as `.schema foo`.
+        let command = dot_command.split_whitespace().next().unwrap_or_default();
         stdout
             .lines()
             .filter(|line| !line.is_empty())
-            .map(|line| match dot_command {
+            .map(|line| match command {
                 ".tables" => vec![Self::collapse_repeated_spaces(line)],
                 ".schema" => vec![Self::normalize_sqlite_schema_line(line)],
                 _ => vec![line.to_string()],
@@ -322,6 +325,7 @@ impl CliDatabaseInstance {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let exit_success = output.status.success();
+        check_process_crash(output.status, &stderr)?;
 
         // Detect errors from output text
         let has_stderr_error =
@@ -416,8 +420,7 @@ impl DatabaseInstance for CliDatabaseInstance {
 }
 
 /// Normalize shell-decorated error output to the message `sqlite3_errmsg`
-/// would report, matching what the rust backend surfaces: parse errors read
-/// `Parse error: <message>`, runtime errors are the bare message.
+/// would report, matching what the rust backend surfaces: the bare message.
 ///
 /// The sqlite3 shell prints `Parse error near line N: <message>` followed by
 /// source-context lines, and `Runtime error near line N: <message> (<code>)`.
@@ -431,7 +434,7 @@ fn normalize_cli_error(raw: &str) -> String {
         // Older tursodb shells wrapped everything in a generic "Error: ".
         let line = line.strip_prefix("Error: ").unwrap_or(line);
         if let Some(message) = strip_shell_error_prefix(line, "Parse error") {
-            return format!("Parse error: {message}");
+            return message.to_string();
         }
         if let Some(message) = strip_shell_error_prefix(line, "Runtime error") {
             return strip_result_code(message).to_string();
@@ -549,7 +552,7 @@ mod tests {
             normalize_cli_error(
                 "Parse error near line 4: no such table: nosuch\n  CREATE TABLE...\n     ^--- error here"
             ),
-            "Parse error: no such table: nosuch"
+            "no such table: nosuch"
         );
     }
 
@@ -572,10 +575,10 @@ mod tests {
     }
 
     #[test]
-    fn normalize_tursodb_miette_parse_error_keeps_parse_prefix() {
+    fn normalize_tursodb_miette_error() {
         assert_eq!(
-            normalize_cli_error("  × Parse error: no such table: main.nosuch"),
-            "Parse error: no such table: main.nosuch"
+            normalize_cli_error("  × no such table: main.nosuch"),
+            "no such table: main.nosuch"
         );
     }
 

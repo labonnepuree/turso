@@ -1,38 +1,50 @@
+use crate::ast::{
+    self, Expr, FrameBound, FrameClause, FrameMode, ResolveType, SortOrder, SubqueryType,
+};
+use crate::namespace::NamespaceRef;
 use crate::{
-    alloc::{self, TursoIteratorExt, TursoVecExt},
+    alloc::{self, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt},
     function::{AccumulatorFunc, AggFunc},
     schema::{
-        BTreeTable, ColDef, Column, FromClauseSubquery, Index, PseudoCursorType, RecursiveCteInput,
-        Schema, Table, ROWID_SENTINEL,
+        BTreeTable, ColDef, Column, FromClauseSubquery, Index, ParenthesizedJoinColumnVisibility,
+        PseudoCursorType, RecursiveCteInput, RenamedColumn, Table, ROWID_SENTINEL,
+        SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
-        collate::{get_collseq_from_expr, CollationSeq},
-        emitter::UpdateRowSource,
-        expr::{as_binary_components, expr_data_type, get_expr_affinity, StorageClassMask},
-        expression_index::{normalize_expr_for_index_matching, single_table_column_usage},
-        optimizer::constraints::{BinaryExprSide, SeekRangeConstraint},
+        collate::{expr_text_collation, CollationSeq},
+        emitter::{Resolver, UpdateRowSource},
+        expr::{
+            as_binary_components, expr_data_type, get_expr_affinity, lookup_unqualified_column,
+            StorageClassMask,
+        },
+        expr_context::{ExprContext, TableMetadata},
+        expression_index::{index_expression_position, schema_expr_is, single_table_column_usage},
+        optimizer::{
+            constraints::{BinaryExprSide, SeekRangeConstraint},
+            AvailableIndexes,
+        },
         planner::determine_where_to_eval_term,
     },
+    types::KeyInfo,
     types::SeekOp,
     util::exprs_are_equivalent,
     vdbe::{
         affinity::{self, Affinity},
-        builder::{CursorKey, CursorType, ProgramBuilder},
-        insn::{HashDistinctData, Insn},
+        builder::{CursorKey, CursorType, ProgramBuilder, Subroutine},
+        insn::{CmpInsFlags, HashDistinctData, Insn},
         BranchOffset, CursorID,
     },
-    Result, VirtualTable, MAIN_DB_ID,
+    Result, VirtualTable, MAIN_DB_ID, TEMP_DB_ID,
 };
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::{cmp::Ordering, marker::PhantomData, sync::Arc};
-use turso_parser::ast::{
-    self, Expr, FrameBound, FrameClause, FrameMode, ResolveType, SortOrder, SubqueryType,
-};
 
-use turso_parser::ast::TableInternalId;
+use crate::ast::TableInternalId;
 
 use super::emitter::OperationMode;
+use super::expr::expr_type::{query_column_type, type_ordering, ExprType};
+use super::expr::{skip_parens_and_collate, unwrap_parens};
 
 /// Infer the affinity of a subquery result column from its expression.
 ///
@@ -44,8 +56,12 @@ use super::emitter::OperationMode;
 ///
 /// The affinity (and whether it's a real declared one) determines comparison
 /// behavior in IN expressions, etc.
-fn infer_type_from_expr(expr: &ast::Expr, tables: Option<&TableReferences>) -> Affinity {
-    get_expr_affinity(expr, tables, None)
+fn infer_type_from_expr(
+    expr: &ast::Expr,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Affinity {
+    get_expr_affinity(expr, &ExprContext::new(tables, resolver))
 }
 
 /// Computes the affinity of column `i` of a compound (UNION/INTERSECT/EXCEPT)
@@ -58,20 +74,29 @@ fn infer_type_from_expr(expr: &ast::Expr, tables: Option<&TableReferences>) -> A
 /// (TEXT affinity + a numeric arm, or numeric affinity + a text arm), in which
 /// case it is downgraded to BLOB (none) so the column is compared by storage
 /// class.
-pub(super) fn compound_column_affinity(arms: &[&SelectPlan], i: usize) -> Affinity {
+pub(super) fn compound_column_affinity(
+    arms: &[&SelectPlan],
+    i: usize,
+    resolver: &Resolver,
+) -> Affinity {
     if arms.is_empty() {
         return Affinity::None;
     }
     let col_affinities = |arm: &SelectPlan| {
         arm.result_columns
             .get(i)
-            .map(|rc| get_expr_affinity(&rc.expr, Some(&arm.table_references), None))
+            .map(|rc| {
+                get_expr_affinity(
+                    &rc.expr,
+                    &ExprContext::new(Some(&arm.table_references), resolver),
+                )
+            })
             .unwrap_or(Affinity::None)
     };
     let col_data_type = |arm: &SelectPlan| {
         arm.result_columns
             .get(i)
-            .map(|rc| expr_data_type(&rc.expr, Some(&arm.table_references)))
+            .map(|rc| expr_data_type(&rc.expr, &TableMetadata::new(Some(&arm.table_references))))
             .unwrap_or(StorageClassMask::from_null())
     };
 
@@ -109,8 +134,15 @@ pub struct ResultSetColumn {
     /// a simple column reference. This preserves the verbatim SQL text
     /// (e.g. "f1+F2") as the column name, matching SQLite behavior.
     pub implicit_column_name: Option<String>,
+    /// The name of a column reference without an alias, as written and
+    /// without its table: `X` in `SELECT t.X`, `rowid` in `SELECT rowid`.
+    /// It names the column in a FROM subquery or a CTE.
+    pub(crate) written_name: Option<String>,
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub contains_aggregates: bool,
+    /// The type of this column of a VALUES list, when it is the schema's type
+    /// for conditions. `expr` is only a placeholder in a VALUES list.
+    pub(crate) values_condition_type: Option<ExprType>,
 }
 
 impl ResultSetColumn {
@@ -118,27 +150,83 @@ impl ResultSetColumn {
         if let Some(alias) = &self.alias {
             return Some(alias);
         }
-        match &self.expr {
-            ast::Expr::Column { table, column, .. } => {
+        // SQLite's parser keeps no node for parentheses, so `(t.x)` is named x.
+        self.expr_name(unwrap_parens(&self.expr).unwrap_or(&self.expr), tables)
+    }
+
+    /// The name of the column this result column gives a view or CREATE
+    /// TABLE AS. SQLite's sqlite3ColumnsFromExprList() names it after it resolves
+    /// names: unlike `name`, it also looks through COLLATE, so
+    /// `t.x COLLATE nocase` is named x. The result set itself is named by
+    /// `name`, as SQLite's sqlite3GenerateColumnNames() names it
+    /// `t.x COLLATE nocase`.
+    pub fn output_column_name<'a>(&'a self, tables: &'a TableReferences) -> Option<&'a str> {
+        if let Some(alias) = &self.alias {
+            return Some(alias);
+        }
+        self.expr_name(skip_parens_and_collate(&self.expr), tables)
+    }
+
+    /// The name of the column this result column gives a FROM subquery or a
+    /// CTE. SQLite's sqlite3ColumnsFromExprList() names it before it resolves
+    /// names, so a column reference has its name as written: `rowid` and
+    /// `t.X` are named rowid and X, also when the table has a rowid alias
+    /// column.
+    pub(crate) fn subquery_column_name<'a>(
+        &'a self,
+        tables: &'a TableReferences,
+    ) -> Option<&'a str> {
+        if let Some(name) = self.alias.as_ref().or(self.written_name.as_ref()) {
+            return Some(name);
+        }
+        self.output_column_name(tables)
+    }
+
+    /// The name of `expr`, which is this column's expression or a part of it
+    /// that names the column: the name of a column reference, else
+    /// `implicit_column_name`.
+    fn expr_name<'a>(
+        &'a self,
+        expr: &'a ast::Expr,
+        tables: &'a TableReferences,
+    ) -> Option<&'a str> {
+        match expr {
+            ast::Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
                 if let Some(joined_table_ref) = tables.find_joined_table_by_internal_id(*table) {
                     if let Operation::IndexMethodQuery(module) = &joined_table_ref.op {
                         if module.covered_columns.contains_key(column) {
                             return None;
                         }
                     }
+                    // Fall back to `implicit_column_name` when an expression
+                    // (such as an inner window function or aggregate) was
+                    // pushed into an unnamed internal subquery column.
                     joined_table_ref
                         .table
                         .get_column_at(*column)
                         .unwrap()
                         .name
                         .as_deref()
+                        .or(self.implicit_column_name.as_deref())
                 } else {
                     // Column references an outer query table (correlated subquery).
                     let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
-                    table_ref.get_column_at(*column)?.name.as_deref()
+                    table_ref
+                        .get_column_at(*column)?
+                        .name
+                        .as_deref()
+                        .or(self.implicit_column_name.as_deref())
                 }
             }
-            ast::Expr::RowId { table, .. } => {
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } => {
                 // If there is a rowid alias column, use its name
                 let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
                 if let Table::BTree(table) = &table_ref {
@@ -156,17 +244,10 @@ impl ResultSetColumn {
         }
     }
 
-    /// Returns the column name, falling back to the expression's display form.
-    pub fn name_or_expr(&self, tables: &TableReferences) -> String {
-        self.name(tables)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| self.expr.to_string())
-    }
-
     /// Returns the canonical short type name for this column's affinity,
     /// matching SQLite's `azType[]` in `createTableStmt()` (build.c).
-    pub fn declared_type(&self, tables: &TableReferences) -> &'static str {
-        get_expr_affinity(&self.expr, Some(tables), None).short_type_name()
+    pub fn declared_type(&self, tables: &TableReferences, resolver: &Resolver) -> &'static str {
+        get_expr_affinity(&self.expr, &ExprContext::new(Some(tables), resolver)).short_type_name()
     }
 }
 
@@ -186,6 +267,90 @@ pub struct GroupBy {
     pub sort_elided: bool,
     /// having clause split into a vec at 'AND' boundaries.
     pub having: Option<Vec<ast::Expr>>,
+    /// Columns of this query's tables that are read by subqueries running once
+    /// per group. The table scan has moved on by then, so each group saves
+    /// these values, like the columns of its result row.
+    pub columns_read_by_group_subqueries: Vec<ast::Expr>,
+    /// True when the optimizer added this GROUP BY while unnesting a subquery.
+    pub synthesized: bool,
+}
+
+/// The JOIN that supplied a term and whether that JOIN keeps unmatched rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinOrigin {
+    /// An ON or USING term from an inner join.
+    Inner(TableInternalId),
+    /// An ON or USING term from an outer join.
+    Outer(TableInternalId),
+}
+
+impl JoinOrigin {
+    pub fn new(right_table: TableInternalId, is_outer: bool) -> Self {
+        if is_outer {
+            Self::Outer(right_table)
+        } else {
+            Self::Inner(right_table)
+        }
+    }
+
+    /// Get the right table of the JOIN.
+    pub fn right_table(self) -> TableInternalId {
+        match self {
+            Self::Inner(table) | Self::Outer(table) => table,
+        }
+    }
+
+    /// Get the right table only when the JOIN is outer.
+    pub fn outer_table(self) -> Option<TableInternalId> {
+        match self {
+            Self::Inner(_) => None,
+            Self::Outer(table) => Some(table),
+        }
+    }
+
+    /// Whether the JOIN is outer.
+    pub fn is_outer(self) -> bool {
+        matches!(self, Self::Outer(_))
+    }
+}
+
+/// The SQL source that supplied a term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhereTermOrigin {
+    /// A term from a WHERE clause.
+    Where,
+    /// A term from an ON or USING clause.
+    ///
+    /// An outer-join term must run in its right-table loop, even when it reads
+    /// only left tables. An earlier check can remove a required NULL row.
+    Join(JoinOrigin),
+    /// A hidden-column constraint made from a table-function argument.
+    ///
+    /// This term also has a join origin. The separate variant lets the
+    /// unmatched-right read rebuild the argument instead of treating it as an ON term.
+    TableFunction(JoinOrigin),
+}
+
+impl WhereTermOrigin {
+    /// Get the join origin when the term belongs to a join source.
+    pub fn join_origin(self) -> Option<JoinOrigin> {
+        match self {
+            Self::Where => None,
+            Self::Join(origin) | Self::TableFunction(origin) => Some(origin),
+        }
+    }
+
+    pub fn is_outer_join(self) -> bool {
+        self.join_origin().is_some_and(JoinOrigin::is_outer)
+    }
+
+    /// Get the table for a table-function argument.
+    pub fn table_function_table(self) -> Option<TableInternalId> {
+        match self {
+            Self::TableFunction(origin) => Some(origin.right_table()),
+            Self::Where | Self::Join(_) => None,
+        }
+    }
 }
 
 /// In a query plan, WHERE clause conditions and JOIN conditions are all folded into a vector of WhereTerm.
@@ -198,26 +363,8 @@ pub struct GroupBy {
 pub struct WhereTerm {
     /// The original condition expression.
     pub expr: ast::Expr,
-    /// For normal JOIN conditions (ON or WHERE clauses), we break them up into individual [WhereTerm] conditions
-    /// and let the optimizer determine when each should be evaluated based on the tables they reference.
-    /// See e.g. [EvalAt].
-    /// For example, in "SELECT * FROM x JOIN y WHERE x.a = 2", we want to evaluate x.a = 2 right after opening x
-    /// since it only depends on x.
-    ///
-    /// However, OUTER JOIN conditions require special handling. Consider:
-    ///   SELECT * FROM t LEFT JOIN s ON t.a = 2
-    ///
-    /// Even though t.a = 2 only references t, we cannot evaluate it during t's loop and skip rows where t.a != 2.
-    /// Instead, we must:
-    /// 1. Process ALL rows from t
-    /// 2. For each t row where t.a != 2, emit NULL values for s's columns
-    /// 3. For each t row where t.a = 2, emit the actual s values
-    ///
-    /// This means the condition must be evaluated during s's loop, regardless of which tables it references.
-    /// We track this requirement using [WhereTerm::from_outer_join], which contains the [TableInternalId] of the
-    /// right-side table of the OUTER JOIN (in this case, s). When evaluating conditions, if [WhereTerm::from_outer_join]
-    /// is set, we force evaluation to happen during that table's loop.
-    pub from_outer_join: Option<TableInternalId>,
+    /// The clause or table function that supplied this term.
+    pub origin: WhereTermOrigin,
     /// Whether the condition has been consumed by the optimizer in some way, and it should not be evaluated
     /// in the normal place where WHERE terms are evaluated.
     /// A term may have been consumed e.g. if:
@@ -232,11 +379,12 @@ impl WhereTerm {
         join_order: &[JoinOrderMember],
         subqueries: &[NonFromClauseSubquery],
         table_references: Option<&TableReferences>,
+        resolver: &Resolver,
     ) -> bool {
         if self.consumed {
             return false;
         }
-        let Ok(eval_at) = self.eval_at(join_order, subqueries, table_references) else {
+        let Ok(eval_at) = self.eval_at(join_order, subqueries, table_references, resolver) else {
             return false;
         };
         eval_at == EvalAt::BeforeLoop
@@ -248,11 +396,12 @@ impl WhereTerm {
         join_order: &[JoinOrderMember],
         subqueries: &[NonFromClauseSubquery],
         table_references: Option<&TableReferences>,
+        resolver: &Resolver,
     ) -> bool {
         if self.consumed {
             return false;
         }
-        let Ok(eval_at) = self.eval_at(join_order, subqueries, table_references) else {
+        let Ok(eval_at) = self.eval_at(join_order, subqueries, table_references, resolver) else {
             return false;
         };
         eval_at == EvalAt::Loop(loop_idx)
@@ -263,8 +412,9 @@ impl WhereTerm {
         join_order: &[JoinOrderMember],
         subqueries: &[NonFromClauseSubquery],
         table_references: Option<&TableReferences>,
+        resolver: &Resolver,
     ) -> Result<EvalAt> {
-        determine_where_to_eval_term(self, join_order, subqueries, table_references)
+        determine_where_to_eval_term(self, join_order, subqueries, table_references, resolver)
     }
 }
 
@@ -272,7 +422,7 @@ impl From<Expr> for WhereTerm {
     fn from(value: Expr) -> Self {
         Self {
             expr: value,
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }
     }
@@ -314,6 +464,8 @@ impl Ord for EvalAt {
 pub enum SubqueryEvalPhase {
     BeforeLoop,
     Loop(usize),
+    /// Evaluate inside the row body so an unmatched-right scan runs it again.
+    RowOutput,
     GroupedOutput,
     UngroupedAggregateOutput,
     WindowOutput,
@@ -321,8 +473,9 @@ pub enum SubqueryEvalPhase {
     PostWriteReturning,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubqueryOrigin {
+    #[default]
     SelectList,
     SelectWhere,
     SelectGroupBy,
@@ -332,7 +485,7 @@ pub enum SubqueryOrigin {
     DmlWhere,
     DmlSet,
     DmlReturning,
-    TriggerWhen,
+    ExprWithoutFromClause,
 }
 
 impl SubqueryOrigin {
@@ -344,7 +497,7 @@ impl SubqueryOrigin {
             | SubqueryOrigin::SelectHaving
             | SubqueryOrigin::SelectOrderBy
             | SubqueryOrigin::SelectLimitOffset
-            | SubqueryOrigin::TriggerWhen => SubqueryEvalPhase::BeforeLoop,
+            | SubqueryOrigin::ExprWithoutFromClause => SubqueryEvalPhase::BeforeLoop,
             SubqueryOrigin::DmlWhere => SubqueryEvalPhase::BeforeLoop,
             SubqueryOrigin::DmlSet => SubqueryEvalPhase::PreWrite,
             SubqueryOrigin::DmlReturning => SubqueryEvalPhase::PostWriteReturning,
@@ -471,6 +624,18 @@ impl Plan {
         }
     }
 
+    /// Returns a mutable reference to the LIMIT of a SELECT plan. For a compound
+    /// SELECT it is the LIMIT of the whole compound.
+    /// Returns None for Delete/Update plans.
+    pub fn select_limit_mut(&mut self) -> Option<&mut Option<Box<Expr>>> {
+        match self {
+            Plan::Select(select_plan) => Some(&mut select_plan.limit),
+            Plan::CompoundSelect { limit, .. } => Some(limit),
+            Plan::RecursiveCte(plan) => Some(&mut plan.limit),
+            Plan::Delete(_) | Plan::Update(_) => None,
+        }
+    }
+
     /// Returns the result columns of a SELECT or compound SELECT plan. For a
     /// compound SELECT the columns of the right-most component are returned,
     /// since every component must agree on column count and naming.
@@ -513,10 +678,21 @@ impl Plan {
     /// SELECTs. DELETE and UPDATE plans have no outer-query references and
     /// always return an empty vector.
     pub fn used_outer_query_ref_ids(&self) -> Vec<TableInternalId> {
-        fn collect_from_select(plan: &SelectPlan, out: &mut Vec<TableInternalId>) {
+        self.used_outer_query_refs()
+            .iter()
+            .map(|outer_ref| outer_ref.internal_id)
+            .collect()
+    }
+
+    /// Returns every outer-query reference that this plan actually uses. For a
+    /// compound SELECT, the result spans all of its component SELECTs. DELETE
+    /// and UPDATE plans have no outer-query references and always return an
+    /// empty vector.
+    pub fn used_outer_query_refs(&self) -> Vec<&OuterQueryReference> {
+        fn collect_from_select<'a>(plan: &'a SelectPlan, out: &mut Vec<&'a OuterQueryReference>) {
             for outer_ref in plan.table_references.outer_query_refs().iter() {
                 if outer_ref.is_used() {
-                    out.push(outer_ref.internal_id);
+                    out.push(outer_ref);
                 }
             }
         }
@@ -532,8 +708,8 @@ impl Plan {
                 collect_from_select(right_most, &mut ids);
             }
             Plan::RecursiveCte(plan) => {
-                ids.extend(plan.initial_query.used_outer_query_ref_ids());
-                ids.extend(plan.recursive_query.used_outer_query_ref_ids());
+                ids.extend(plan.initial_query.used_outer_query_refs());
+                ids.extend(plan.recursive_query.used_outer_query_refs());
             }
             Plan::Delete(_) | Plan::Update(_) => {}
         }
@@ -542,19 +718,19 @@ impl Plan {
 
     /// Returns true if this plan or any of its subplans read from the given table.
     /// (Not for Delete/Update plans)
-    fn reads_table(&self, database_id: usize, table_name: &str) -> bool {
+    fn reads_table(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         match self {
-            Plan::Select(select_plan) => select_plan.reads_table(database_id, table_name),
+            Plan::Select(select_plan) => select_plan.reads_table(namespace, table_name),
             Plan::CompoundSelect {
                 left, right_most, ..
             } => {
                 left.iter()
-                    .any(|(select_plan, _)| select_plan.reads_table(database_id, table_name))
-                    || right_most.reads_table(database_id, table_name)
+                    .any(|(select_plan, _)| select_plan.reads_table(namespace, table_name))
+                    || right_most.reads_table(namespace, table_name)
             }
             Plan::RecursiveCte(plan) => {
-                plan.initial_query.reads_table(database_id, table_name)
-                    || plan.recursive_query.reads_table(database_id, table_name)
+                plan.initial_query.reads_table(namespace, table_name)
+                    || plan.recursive_query.reads_table(namespace, table_name)
             }
             Plan::Delete(_) | Plan::Update(_) => false,
         }
@@ -569,7 +745,14 @@ impl Plan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EphemeralRowidMode {
     /// The last result column is used as the rowid key.
-    FromResultColumns,
+    FromResultColumns {
+        /// Do not store a row whose key is NULL. The write set of an
+        /// UPDATE ... FROM can give such a row: an aggregate over no rows, or
+        /// a RIGHT JOIN row that matches no target row. SQLite's SRT_Upfrom
+        /// skips it in the same way. Other queries never give a NULL key, so
+        /// they do not emit the check.
+        skip_null_key: bool,
+    },
     /// Generate a fresh rowid for each inserted row.
     Auto,
 }
@@ -611,9 +794,7 @@ pub enum QueryDestination {
     /// Insert rows produced by a recursive CTE into its work queue.
     RecursiveCteQueue {
         cursor_id: CursorID,
-        index: Arc<Index>,
-        /// Result columns that determine which queued row is read next.
-        sort_keys: alloc::Vec<RecursiveCteQueueKey>,
+        queue: RecursiveCteQueue,
         /// Index of rows already produced by a recursive `UNION`.
         seen_rows: Option<(CursorID, Arc<Index>)>,
     },
@@ -628,6 +809,9 @@ pub enum QueryDestination {
         result_reg_start: usize,
         /// The number of registers that hold the result of the subquery.
         num_regs: usize,
+        /// The register that counts the stored rows, when a second row is an
+        /// error (see [ast::SubqueryType::RowValue]).
+        row_count_reg: Option<usize>,
     },
     /// The results of the query are stored in a RowSet (for DELETE operations with triggers).
     /// Rowids are added to the RowSet using RowSetAdd, then read back using RowSetRead.
@@ -637,6 +821,21 @@ pub enum QueryDestination {
     },
     /// Decision made at some point after query plan construction.
     Unset,
+}
+
+/// The B-tree that holds the work queue of a recursive CTE.
+#[derive(Debug, Clone)]
+pub enum RecursiveCteQueue {
+    /// Without ORDER BY, rows are read in the order they were added, so the
+    /// queue is an ephemeral rowid table, as in SQLite.
+    Fifo { table: Arc<BTreeTable> },
+    /// With ORDER BY, the queue is an ephemeral index keyed on the ORDER BY
+    /// terms, then a sequence number, then the result columns.
+    Ordered {
+        index: Arc<Index>,
+        /// Result columns that determine which queued row is read next.
+        sort_keys: alloc::Vec<RecursiveCteQueueKey>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -676,27 +875,140 @@ pub enum Distinctness {
     NonDistinct,
     /// The column is a DISTINCT column,
     /// and includes a translation context for handling duplicates.
-    Distinct { ctx: Option<DistinctCtx> },
+    Distinct {
+        ctx: Option<DistinctCtx>,
+        /// rows already come sorted by the distinct columns
+        ordered: bool,
+    },
+    /// `DISTINCT ON`: of the rows that follow each other with equal values in the first
+    /// `key_count` ORDER BY terms, only the first is returned.
+    DistinctOn { key_count: usize },
+    /// `DISTINCT ON` of a query whose rows arrive in ORDER BY order without a sort: of the
+    /// rows that follow each other with equal values in `keys`, only the first is returned.
+    DistinctOnRowsInOrder {
+        keys: Vec<ast::Expr>,
+        registers: Option<DistinctOnRegisters>,
+    },
 }
 
 impl Distinctness {
     pub fn from_ast(distinctness: Option<&ast::Distinctness>) -> Self {
         match distinctness {
-            Some(ast::Distinctness::Distinct) => Self::Distinct { ctx: None },
+            Some(ast::Distinctness::Distinct) => Self::Distinct {
+                ctx: None,
+                ordered: false,
+            },
             Some(ast::Distinctness::All) => Self::NonDistinct,
             None => Self::NonDistinct,
         }
     }
     pub fn is_distinct(&self) -> bool {
-        matches!(self, Distinctness::Distinct { .. })
+        !matches!(self, Distinctness::NonDistinct)
     }
+    pub fn is_distinct_on(&self) -> bool {
+        matches!(
+            self,
+            Distinctness::DistinctOn { .. } | Distinctness::DistinctOnRowsInOrder { .. }
+        )
+    }
+    pub fn is_ordered(&self) -> bool {
+        matches!(self, Distinctness::Distinct { ordered: true, .. })
+    }
+    pub fn set_ordered(&mut self, value: bool) {
+        if let Distinctness::Distinct { ordered, .. } = self {
+            *ordered = value;
+        }
+    }
+}
+
+/// Registers that DISTINCT ON uses to tell whether a row starts a new group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DistinctOnRegisters {
+    /// The key of the last row that was returned.
+    reg_previous_key_start: usize,
+    /// The key of the current row.
+    pub reg_key_start: usize,
+    /// 0 until a row has been returned.
+    reg_has_previous_key: usize,
+    key_count: usize,
+}
+
+impl DistinctOnRegisters {
+    pub fn alloc(program: &mut ProgramBuilder, key_count: usize) -> Self {
+        let registers = Self {
+            // `Insn::Compare` needs its first run of registers to come before its second.
+            reg_previous_key_start: program.alloc_registers(key_count),
+            reg_key_start: program.alloc_registers(key_count),
+            reg_has_previous_key: program.alloc_register(),
+            key_count,
+        };
+        program.emit_insn(Insn::Integer {
+            value: 0,
+            dest: registers.reg_has_previous_key,
+        });
+        registers
+    }
+
+    /// Jumps to `label_skip_row` when the key at `reg_key_start` equals the key of the last
+    /// row that was returned.
+    pub fn emit_skip_unless_first_row_of_group(
+        &self,
+        program: &mut ProgramBuilder,
+        key_collations: Vec<CollationSeq>,
+        label_skip_row: BranchOffset,
+    ) {
+        let label_new_group = program.allocate_label();
+        program.emit_insn(Insn::IfNot {
+            reg: self.reg_has_previous_key,
+            target_pc: label_new_group,
+            jump_if_null: true,
+        });
+        program.emit_insn(Insn::Compare {
+            start_reg_a: self.reg_previous_key_start,
+            start_reg_b: self.reg_key_start,
+            count: self.key_count,
+            key_info: key_collations
+                .into_iter()
+                .map(|collation| KeyInfo {
+                    sort_order: SortOrder::Asc,
+                    collation,
+                    nulls_order: None,
+                })
+                .collect(),
+        });
+        program.emit_insn(Insn::Jump {
+            target_pc_lt: label_new_group,
+            target_pc_eq: label_skip_row,
+            target_pc_gt: label_new_group,
+        });
+        program.preassign_label_to_next_insn(label_new_group);
+        program.emit_insn(Insn::Integer {
+            value: 1,
+            dest: self.reg_has_previous_key,
+        });
+        program.emit_insn(Insn::Copy {
+            src_reg: self.reg_key_start,
+            dst_reg: self.reg_previous_key_start,
+            extra_amount: self.key_count - 1,
+        });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DistinctMethod {
+    Hash {
+        hash_table_id: usize,
+    },
+    Ordered {
+        previous_key_reg: usize,
+        has_previous_reg: usize,
+    },
 }
 
 /// Translation context for handling DISTINCT columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DistinctCtx {
-    /// Hash table id used to deduplicate results.
-    pub hash_table_id: usize,
+    pub method: DistinctMethod,
     /// Collations for each distinct key column.
     pub collations: Vec<CollationSeq>,
     /// The label for the on conflict branch.
@@ -705,21 +1017,106 @@ pub struct DistinctCtx {
 }
 
 impl DistinctCtx {
+    pub fn new(
+        program: &mut ProgramBuilder,
+        collations: Vec<CollationSeq>,
+        ordered: bool,
+    ) -> Result<Self> {
+        if let Some(collation) = collations.iter().find(|collation| !collation.can_hash()) {
+            crate::bail_parse_error!("DISTINCT does not support the custom collation {collation}");
+        }
+        let method = if ordered {
+            DistinctMethod::Ordered {
+                previous_key_reg: program.alloc_registers(collations.len()),
+                has_previous_reg: program.alloc_register(),
+            }
+        } else {
+            DistinctMethod::Hash {
+                hash_table_id: program.alloc_hash_table_id(),
+            }
+        };
+        Ok(Self {
+            method,
+            collations,
+            label_on_conflict: program.allocate_label(),
+        })
+    }
+
+    pub fn is_ordered(&self) -> bool {
+        matches!(self.method, DistinctMethod::Ordered { .. })
+    }
+
+    // a subquery can run many times, so we reset every time
+    pub fn emit_reset(&self, program: &mut ProgramBuilder) {
+        match &self.method {
+            DistinctMethod::Hash { hash_table_id } => {
+                program.emit_insn(Insn::HashClear {
+                    hash_table_id: *hash_table_id,
+                });
+            }
+            DistinctMethod::Ordered {
+                has_previous_reg, ..
+            } => {
+                program.emit_insn(Insn::Integer {
+                    value: 0,
+                    dest: *has_previous_reg,
+                });
+            }
+        }
+    }
+
     pub fn emit_deduplication_insns(
         &self,
         program: &mut ProgramBuilder,
         num_regs: usize,
         start_reg: usize,
     ) {
-        program.emit_insn(Insn::HashDistinct {
-            data: Box::new(HashDistinctData {
-                hash_table_id: self.hash_table_id,
-                key_start_reg: start_reg,
-                num_keys: num_regs,
-                collations: self.collations.clone(),
-                target_pc: self.label_on_conflict,
-            }),
-        });
+        match &self.method {
+            DistinctMethod::Hash { hash_table_id } => {
+                program.emit_insn(Insn::HashDistinct {
+                    data: Box::new(HashDistinctData {
+                        hash_table_id: *hash_table_id,
+                        key_start_reg: start_reg,
+                        num_keys: num_regs,
+                        collations: self.collations.clone(),
+                        target_pc: self.label_on_conflict,
+                    }),
+                });
+            }
+            DistinctMethod::Ordered {
+                previous_key_reg,
+                has_previous_reg,
+            } => {
+                let new_key = program.allocate_label();
+                program.emit_insn(Insn::IfNot {
+                    reg: *has_previous_reg,
+                    target_pc: new_key,
+                    jump_if_null: true,
+                });
+                for (i, collation) in self.collations.iter().enumerate() {
+                    program.emit_insn(Insn::Ne {
+                        lhs: previous_key_reg + i,
+                        rhs: start_reg + i,
+                        target_pc: new_key,
+                        flags: CmpInsFlags::default().null_eq(),
+                        collation: collation.clone(),
+                    });
+                }
+                program.emit_insn(Insn::Goto {
+                    target_pc: self.label_on_conflict,
+                });
+                program.preassign_label_to_next_insn(new_key);
+                program.emit_insn(Insn::Copy {
+                    src_reg: start_reg,
+                    dst_reg: *previous_key_reg,
+                    extra_amount: num_regs - 1,
+                });
+                program.emit_insn(Insn::Integer {
+                    value: 1,
+                    dest: *has_previous_reg,
+                });
+            }
+        }
     }
 }
 
@@ -733,8 +1130,8 @@ pub struct MinMaxDef {
     pub func: AggFunc,
     pub argument: ast::Expr,
     pub order: SortOrder,
-    /// Explicit COLLATE override, if any. `None` means use the column default.
-    pub collation: Option<CollationSeq>,
+    /// The collation that orders the argument values.
+    pub collation: CollationSeq,
 }
 
 #[derive(Debug, Clone)]
@@ -743,7 +1140,7 @@ pub enum SimpleAggregate {
     Count,
     /// `SELECT min(expr) FROM …` or `SELECT max(expr) FROM …` — the optimizer
     /// will pick an index that delivers rows in the right order so the emitter
-    /// only needs to read the first (non-NULL for MIN) row.
+    /// only needs to read the first non-NULL row.
     MinMax(Box<MinMaxDef>),
 }
 
@@ -774,10 +1171,14 @@ pub struct SelectPlan {
     /// whether the query is DISTINCT
     pub distinctness: Distinctness,
     /// values: https://sqlite.org/syntax/select-core.html
-    pub values: Vec<Vec<Expr>>,
+    // The parser gives these expressions boxed. Unboxing them copies each one.
+    #[allow(clippy::vec_box)]
+    pub values: Vec<Vec<Box<Expr>>>,
     /// The window definition and all window functions associated with it. There is at most one
     /// window per SELECT. If the original query contains more, they are pushed down into subqueries.
-    pub window: Option<Window>,
+    /// Boxed because only queries with window functions have a window, and each move of a
+    /// `SelectPlan` would copy its 152 bytes.
+    pub window: Option<Box<Window>>,
     /// Subqueries that appear in any part of the query apart from the FROM clause
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Estimated number of times this SELECT will be invoked by its parent scope.
@@ -795,14 +1196,24 @@ pub struct SelectPlan {
     /// When set, this query is a simple aggregate (COUNT(*), MIN, or MAX)
     /// that can be satisfied without a full table scan.
     pub simple_aggregate: Option<SimpleAggregate>,
-    /// Parameters from EXISTS subquery result columns that were dropped during
-    /// semi/anti-join unnesting. These need to be registered in the program's
-    /// parameter list even though no code is emitted for them, so that bind-time
-    /// validation (`has_slot`) succeeds.
-    pub phantom_params: Vec<ast::Variable>,
+    /// The error that coding this query reports, which binding held (see
+    /// [crate::translate::expr::QueryBindContext::codegen_error]).
+    pub(crate) codegen_error: Option<crate::LimboError>,
 }
 
 impl SelectPlan {
+    /// The expressions that give result column `column` its values: that of
+    /// every row of a VALUES list, whose result columns hold only
+    /// placeholders, or else the result column's expression.
+    pub fn column_exprs(&self, column: usize) -> impl Iterator<Item = &ast::Expr> + Clone {
+        let values = self.values.iter().map(move |row| row[column].as_ref());
+        let result_column = self
+            .values
+            .is_empty()
+            .then(|| &self.result_columns[column].expr);
+        values.chain(result_column)
+    }
+
     pub fn joined_tables(&self) -> &[JoinedTable] {
         self.table_references.joined_tables()
     }
@@ -828,19 +1239,19 @@ impl SelectPlan {
                 })
     }
 
-    fn reads_table(&self, database_id: usize, table_name: &str) -> bool {
+    fn reads_table(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.table_references.joined_tables().iter().any(|table| {
-            table.matches(database_id, table_name)
+            table.matches(namespace, table_name)
                 || match &table.table {
                     Table::FromClauseSubquery(subquery) => {
-                        subquery.plan.reads_table(database_id, table_name)
+                        subquery.plan.reads_table(namespace, table_name)
                     }
                     Table::BTree(_) | Table::Virtual(_) | Table::RecursiveCteInput(_) => false,
                 }
         }) || self
             .non_from_clause_subqueries
             .iter()
-            .any(|subquery| subquery.reads_table(database_id, table_name))
+            .any(|subquery| subquery.reads_table(namespace, table_name))
     }
 }
 
@@ -851,6 +1262,11 @@ pub enum DmlSafetyReason {
     UpdateFrom,
     /// Triggers exist, so we lock in target rows before writing.
     Trigger,
+    /// The statement has a RETURNING clause. SQLite implements RETURNING as a
+    /// trigger, so it collects the rowids first and then writes the rows in
+    /// rowid order. Matching that order decides which row an OR IGNORE
+    /// conflict keeps and the order of the RETURNING rows.
+    Returning,
     /// WHERE has a subquery, so we lock in target rows before writing.
     SubqueryInWhere,
     /// The plan reads rowids from multiple index branches (multi-index scan).
@@ -863,6 +1279,9 @@ pub enum DmlSafetyReason {
     /// so writes could invalidate the live iterator.
     IndexMethodNotMaterialized,
     FkCascade,
+    /// Foreign key constraints are on and the UPDATE changes a child key or a parent
+    /// key. SQLite then collects the rowids first and updates the rows in rowid order.
+    ForeignKeyChange,
 }
 
 /// Safety decisions made while planning UPDATE/DELETE.
@@ -909,32 +1328,22 @@ pub struct DeletePlan {
 #[derive(Debug, Clone)]
 pub struct UpdateSetClause {
     pub column_index: usize,
-    /// Original user-visible SET expression.
+    /// Names the SET list used for this column, as written. UPDATE OF triggers
+    /// match against these, so `SET rowid` and `SET id` differ even when `id` is
+    /// the INTEGER PRIMARY KEY.
+    pub column_names: Vec<ast::Name>,
+    /// The SET value. In UPDATE ... FROM, this reads the column of the
+    /// scratch table that the write-set SELECT fills with the value.
     pub expr: Box<ast::Expr>,
-    /// In UPDATE FROM, SET clause expressions are rewritten to read from the
-    /// scratch table populated before the write loop.
-    ///
-    /// For example, `UPDATE t SET a = s.x + 1 FROM s WHERE t.id = s.id` rewrites
-    /// the SET expression `s.x + 1` (a column reference into the FROM table + a literal 1) into a
-    /// `Column` read from the ephemeral scratch table that was populated during
-    /// the collection phase. That column in the scratch table contains the evaluated result
-    /// of s.x + 1.
-    pub update_from_result: Option<Box<ast::Expr>>,
 }
 
 impl UpdateSetClause {
-    pub fn new(column_index: usize, expr: Box<ast::Expr>) -> Self {
+    pub fn new(column_index: usize, column_name: ast::Name, expr: Box<ast::Expr>) -> Self {
         Self {
             column_index,
+            column_names: vec![column_name],
             expr,
-            update_from_result: None,
         }
-    }
-
-    /// If UPDATE ... FROM, the this is the materialized result of a SET clause expression derived from the FROM clause;
-    /// otherwise, it is the original expression.
-    pub fn emitted_expr(&self) -> &ast::Expr {
-        self.update_from_result.as_deref().unwrap_or(&self.expr)
     }
 }
 
@@ -960,6 +1369,10 @@ pub struct UpdatePlan {
     pub or_conflict: Option<ResolveType>,
     /// SET clause assignments
     pub set_clauses: Vec<UpdateSetClause>,
+    /// For a STRICT target table, the source of each SET value, indexed by
+    /// column. It is found before UPDATE ... FROM moves the SET values into
+    /// its write-set SELECT.
+    pub set_value_sources: Vec<crate::dialect::CastSource>,
     pub where_clause: Vec<WhereTerm>,
     /// Optional RETURNING clause.
     pub returning: Option<Vec<ResultSetColumn>>,
@@ -972,24 +1385,26 @@ pub struct UpdatePlan {
     /// cell of CDC table. This field is present only for update plans created for
     /// ALTER TABLE when CDC mode has "updates" values.
     pub cdc_update_alter_statement: Option<String>,
-    /// Subqueries that appear in the WHERE clause (for non-ephemeral path)
+    /// The subqueries that the UPDATE runs. In UPDATE ... FROM, these are the
+    /// subqueries of RETURNING; the write-set SELECT has the others. In a plain
+    /// UPDATE, these are the subqueries of SET, WHERE and RETURNING, until a
+    /// write-set SELECT takes the WHERE subqueries.
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this UPDATE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
+    /// The checks of row-level security that each new row must pass.
+    pub(crate) row_checks: Vec<crate::translate::row_security::RowCheck>,
 }
 
 impl UpdatePlan {
     /// Combine the UPDATE target (always first) and the `FROM`-clause tables
     /// into one `TableReferences` — the read-side scope used for planning
     /// outer-`WHERE` subqueries, `EXPLAIN QUERY PLAN`, and rendering the plan
-    /// back to SQL text via `ToTokens`.
+    /// back to SQL text via `WriteSql`.
     /// The plan stores the two separately because the write-side emitter
     /// treats the target table specially; this helper rejoins them for readers.
     pub fn build_read_scope_tables(&self) -> TableReferences {
         let mut read_scope_tables = TableReferences::new(vec![self.target_table.clone()], vec![]);
-        if self.from_tables.right_join_swapped() {
-            read_scope_tables.set_right_join_swapped();
-        }
         read_scope_tables.extend(self.from_tables.clone());
         read_scope_tables
     }
@@ -1001,104 +1416,23 @@ pub enum IterationDirection {
     Backwards,
 }
 
-pub fn select_star(
-    tables: &[JoinedTable],
-    out_columns: &mut Vec<ResultSetColumn>,
-    right_join_swapped: bool,
-    long_names: bool,
-) -> crate::Result<()> {
-    // RIGHT JOIN swapped tables; iterate in reverse to restore original column order.
-    let table_iter: Vec<&JoinedTable> = if right_join_swapped {
-        tables.iter().rev().collect()
-    } else {
-        tables.iter().collect()
-    };
-    for table in table_iter {
-        // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
-        // and should not contribute columns to SELECT *.
-        if table
-            .join_info
-            .as_ref()
-            .is_some_and(|ji| ji.is_semi_or_anti())
-        {
-            continue;
-        }
-        // If this table's identifier appears more than once in the FROM clause,
-        // expanding * would produce ambiguous column references (matches SQLite).
-        // However, columns deduplicated by USING/NATURAL are not ambiguous.
-        let has_duplicate_identifier = tables
-            .iter()
-            .filter(|t| t.identifier == table.identifier)
-            .count()
-            > 1;
-        if has_duplicate_identifier {
-            // Collect all USING columns from duplicate tables (both this table's
-            // own join_info and the join_info of other tables with the same identifier).
-            let using_cols: Vec<&str> = tables
-                .iter()
-                .filter(|t| t.identifier == table.identifier)
-                .filter_map(|t| t.join_info.as_ref())
-                .flat_map(|ji| ji.using.iter().map(|u| u.as_str()))
-                .collect();
-            for col in table.columns().iter().filter(|c| !c.hidden()) {
-                if let Some(col_name) = &col.name {
-                    let in_using = using_cols.iter().any(|u| u.eq_ignore_ascii_case(col_name));
-                    if !in_using {
-                        crate::bail_parse_error!(
-                            "ambiguous column name: {}.{}",
-                            table.identifier,
-                            col_name
-                        );
-                    }
-                }
-            }
-        }
-        out_columns.extend(
-            table
-                .columns()
-                .iter()
-                .enumerate()
-                .filter(|(_, col)| !col.hidden())
-                .filter(|(_, col)| {
-                    // If we are joining with USING, we need to deduplicate the columns from the right table
-                    // that are also present in the USING clause.
-                    if let Some(join_info) = &table.join_info {
-                        !join_info.using.iter().any(|using_col| {
-                            col.name
-                                .as_ref()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(using_col.as_str()))
-                        })
-                    } else {
-                        true
-                    }
-                })
-                .map(|(i, col)| {
-                    // Like SQLite, SELECT * sets column names as aliases (ENAME_NAME),
-                    // bypassing full/short column name logic in get_column_name().
-                    // When long_names (full=ON, short=OFF), use "TABLE.COLUMN".
-                    // Otherwise, use just "COLUMN".
-                    let alias = col.name.as_ref().map(|col_name| {
-                        if long_names {
-                            format!("{}.{}", table.identifier, col_name)
-                        } else {
-                            col_name.clone()
-                        }
-                    });
-                    ResultSetColumn {
-                        alias,
-                        implicit_column_name: None,
-                        expr: ast::Expr::Column {
-                            database: None,
-                            table: table.internal_id,
-                            column: i,
-                            is_rowid_alias: col.is_rowid_alias(),
-                        },
-                        contains_aggregates: false,
-                    }
-                }),
-        );
+/// The name SQLite gives the FROM item `table` in `<tbl>.*` and in the saved
+/// columns of a parenthesized join: the alias, or else the name the table is
+/// stored under. For the schema table that is `sqlite_master`
+/// (`sqlite_temp_master` in temp), whichever name FROM used.
+pub(crate) fn alias_or_stored_name(table: &JoinedTable) -> &str {
+    if table.has_alias || !is_schema_table(&table.table) {
+        return &table.identifier;
     }
-    Ok(())
+    if table.namespace.database_id == TEMP_DB_ID {
+        TEMP_SCHEMA_TABLE_NAME_ALT
+    } else {
+        SCHEMA_TABLE_NAME_ALT
+    }
+}
+
+pub(crate) fn is_schema_table(table: &Table) -> bool {
+    matches!(table, Table::BTree(btree) if btree.root_page == 1)
 }
 
 /// The type of join between two tables.
@@ -1106,11 +1440,40 @@ pub fn select_star(
 pub enum JoinType {
     Inner,
     LeftOuter,
+    RightOuter,
     FullOuter,
     /// Semi-join: keep outer row if inner match found (EXISTS).
     Semi,
     /// Anti-join: keep outer row if NO inner match found (NOT EXISTS).
     Anti,
+}
+
+impl JoinType {
+    /// Convert parser join flags into the join type used after name binding.
+    ///
+    /// The parser keeps SQLite's accepted spellings as flags. For example,
+    /// `LEFT RIGHT JOIN` means FULL JOIN.
+    pub fn from_join_operator(operator: &ast::JoinOperator) -> Self {
+        let ast::JoinOperator::TypedJoin(Some(join_type)) = operator else {
+            return Self::Inner;
+        };
+        let has_left = join_type.contains(ast::JoinType::LEFT);
+        let has_right = join_type.contains(ast::JoinType::RIGHT);
+        if has_left && has_right {
+            Self::FullOuter
+        } else if has_right {
+            Self::RightOuter
+        } else if has_left {
+            Self::LeftOuter
+        } else {
+            Self::Inner
+        }
+    }
+
+    /// Return true when this join keeps unmatched rows from its right side.
+    pub fn keeps_right_rows(self) -> bool {
+        matches!(self, Self::RightOuter | Self::FullOuter)
+    }
 }
 
 /// Join information for a table reference.
@@ -1123,12 +1486,32 @@ pub struct JoinInfo {
     /// When true, the optimizer must not reorder this table relative to its
     /// neighbors. Set for CROSS JOIN to match SQLite semantics.
     pub no_reorder: bool,
+    pub lateral: bool,
 }
 
 impl JoinInfo {
-    /// Whether this is an OUTER JOIN (LEFT OUTER or FULL OUTER).
+    pub fn merges_column(&self, column_name: &str) -> bool {
+        self.using
+            .iter()
+            .any(|name| name.as_str().eq_ignore_ascii_case(column_name))
+    }
+
+    /// Whether this is an OUTER JOIN (LEFT, RIGHT or FULL).
     pub fn is_outer(&self) -> bool {
+        matches!(
+            self.join_type,
+            JoinType::LeftOuter | JoinType::RightOuter | JoinType::FullOuter
+        )
+    }
+
+    /// Whether this join keeps unmatched rows from the left side.
+    pub fn keeps_left_rows(&self) -> bool {
         matches!(self.join_type, JoinType::LeftOuter | JoinType::FullOuter)
+    }
+
+    /// Whether this join keeps unmatched rows from the right side.
+    pub fn keeps_right_rows(&self) -> bool {
+        self.join_type.keeps_right_rows()
     }
 
     /// Whether this is a FULL OUTER JOIN.
@@ -1153,8 +1536,247 @@ impl JoinInfo {
 
     /// Whether the optimizer must preserve this table's position in the join order.
     pub fn is_ordering_constrained(&self) -> bool {
-        self.is_outer() || self.is_semi_or_anti() || self.no_reorder
+        self.is_outer() || self.is_semi_or_anti() || self.no_reorder || self.lateral
     }
+}
+
+/// A bound column and all table columns that can supply its value.
+///
+/// The source list lets the planner keep each required table column available.
+/// This is necessary when FULL JOIN produces a value from several sources.
+pub struct ResolvedColumn {
+    /// The expression that returns the visible column value.
+    pub expr: Expr,
+    /// The table columns that the expression reads.
+    pub source_columns: SmallVec<[(TableInternalId, usize); 4]>,
+}
+
+/// Bind an unqualified column with SQLite's left-to-right USING rules.
+/// See [unqualified_column_sources].
+pub fn resolve_unqualified_column(
+    tables: &[JoinedTable],
+    column_name: &str,
+) -> Result<Option<ResolvedColumn>> {
+    resolve_unqualified_column_except(tables, column_name, &[])
+}
+
+/// Like [resolve_unqualified_column], but the tables in `excluded` have no columns.
+pub fn resolve_unqualified_column_except(
+    tables: &[JoinedTable],
+    column_name: &str,
+    excluded: &[TableInternalId],
+) -> Result<Option<ResolvedColumn>> {
+    let lookup = |table: &JoinedTable, include_rowid_names: bool| {
+        if excluded.contains(&table.internal_id) {
+            return ColumnLookup::Missing;
+        }
+        lookup_unqualified_column(&table.table, column_name, include_rowid_names)
+    };
+    let has_declared_column = crate::translate::planner::ROWID_STRS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(column_name))
+        && tables
+            .iter()
+            .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
+    let found = unqualified_column_sources(
+        tables,
+        column_name,
+        |table| table.join_info.as_ref(),
+        |table| lookup(table, !has_declared_column),
+    );
+    if found.ambiguous {
+        crate::bail_parse_error!("ambiguous column name: {}", column_name);
+    }
+    // With no match, the binder must still try rowid names and outer query scopes.
+    Ok((!found.sources.is_empty()).then(|| {
+        merge_columns(
+            found
+                .sources
+                .into_iter()
+                .map(|(table_index, column_index)| {
+                    let table = &tables[table_index];
+                    (table.internal_id, &table.table, column_index)
+                }),
+        )
+    }))
+}
+
+/// The FROM sources that supply an unqualified column.
+pub struct UnqualifiedColumnSources {
+    /// `(source index, column index)` pairs, first source first. Empty when no
+    /// source has the column.
+    pub sources: SmallVec<[(usize, usize); 4]>,
+    /// Whether the name is ambiguous. `sources` then holds the copies found
+    /// before the ambiguity.
+    pub ambiguous: bool,
+}
+
+/// The result of looking up an unqualified column name in one FROM source.
+pub enum ColumnLookup {
+    Found(usize),
+    Missing,
+    /// The source has more than one column with this name. A parenthesized
+    /// join can keep a copy of the name from each joined table.
+    Ambiguous,
+}
+
+/// Find the FROM sources that supply an unqualified column, from left to right.
+///
+/// INNER and LEFT JOIN USING keep the copy found so far. RIGHT JOIN USING
+/// replaces it, because the left copy is NULL in an unmatched right row. FULL
+/// JOIN USING adds a fallback, because either copy can be NULL.
+///
+/// As in SQLite, an ambiguous name is only ambiguous if no later RIGHT JOIN
+/// replaces it with USING:
+///
+/// ```sql
+/// SELECT a FROM (SELECT 1 AS a, 2 AS a) AS s RIGHT JOIN t3 USING(a); -- t3.a
+/// SELECT a FROM (SELECT 1 AS a, 2 AS a) AS s, t3;  -- ambiguous column name: a
+/// ```
+///
+/// Query binding and view metadata both use this, so their results agree.
+pub fn unqualified_column_sources<'a, S>(
+    sources: &'a [S],
+    column_name: &str,
+    join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
+    lookup: impl Fn(&'a S) -> ColumnLookup,
+) -> UnqualifiedColumnSources {
+    let mut found = SmallVec::new();
+    let mut ambiguous = false;
+    for (source_index, source) in sources.iter().enumerate() {
+        let already_found = !found.is_empty() || ambiguous;
+        let using_join_type = join_info(source)
+            .filter(|join_info| join_info.merges_column(column_name))
+            .map(|join_info| join_info.join_type);
+        if already_found && matches!(using_join_type, Some(JoinType::Inner | JoinType::LeftOuter)) {
+            continue;
+        }
+        let column_index = match lookup(source) {
+            ColumnLookup::Found(column_index) => column_index,
+            ColumnLookup::Missing => continue,
+            ColumnLookup::Ambiguous => {
+                ambiguous = true;
+                continue;
+            }
+        };
+
+        if !already_found {
+            found.push((source_index, column_index));
+            continue;
+        }
+
+        match using_join_type {
+            // A repeated name is valid only when this source merged it with USING.
+            None => ambiguous = true,
+            Some(JoinType::RightOuter) => {
+                found.clear();
+                ambiguous = false;
+                found.push((source_index, column_index));
+            }
+            Some(JoinType::FullOuter) => found.push((source_index, column_index)),
+            Some(JoinType::Inner | JoinType::LeftOuter | JoinType::Semi | JoinType::Anti) => {}
+        }
+    }
+    UnqualifiedColumnSources {
+        sources: found,
+        ambiguous,
+    }
+}
+
+/// Find the earlier FROM sources that a USING or NATURAL join compares with.
+///
+/// Returns `(source index, column index)` pairs; an empty list means no
+/// earlier source has the column. Without a RIGHT or FULL JOIN in the FROM
+/// list, SQLite compares only the first copy. With one, every copy after the
+/// first must have been merged by an earlier USING, as in
+/// `sqlite3ProcessJoin` (select.c):
+///
+/// ```sql
+/// SELECT * FROM t1 JOIN t2 USING(a) JOIN t3 USING(a) RIGHT JOIN t4 ON 1;  -- ok
+/// SELECT * FROM t1 JOIN t2 ON 1 JOIN t3 USING(a) RIGHT JOIN t4 ON 1;
+/// -- ambiguous reference to a in USING()
+/// ```
+///
+/// The planner and view metadata both use this, so they report the same errors.
+pub fn left_using_column_sources<'a, S>(
+    sources: &'a [S],
+    column_name: &str,
+    has_right_or_full_join: bool,
+    join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
+    column_index: impl Fn(&'a S) -> Option<usize>,
+) -> Result<SmallVec<[(usize, usize); 4]>> {
+    let mut found = SmallVec::<[(usize, usize); 4]>::new();
+    for (source_index, source) in sources.iter().enumerate() {
+        let Some(column_index) = column_index(source) else {
+            continue;
+        };
+        if !found.is_empty() && !has_right_or_full_join {
+            break;
+        }
+        if !found.is_empty()
+            && !join_info(source).is_some_and(|join_info| join_info.merges_column(column_name))
+        {
+            crate::bail_parse_error!("ambiguous reference to {} in USING()", column_name);
+        }
+        found.push((source_index, column_index));
+    }
+    Ok(found)
+}
+
+/// Build the value of a USING column from the table columns that can supply it.
+///
+/// One source gives a plain column. Several sources give an
+/// [Expr::MergedColumn], which returns the first non-NULL source value.
+pub fn merge_columns<'a>(
+    sources: impl IntoIterator<Item = (TableInternalId, &'a Table, usize)>,
+) -> ResolvedColumn {
+    let column_expr =
+        |table_id: TableInternalId, table: &Table, column_index: usize| Expr::Column {
+            database: None,
+            table: table_id,
+            column: column_index,
+            is_rowid_alias: table.columns()[column_index].is_rowid_alias(),
+        };
+    let mut sources = sources.into_iter();
+    let (table_id, table, column_index) = sources
+        .next()
+        .expect("a merged column has at least one source");
+    let mut source_columns = SmallVec::new();
+    source_columns.push((table_id, column_index));
+    let first = column_expr(table_id, table, column_index);
+    // Almost all columns have one source, and their value is the plain column.
+    // Return it without the Vec and the Box of a merged column.
+    let Some((table_id, table, column_index)) = sources.next() else {
+        return ResolvedColumn {
+            expr: first,
+            source_columns,
+        };
+    };
+    source_columns.push((table_id, column_index));
+    let mut expressions = vec![
+        Box::new(first),
+        Box::new(column_expr(table_id, table, column_index)),
+    ];
+    for (table_id, table, column_index) in sources {
+        expressions.push(Box::new(column_expr(table_id, table, column_index)));
+        source_columns.push((table_id, column_index));
+    }
+    ResolvedColumn {
+        expr: Expr::MergedColumn(expressions),
+        source_columns,
+    }
+}
+
+/// The separate read that finds the unmatched right rows of a RIGHT or FULL JOIN.
+#[derive(Debug, Clone)]
+pub struct UnmatchedRightRowsPlan {
+    /// The operation that reads the right source.
+    pub operation: Operation,
+    /// Subqueries used by `conditions`, planned again for this one-table read.
+    pub subqueries: Vec<NonFromClauseSubquery>,
+    /// WHERE conditions to check for each unmatched right row.
+    /// Outer-join terms are not included.
+    pub conditions: Vec<Expr>,
 }
 
 /// A joined table in the query plan.
@@ -1171,10 +1793,18 @@ impl JoinInfo {
 pub struct JoinedTable {
     /// The operation that this table reference performs.
     pub op: Operation,
+    /// How a RIGHT or FULL JOIN reads unmatched right rows after the main join loop.
+    /// SQLite plans this read separately from the main loop. `None` means a default scan.
+    /// Boxed because only RIGHT and FULL joins have this plan, and each move of a
+    /// `JoinedTable` would copy its 360 bytes.
+    pub unmatched_right_rows_plan: Option<Box<UnmatchedRightRowsPlan>>,
     /// Table object, which contains metadata about the table, e.g. columns.
     pub table: Table,
     /// The name of the table as referred to in the query, either the literal name or an alias e.g. "users" or "u"
     pub identifier: String,
+    /// Whether FROM gave this table an alias. Then `identifier` is the alias,
+    /// and only the alias can qualify the table's columns.
+    pub has_alias: bool,
     /// Internal ID of the table reference, used in e.g. [Expr::Column] to refer to this table.
     pub internal_id: TableInternalId,
     /// The join info for this table reference, if it is the right side of a join (which all except the first table reference have)
@@ -1196,12 +1826,17 @@ pub struct JoinedTable {
     /// expression? If yes, all columns that *only* feed this expression can be
     /// removed from the required-column set.
     pub expression_index_usages: Vec<ExpressionIndexUsage>,
-    /// The index of the database. "main" is always zero.
-    pub database_id: usize,
+    /// The namespace the table is in.
+    pub namespace: NamespaceRef,
     /// INDEXED BY / NOT INDEXED hint from the SQL statement.
     pub indexed: Option<ast::Indexed>,
     /// Cost and row estimates for the selected table access.
     pub plan_estimate: Option<TablePlanEstimate>,
+    /// The condition that row-level security puts on the rows of the table.
+    /// It is checked as soon as the loop reads a row, before any other
+    /// condition, so no expression of the query sees a row it fails.
+    /// Boxed because only tables with row-level security have this condition.
+    pub row_filter: Option<Box<ast::Expr>>,
 }
 
 /// Cost and row estimates for one table in a selected join plan.
@@ -1219,66 +1854,47 @@ pub struct TablePlanEstimate {
     pub total_cost: f64,
 }
 
-impl JoinedTable {
-    pub fn using_dedup_hidden_cols(&self) -> Result<ColumnMask> {
-        let Some(join_info) = self.join_info.as_ref() else {
-            return Ok(ColumnMask::default());
-        };
-        let col_mask = self
-            .table
-            .columns()
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, col)| {
-                let col_name = col.name.as_deref()?;
-                join_info
-                    .using
-                    .iter()
-                    .any(|using_col| using_col.as_str().eq_ignore_ascii_case(col_name))
-                    .then_some(idx)
-            })
-            .try_collect()?;
-        Ok(col_mask)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct OuterQueryReference {
     /// The name of the table as referred to in the query, either the literal name or an alias e.g. "users" or "u"
     pub identifier: String,
+    /// Whether FROM gave this table an alias. Then `identifier` is the alias,
+    /// and only the alias can qualify the table's columns.
+    pub has_alias: bool,
     /// Internal ID of the table reference, used in e.g. [Expr::Column] to refer to this table.
     pub internal_id: TableInternalId,
     /// Table object, which contains metadata about the table, e.g. columns.
     pub table: Table,
-    /// Columns hidden by USING/NATURAL deduplication in the outer scope.
-    pub using_dedup_hidden_cols: ColumnMask,
+    /// The namespace the table is in, used to match schema-qualified names.
+    pub namespace: NamespaceRef,
+    /// The join that added this table in the outer scope's FROM list, so an
+    /// unqualified name follows the same USING rules there as it does in the
+    /// outer query itself (see [unqualified_column_sources]). None for the
+    /// first table and for references that are not part of a FROM list.
+    pub join_info: Option<JoinInfo>,
     /// Bitmask of columns that are referenced in the query.
     /// Used to track dependencies, so that it can be resolved
     /// when a WHERE clause subquery should be evaluated;
     /// i.e., if the subquery depends on tables T and U,
     /// then both T and U need to be in scope for the subquery to be evaluated.
     pub col_used_mask: ColumnUsedMask,
-    /// Original CTE SELECT AST for re-planning. When a CTE is referenced
-    /// multiple times, each reference needs a fresh plan with unique
-    /// internal_ids to avoid cursor key collisions.
-    pub cte_select: Option<ast::Select>,
-    /// Explicit column names from WITH t(a, b) AS (...) syntax.
-    pub cte_explicit_columns: Vec<String>,
-    /// CTE ID if this is a CTE reference. Used to track CTE reference counts
-    /// for materialization decisions.
-    pub cte_id: Option<usize>,
-    /// When true, this entry is only for CTE definition lookup in subquery
-    /// FROM clauses, not for column resolution. This is set when the CTE
-    /// has been consumed by a FROM clause (with or without an alias), so
-    /// column resolution goes through the joined_table instead.
-    pub cte_definition_only: bool,
     /// Whether the rowid of this table is referenced. Tracked separately from
     /// col_used_mask because rowid is not a real column and setting a fake
     /// column index in col_used_mask could mislead covering index decisions.
     pub rowid_referenced: bool,
+    /// Whether an outer join in an outer scope can replace this table's values
+    /// with NULL. The local FROM list does not contain that outer join.
+    pub outer_join_may_null_extend: bool,
     /// Scope depth for this outer reference. 0 = immediate outer scope,
     /// 1 = grandparent scope, etc. Used to avoid false "ambiguous column"
     /// errors when the same column name exists at different nesting depths.
+    /// Only binding reads it, and only in the tables of the query that it is
+    /// binding, which [crate::translate::expr::BindScope::flatten] made from
+    /// the scope of that query. A bound subquery that then moves to another
+    /// query, as the arguments of an aggregate that an enclosing query
+    /// computes or a copy of an alias value do, keeps the depths that it was
+    /// bound with, but it is not bound again, so these depths are not read.
+    /// Code after binding finds a table by its `internal_id`.
     pub scope_depth: usize,
 }
 
@@ -1286,11 +1902,6 @@ impl OuterQueryReference {
     /// Returns the columns of the table that this outer query reference refers to.
     pub fn columns(&self) -> &[Column] {
         self.table.columns()
-    }
-
-    pub fn is_cte_name_in_scope(&self) -> bool {
-        (self.cte_id.is_some() || matches!(self.table, Table::RecursiveCteInput(_)))
-            && self.identifier == self.table.get_name()
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
@@ -1326,9 +1937,12 @@ pub struct TableReferences {
     joined_tables: Vec<JoinedTable>,
     /// Tables from outer scopes that are referenced in this query scope.
     outer_query_refs: Vec<OuterQueryReference>,
-    /// Set when a RIGHT JOIN is rewritten as LEFT JOIN by swapping the two tables,
-    /// so `select_star` emits columns in the original user-visible order.
-    right_join_swapped: bool,
+    /// The affinity of each single-column scalar subquery in this query scope.
+    scalar_subquery_affinities: Vec<(TableInternalId, Affinity)>,
+    /// The right table of each join whose ON condition cannot name some joined
+    /// tables, with those tables. Subqueries in the ON condition are planned
+    /// after all tables are joined, so they read this to leave the tables out.
+    join_condition_hidden_tables: Vec<(TableInternalId, Vec<TableInternalId>)>,
 }
 
 impl Default for TableReferences {
@@ -1339,10 +1953,8 @@ impl Default for TableReferences {
 
 impl TableReferences {
     /// The maximum number of tables that can be joined together in a query.
-    /// This limit is arbitrary, although we currently use a u128 to represent the [crate::translate::planner::TableMask],
-    /// which can represent up to 128 tables.
-    /// Even at 63 tables we currently cannot handle the optimization performantly, hence the arbitrary cap.
-    pub const MAX_JOINED_TABLES: usize = 63;
+    /// SQLite has the same limit (BMS, the number of bits in its table bitmask).
+    pub const MAX_JOINED_TABLES: usize = 64;
     pub const fn new(
         joined_tables: Vec<JoinedTable>,
         outer_query_refs: Vec<OuterQueryReference>,
@@ -1350,7 +1962,22 @@ impl TableReferences {
         Self {
             joined_tables,
             outer_query_refs,
-            right_join_swapped: false,
+            scalar_subquery_affinities: Vec::new(),
+            join_condition_hidden_tables: Vec::new(),
+        }
+    }
+
+    /// The scope that an UPDATE reads its target table in. The WHERE terms were
+    /// planned against `from_tables`, so their scalar subqueries are recorded there.
+    pub(crate) fn for_update_target(
+        target_table: JoinedTable,
+        from_tables: &TableReferences,
+    ) -> Self {
+        Self {
+            joined_tables: vec![target_table],
+            outer_query_refs: from_tables.outer_query_refs.to_vec(),
+            scalar_subquery_affinities: from_tables.scalar_subquery_affinities.clone(),
+            join_condition_hidden_tables: Vec::new(),
         }
     }
 
@@ -1358,22 +1985,13 @@ impl TableReferences {
         Self {
             joined_tables: Vec::new(),
             outer_query_refs: Vec::new(),
-            right_join_swapped: false,
+            scalar_subquery_affinities: Vec::new(),
+            join_condition_hidden_tables: Vec::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.joined_tables.is_empty() && self.outer_query_refs.is_empty()
-    }
-
-    /// Mark that tables were swapped for a RIGHT-to-LEFT JOIN rewrite.
-    pub const fn set_right_join_swapped(&mut self) {
-        self.right_join_swapped = true;
-    }
-
-    /// Whether tables were swapped for a RIGHT JOIN rewrite.
-    pub const fn right_join_swapped(&self) -> bool {
-        self.right_join_swapped
     }
 
     /// Add a new [JoinedTable] to the query plan.
@@ -1384,6 +2002,53 @@ impl TableReferences {
     /// Add a new [OuterQueryReference] to the query plan.
     pub fn add_outer_query_reference(&mut self, outer_query_reference: OuterQueryReference) {
         self.outer_query_refs.push(outer_query_reference);
+    }
+
+    /// Record the affinity of the column that a single-column scalar subquery selects.
+    pub(crate) fn add_scalar_subquery_affinity(
+        &mut self,
+        subquery_id: TableInternalId,
+        affinity: Affinity,
+    ) {
+        self.scalar_subquery_affinities
+            .push((subquery_id, affinity));
+    }
+
+    /// Take the recorded affinities of `other`, for when its WHERE terms move into this query.
+    pub(crate) fn take_scalar_subquery_affinities_from(&mut self, other: &mut TableReferences) {
+        self.scalar_subquery_affinities
+            .append(&mut other.scalar_subquery_affinities);
+    }
+
+    pub(crate) fn scalar_subquery_affinity(
+        &self,
+        subquery_id: TableInternalId,
+    ) -> Option<Affinity> {
+        self.scalar_subquery_affinities
+            .iter()
+            .find(|(id, _)| *id == subquery_id)
+            .map(|(_, affinity)| *affinity)
+    }
+
+    /// Record that the ON condition of the join with `right_table` cannot name `hidden`.
+    pub(crate) fn hide_tables_from_join_condition(
+        &mut self,
+        right_table: TableInternalId,
+        hidden: Vec<TableInternalId>,
+    ) {
+        self.join_condition_hidden_tables
+            .push((right_table, hidden));
+    }
+
+    /// The tables that a WHERE term from `origin` cannot name.
+    pub(crate) fn tables_hidden_from_term(&self, origin: WhereTermOrigin) -> &[TableInternalId] {
+        let WhereTermOrigin::Join(join) = origin else {
+            return &[];
+        };
+        self.join_condition_hidden_tables
+            .iter()
+            .find(|(id, _)| *id == join.right_table())
+            .map_or(&[], |(_, hidden)| hidden)
     }
 
     /// Returns an immutable reference to the [JoinedTable]s in the query plan.
@@ -1399,39 +2064,53 @@ impl TableReferences {
     /// Whether an outer join in the FROM list can give this table's columns
     /// NULLs ("null-extend" it).
     ///
-    /// The right-hand table of a LEFT or FULL JOIN — the table that carries
-    /// the `join_info` — gets NULLs when a left-side row has no match. A FULL
-    /// JOIN *also* gives NULLs to every table on its left side when a
-    /// right-side row has no match, and those tables carry no `join_info` of
-    /// their own, so checking only `table.join_info` misses them. (This is
-    /// SQLite's `JT_LTORJ` bit.)
+    /// The right table of a LEFT JOIN or FULL JOIN can get NULLs for an unmatched left row.
+    /// A RIGHT JOIN or FULL JOIN can also give NULLs to every table on its left.
+    /// Those left tables have no join information of their own.
     pub fn outer_join_may_null_extend(&self, table: TableInternalId) -> bool {
         let Some(pos) = self
             .joined_tables
             .iter()
             .position(|t| t.internal_id == table)
         else {
-            return false;
+            // A correlated subquery does not have the outer FROM list. Its
+            // table reference carries the nullability from that outer scope.
+            return self
+                .find_outer_query_ref_by_internal_id(table)
+                .is_some_and(|outer_ref| outer_ref.outer_join_may_null_extend);
         };
         if self.joined_tables[pos]
             .join_info
             .as_ref()
-            .is_some_and(JoinInfo::is_outer)
+            .is_some_and(JoinInfo::keeps_left_rows)
         {
             return true;
         }
-        self.joined_tables[pos + 1..]
-            .iter()
-            .any(|t| t.join_info.as_ref().is_some_and(JoinInfo::is_full_outer))
+        any_right_or_full_join(&self.joined_tables[pos + 1..])
     }
 
-    /// Like [Self::outer_join_may_null_extend], but true only when the
-    /// null extension comes from a FULL JOIN. Matters because the two join
-    /// kinds emit their null-extended rows differently: a LEFT JOIN re-checks
-    /// consumed WHERE terms when it emits the null-extended row, while a FULL
-    /// JOIN synthesizes its extra rows by jumping past the scan entirely, so a
-    /// consumed term is never checked against them.
-    pub fn full_join_may_null_extend(&self, table: TableInternalId) -> bool {
+    /// Whether this table's index cursor can be on a null row while its
+    /// expressions are read. That happens when an outer join null-extends the
+    /// table (SQLite's JT_LEFT and JT_LTORJ), and during the unmatched-row pass
+    /// of a RIGHT or FULL JOIN, which reads the table through a separate cursor
+    /// (SQLite's JT_RIGHT).
+    pub fn index_cursor_may_be_null_row(&self, table: TableInternalId) -> bool {
+        self.outer_join_may_null_extend(table)
+            || self
+                .find_joined_table_by_internal_id(table)
+                .and_then(|joined_table| joined_table.join_info.as_ref())
+                .is_some_and(JoinInfo::keeps_right_rows)
+    }
+
+    /// Whether the FROM list has a RIGHT JOIN or FULL JOIN.
+    pub fn has_right_or_full_join(&self) -> bool {
+        any_right_or_full_join(&self.joined_tables)
+    }
+
+    /// Whether this table is the right table of a RIGHT JOIN or FULL JOIN, or
+    /// is left of one. The unmatched-row pass of that join can read this table
+    /// without going through its normal loop.
+    pub fn is_at_or_left_of_right_or_full_join(&self, table: TableInternalId) -> bool {
         let Some(pos) = self
             .joined_tables
             .iter()
@@ -1439,9 +2118,19 @@ impl TableReferences {
         else {
             return false;
         };
-        self.joined_tables[pos..]
+        any_right_or_full_join(&self.joined_tables[pos..])
+    }
+
+    /// Whether this table is left of a RIGHT JOIN or FULL JOIN.
+    pub fn is_left_of_right_or_full_join(&self, table: TableInternalId) -> bool {
+        let Some(pos) = self
+            .joined_tables
             .iter()
-            .any(|t| t.join_info.as_ref().is_some_and(JoinInfo::is_full_outer))
+            .position(|t| t.internal_id == table)
+        else {
+            return false;
+        };
+        any_right_or_full_join(&self.joined_tables[pos + 1..])
     }
 
     /// Resets the expression index usages for all joined tables.
@@ -1456,24 +2145,72 @@ impl TableReferences {
     /// SELECT lists `LOWER(name)` and an index exists on `LOWER(name)`, we
     /// can plan a covering scan because the expression value lives inside
     /// the index key.
-    pub fn register_expression_index_usage(&mut self, expr: &ast::Expr) {
+    ///
+    /// Example: SELECT a+b FROM t WHERE a+b=5 with INDEX ON t(a+b)
+    /// We want to remember that (a+b) is available on an index key and that
+    /// columns a and b are only needed to produce that expression. Later we
+    /// can avoid opening the table cursor if all column references are
+    /// covered by expression keys.
+    ///
+    /// `where_term` is the WHERE term when `expr` is that whole term.
+    pub(crate) fn register_expression_index_usage(
+        &mut self,
+        expr: &ast::Expr,
+        where_term: Option<&WhereTerm>,
+        available_indexes: &AvailableIndexes,
+    ) {
         let Some((table_id, columns_mask)) = single_table_column_usage(expr) else {
             return;
         };
-        let Some(table_ref) = self
-            .joined_tables()
-            .iter()
-            .find(|t| t.internal_id == table_id)
-        else {
+        let Some(table_ref) = self.find_joined_table_by_internal_id(table_id) else {
             return;
         };
-        let normalized = normalize_expr_for_index_matching(expr, table_ref, self);
-        if let Some(table_ref_mut) = self
-            .joined_tables_mut()
-            .iter_mut()
-            .find(|t| t.internal_id == table_id)
+        let proves_partial_index =
+            where_term.is_some_and(|term| table_ref.where_term_can_prove_partial_index(term));
+        if columns_mask.is_empty() {
+            return;
+        }
+        if let Some(pos) = table_ref
+            .expression_index_usages
+            .iter()
+            .position(|usage| exprs_are_equivalent(&usage.expr, expr))
         {
-            table_ref_mut.register_expression_index_usage(normalized, columns_mask);
+            if let Some(table_ref_mut) = self.find_joined_table_by_internal_id_mut(table_id) {
+                table_ref_mut.expression_index_usages[pos].only_proves_partial_index &=
+                    proves_partial_index;
+            }
+            return;
+        }
+        // An outer join can set this table to a null row. That row computes
+        // the expression from the table columns, so the index key does not
+        // cover them.
+        let may_be_null_row = self.index_cursor_may_be_null_row(table_id);
+        let indexes = || {
+            available_indexes
+                .indexes_for_table(table_id)
+                .into_iter()
+                .flatten()
+        };
+        let key_indexes = indexes()
+            .filter(|index| {
+                !may_be_null_row && index_expression_position(index, expr, table_ref).is_some()
+            })
+            .map(|index| index.name.as_str().to_string())
+            .collect();
+        let where_clause_indexes = indexes()
+            .filter(|index| schema_expr_is(index.bound_where_clause(), expr, table_ref))
+            .map(|index| index.name.as_str().to_string())
+            .collect();
+        if let Some(table_ref_mut) = self.find_joined_table_by_internal_id_mut(table_id) {
+            table_ref_mut
+                .expression_index_usages
+                .push(ExpressionIndexUsage {
+                    expr: Box::new(expr.clone()),
+                    columns_mask,
+                    key_indexes,
+                    where_clause_indexes,
+                    only_proves_partial_index: proves_partial_index,
+                });
         }
     }
 
@@ -1527,40 +2264,6 @@ impl TableReferences {
             })
     }
 
-    /// Returns an immutable reference to the [Table] with the given identifier,
-    /// where identifier is either the literal name of the table or an alias.
-    pub fn find_table_by_identifier(&self, identifier: &str) -> Option<&Table> {
-        self.joined_tables
-            .iter()
-            .find(|t| t.identifier == identifier)
-            .map(|t| &t.table)
-            .or_else(|| {
-                self.outer_query_refs
-                    .iter()
-                    .find(|t| t.identifier == identifier)
-                    .map(|t| &t.table)
-            })
-    }
-
-    /// Returns an immutable reference to the first [Table] whose underlying
-    /// table name matches `name`. Unlike [find_table_by_identifier], this
-    /// searches by the base table name (e.g. "t1") rather than the alias
-    /// (e.g. "a"). This is needed when looking up column metadata for
-    /// ephemeral auto-indexes, whose `table_name` field stores the base name
-    /// while the table reference may be aliased.
-    pub fn find_table_by_table_name(&self, name: &str) -> Option<&Table> {
-        self.joined_tables
-            .iter()
-            .find(|t| t.table.get_name() == name)
-            .map(|t| &t.table)
-            .or_else(|| {
-                self.outer_query_refs
-                    .iter()
-                    .find(|t| t.table.get_name() == name)
-                    .map(|t| &t.table)
-            })
-    }
-
     /// Returns an immutable reference to the [OuterQueryReference] with the given identifier,
     /// where identifier is either the literal name of the table or an alias.
     pub fn find_outer_query_ref_by_identifier(
@@ -1572,33 +2275,8 @@ impl TableReferences {
             .find(|t| t.identifier == identifier)
     }
 
-    pub fn find_cte_outer_query_ref_by_identifier(
-        &self,
-        identifier: &str,
-    ) -> Option<&OuterQueryReference> {
-        self.outer_query_refs
-            .iter()
-            .find(|t| t.identifier == identifier && t.is_cte_name_in_scope())
-    }
-
-    /// Marks the pre-planned [OuterQueryReference] with the given identifier as
-    /// "CTE definition only". This prevents it from being used for column
-    /// resolution while still allowing CTE definition lookup in subquery FROM
-    /// clauses. Called when a CTE is consumed by a FROM clause, since column
-    /// resolution is then handled by the joined_table entry instead.
-    pub fn mark_outer_query_ref_cte_definition_only(&mut self, identifier: &str) {
-        if let Some(outer_ref) = self
-            .outer_query_refs
-            .iter_mut()
-            .find(|t| t.identifier == identifier)
-        {
-            outer_ref.cte_definition_only = true;
-        }
-    }
-
     /// Returns `(internal_id, &Table)` for the table with the given identifier.
-    /// Searches `joined_tables` first, then visible `outer_query_refs`
-    /// (excluding CTE-definition-only entries).
+    /// Searches `joined_tables` first, then `outer_query_refs`.
     pub fn find_table_and_internal_id_by_identifier(
         &self,
         identifier: &str,
@@ -1610,7 +2288,7 @@ impl TableReferences {
             .or_else(|| {
                 self.outer_query_refs
                     .iter()
-                    .find(|t| t.identifier == identifier && !t.cte_definition_only)
+                    .find(|t| t.identifier == identifier)
                     .map(|t| (t.internal_id, &t.table))
             })
     }
@@ -1623,6 +2301,17 @@ impl TableReferences {
         self.joined_tables
             .iter()
             .find(|t| t.internal_id == internal_id)
+    }
+
+    /// Whether `column` of the joined table `internal_id` is a value its index method query
+    /// provides (see [IndexMethodQuery::covered_columns]) instead of a column of the table: it
+    /// stands for an expression the index method computes, such as a score or a distance.
+    pub fn provided_by_index_method(&self, internal_id: TableInternalId, column: usize) -> bool {
+        self.find_joined_table_by_internal_id(internal_id)
+            .is_some_and(|table| match &table.op {
+                Operation::IndexMethodQuery(query) => query.covered_columns.contains_key(&column),
+                _ => false,
+            })
     }
 
     /// Returns a mutable reference to the [JoinedTable] with the given internal ID.
@@ -1685,7 +2374,8 @@ impl TableReferences {
         let TableReferences {
             joined_tables,
             outer_query_refs,
-            right_join_swapped: _,
+            scalar_subquery_affinities,
+            join_condition_hidden_tables,
         } = other;
 
         // Avoid `Vec::extend` here: `JoinedTable` is large, and many prepare
@@ -1694,7 +2384,21 @@ impl TableReferences {
         // and copying every element into a fresh buffer.
         take_or_append(&mut self.joined_tables, joined_tables);
         take_or_append(&mut self.outer_query_refs, outer_query_refs);
+        take_or_append(
+            &mut self.scalar_subquery_affinities,
+            scalar_subquery_affinities,
+        );
+        take_or_append(
+            &mut self.join_condition_hidden_tables,
+            join_condition_hidden_tables,
+        );
     }
+}
+
+fn any_right_or_full_join(tables: &[JoinedTable]) -> bool {
+    tables
+        .iter()
+        .any(|t| t.join_info.as_ref().is_some_and(JoinInfo::keeps_right_rows))
 }
 
 /// Tracks which columns are used in a query.
@@ -1933,20 +2637,27 @@ impl<T: From<usize>> BitSet<T>
 where
     usize: From<T>,
 {
+    #[inline]
     pub fn set(&mut self, index: T) -> Result<(), alloc::TryReserveError> {
         let index: usize = index.into();
         if index < Self::INLINE_BITS {
             self.inline |= 1 << index;
-        } else {
-            let overflow_idx = (index - Self::INLINE_BITS) / 64;
-            let bit = (index - Self::INLINE_BITS) % 64;
-            let overflow = self.overflow.get_or_insert_with(|| alloc::vec![]);
-            if overflow_idx >= overflow.len() {
-                overflow.try_reserve(overflow_idx + 1 - overflow.len())?;
-                overflow.resize(overflow_idx + 1, 0);
-            }
-            overflow[overflow_idx] |= 1 << bit;
+            return Ok(());
         }
+        self.set_overflow_bit(index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_overflow_bit(&mut self, index: usize) -> Result<(), alloc::TryReserveError> {
+        let overflow_idx = (index - Self::INLINE_BITS) / 64;
+        let bit = (index - Self::INLINE_BITS) % 64;
+        let overflow = self.overflow.get_or_insert_with(|| alloc::vec![]);
+        if overflow_idx >= overflow.len() {
+            overflow.try_reserve(overflow_idx + 1 - overflow.len())?;
+            overflow.resize(overflow_idx + 1, 0);
+        }
+        overflow[overflow_idx] |= 1 << bit;
         Ok(())
     }
 
@@ -2044,17 +2755,25 @@ where
         }
     }
 
+    #[inline]
     pub fn union_with(&mut self, other: &Self) -> Result<(), alloc::TryReserveError> {
         self.inline |= other.inline;
-        if let Some(other_ov) = &other.overflow {
-            let self_ov = self.overflow.get_or_insert_with(|| alloc::vec![]);
-            if self_ov.len() < other_ov.len() {
-                self_ov.try_reserve(other_ov.len() - self_ov.len())?;
-                self_ov.resize(other_ov.len(), 0);
-            }
-            for (s, &o) in self_ov.iter_mut().zip(other_ov.iter()) {
-                *s |= o;
-            }
+        match &other.overflow {
+            None => Ok(()),
+            Some(other_ov) => self.union_overflow_with(other_ov),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn union_overflow_with(&mut self, other_ov: &[u64]) -> Result<(), alloc::TryReserveError> {
+        let self_ov = self.overflow.get_or_insert_with(|| alloc::vec![]);
+        if self_ov.len() < other_ov.len() {
+            self_ov.try_reserve(other_ov.len() - self_ov.len())?;
+            self_ov.resize(other_ov.len(), 0);
+        }
+        for (s, &o) in self_ov.iter_mut().zip(other_ov.iter()) {
+            *s |= o;
         }
         Ok(())
     }
@@ -2185,12 +2904,18 @@ impl<T> TryFrom<u128> for BitSet<T> {
 
 #[derive(Clone, Debug)]
 pub struct ExpressionIndexUsage {
-    /// Normalized (non-bound) ast of the expression as stored on an index column.
-    /// Example: `lower(name)` for INDEX ON t(lower(name)).
-    pub normalized_expr: Box<ast::Expr>,
+    /// The bound expression. Example: `lower(name)` for INDEX ON t(lower(name)).
+    pub expr: Box<ast::Expr>,
     /// Columns required to compute the expression. Helps decide whether using
     /// the expression value from the index fully covers those column reads.
     pub columns_mask: ColumnUsedMask,
+    /// The names of the indexes that store the expression in their key.
+    pub key_indexes: Vec<String>,
+    /// The names of the partial indexes whose WHERE clause is the expression.
+    pub where_clause_indexes: Vec<String>,
+    /// Every use of the expression is a whole WHERE term that can prove the
+    /// predicate of a partial index on this table.
+    pub only_proves_partial_index: bool,
 }
 
 /// Represents one key pair in a hash join equality condition.
@@ -2440,26 +3165,26 @@ impl Operation {
     }
 }
 
-fn query_output_columns(
+/// How a query names the columns it gives an outer query, when no explicit
+/// column list names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputColumnNames {
+    /// By [ResultSetColumn::subquery_column_name]: a FROM subquery or a CTE.
+    AsWritten,
+    /// By [ResultSetColumn::output_column_name]: a view. SQLite's
+    /// sqlite3ViewGetColumnNames() names the columns of a view after it
+    /// resolves names, as CREATE TABLE AS does.
+    Resolved,
+}
+
+/// The columns a query gives an outer query, and the type of each.
+pub(super) fn query_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
-) -> Result<alloc::Vec<Column>> {
-    let (result_columns, table_references): (&[ResultSetColumn], &TableReferences) = match plan {
-        Plan::Select(select_plan) => (&select_plan.result_columns, &select_plan.table_references),
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .first()
-            .map(|(select, _)| (&select.result_columns[..], &select.table_references))
-            .unwrap_or((&right_most.result_columns, &right_most.table_references)),
-        Plan::RecursiveCte(recursive_cte) => (
-            recursive_cte.initial_query.select_result_columns(),
-            recursive_cte.initial_query.select_table_references(),
-        ),
-        Plan::Delete(_) | Plan::Update(_) => {
-            unreachable!("DELETE/UPDATE plans cannot define query output columns")
-        }
-    };
+    names: OutputColumnNames,
+    resolver: &Resolver,
+) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+    let (result_columns, table_references) = naming_select(plan);
 
     let compound_arms = match plan {
         Plan::CompoundSelect {
@@ -2481,12 +3206,22 @@ fn query_output_columns(
         .map(|(column_index, result_column)| {
             let name = explicit_columns
                 .and_then(|names| names.get(column_index).cloned())
-                .or_else(|| result_column.name(table_references).map(String::from));
+                .or_else(|| {
+                    match names {
+                        OutputColumnNames::AsWritten => {
+                            result_column.subquery_column_name(table_references)
+                        }
+                        OutputColumnNames::Resolved => {
+                            result_column.output_column_name(table_references)
+                        }
+                    }
+                    .map(String::from)
+                });
             let affinity = compound_arms
                 .as_ref()
-                .map(|arms| compound_column_affinity(arms, column_index))
+                .map(|arms| compound_column_affinity(arms, column_index, resolver))
                 .unwrap_or_else(|| {
-                    infer_type_from_expr(&result_column.expr, Some(table_references))
+                    infer_type_from_expr(&result_column.expr, Some(table_references), resolver)
                 });
             let column_type = affinity.to_type();
             let mut column = Column::new(
@@ -2503,14 +3238,150 @@ fn query_output_columns(
         })
         .try_collect::<alloc::Vec<_>>()?;
 
+    let context = ExprContext::new(Some(table_references), resolver);
+    let mut column_types = alloc::Vec::try_with_capacity_ext(columns.len())?;
     for (column_index, column) in columns.iter_mut().enumerate() {
         let result_expr = &result_columns[column_index].expr;
-        if super::expr::expr_is_array(result_expr, Some(table_references)) {
-            column.set_array_dimensions(1);
+        // A compound's column has the common type of every SELECT, but the
+        // text collation of the leftmost SELECT only, as in SQLite. The
+        // compound itself removes duplicates with the collation of
+        // `compound_column_collation`, which looks at every SELECT.
+        let mut result_type = query_column_type(plan, column_index, resolver);
+        let is_values_list = matches!(plan, Plan::Select(select) if !select.values.is_empty());
+        // A subquery hands its arrays to the outer query as text, which an array-typed column can't read.
+        if is_values_list && result_type.is_array() {
+            result_type = ExprType::Unknown;
         }
-        column.set_collation(get_collseq_from_expr(result_expr, table_references)?);
+        let text_collation = expr_text_collation(result_expr, &context, context.catalog())?;
+        let dimensions = result_type.array_dimensions();
+        if dimensions > ast::MAX_ARRAY_DIMENSIONS {
+            crate::bail_parse_error!(
+                "result column {} is an array with {dimensions} dimensions, but arrays have at most {}",
+                column_index + 1,
+                ast::MAX_ARRAY_DIMENSIONS
+            );
+        }
+        column.set_array_dimensions(dimensions);
+        column.set_collation(Some(text_collation));
+        column.set_type_ordering(type_ordering(&result_type, resolver.schema()));
+        column_types.try_push(result_type)?;
     }
-    Ok(columns)
+    Ok((columns, column_types))
+}
+
+/// The columns of a subquery in FROM, with their types and the columns whose
+/// name is not the name that the query gave them.
+fn subquery_output_columns(
+    plan: &Plan,
+    explicit_columns: Option<&[String]>,
+    names: OutputColumnNames,
+    resolver: &Resolver,
+) -> Result<(
+    alloc::Vec<Column>,
+    alloc::Vec<ExprType>,
+    alloc::Vec<RenamedColumn>,
+)> {
+    let (mut columns, column_types) =
+        query_output_columns(plan, explicit_columns, names, resolver)?;
+    let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
+    make_column_names_unique(columns.iter_mut().filter_map(|column| column.name.as_mut()));
+    let renamed_columns = names_in_query
+        .into_iter()
+        .zip(&columns)
+        .enumerate()
+        .filter(|(_, (name_in_query, column))| *name_in_query != column.name)
+        .filter_map(|(index, (name_in_query, _))| {
+            Some(RenamedColumn {
+                index,
+                name_in_query: name_in_query?,
+            })
+        })
+        .try_collect::<alloc::Vec<_>>()?;
+    Ok((columns, column_types, renamed_columns))
+}
+
+/// The name that the query `plan` gave each of its output columns, which
+/// `columns` are before their names are made unique. A column that reads a
+/// renamed column of a subquery under its new name, as `SELECT *` does, has
+/// the name that the subquery gave it: the new name is not a name of the
+/// query.
+fn output_column_names_in_query(
+    plan: &Plan,
+    explicit_columns: Option<&[String]>,
+    columns: &[Column],
+) -> Vec<Option<String>> {
+    let (result_columns, table_references) = naming_select(plan);
+    columns
+        .iter()
+        .zip(result_columns)
+        .enumerate()
+        .map(|(index, (column, result_column))| {
+            if explicit_columns.is_some_and(|names| index < names.len()) {
+                return column.name.clone();
+            }
+            let Expr::Column {
+                table,
+                column: source_index,
+                ..
+            } = &result_column.expr
+            else {
+                return column.name.clone();
+            };
+            let Some((_, source)) = table_references.find_table_by_internal_id(*table) else {
+                return column.name.clone();
+            };
+            if source.columns()[*source_index].name == column.name {
+                source.column_name_in_query(*source_index).map(String::from)
+            } else {
+                column.name.clone()
+            }
+        })
+        .collect()
+}
+
+/// The result columns that give the output columns of `plan` their names,
+/// and the tables that the result columns read: those of the first SELECT.
+fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
+    match plan {
+        Plan::Select(select_plan) => (&select_plan.result_columns, &select_plan.table_references),
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .first()
+            .map(|(select, _)| (&select.result_columns[..], &select.table_references))
+            .unwrap_or((&right_most.result_columns, &right_most.table_references)),
+        Plan::RecursiveCte(recursive_cte) => (
+            recursive_cte.initial_query.select_result_columns(),
+            recursive_cte.initial_query.select_table_references(),
+        ),
+        Plan::Delete(_) | Plan::Update(_) => {
+            unreachable!("DELETE/UPDATE plans cannot define query output columns")
+        }
+    }
+}
+
+/// Make column names unique as SQLite's sqlite3ColumnsFromExprList() does.
+/// A name that an earlier name already uses, without regard to the case of
+/// ASCII letters, gets the suffix `:N` with the lowest N that gives an
+/// unused name. A `:N` suffix that the name already has is replaced, not
+/// extended.
+pub(crate) fn make_column_names_unique<'a>(names: impl IntoIterator<Item = &'a mut String>) {
+    let mut used_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    for name in names {
+        let base_name = strip_numbered_suffix(name).to_string();
+        let mut count = 0;
+        while !used_names.insert(name.to_ascii_lowercase()) {
+            count += 1;
+            *name = format!("{base_name}:{count}");
+        }
+    }
+}
+
+/// `name` without a `:N` suffix. As in SQLite, the part before the colon
+/// can be empty, so the base name of `:1` is the empty string.
+fn strip_numbered_suffix(name: &str) -> &str {
+    let without_digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    without_digits.strip_suffix(':').unwrap_or(name)
 }
 
 impl JoinedTable {
@@ -2528,10 +3399,10 @@ impl JoinedTable {
         }
     }
 
-    fn matches(&self, database_id: usize, table_name: &str) -> bool {
-        self.database_id == database_id
+    fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
+        self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
-            && self.table.get_name().eq_ignore_ascii_case(table_name)
+            && self.table.name().eq_ignore_ascii_case(table_name)
     }
 
     /// Creates a new TableReference for a subquery from a SelectPlan.
@@ -2540,78 +3411,61 @@ impl JoinedTable {
         plan: SelectPlan,
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
+        resolver: &Resolver,
     ) -> Result<Self> {
-        let mut columns = plan
-            .result_columns
-            .iter()
-            .map(|rc| {
-                let affinity = infer_type_from_expr(&rc.expr, Some(&plan.table_references));
-                let col_type = affinity.to_type();
-                let mut column = Column::new(
-                    rc.name(&plan.table_references).map(String::from),
-                    col_type.to_string(),
-                    None,
-                    None,
-                    col_type,
-                    None,
-                    ColDef::default(),
-                );
-                column.override_affinity(affinity);
-                column
-            })
-            .try_collect::<alloc::Vec<_>>()?;
-
-        for (i, column) in columns.iter_mut().enumerate() {
-            if super::expr::expr_is_array(
-                &plan.result_columns[i].expr,
-                Some(&plan.table_references),
-            ) {
-                column.set_array_dimensions(1);
-            }
-            column.set_collation(get_collseq_from_expr(
-                &plan.result_columns[i].expr,
-                &plan.table_references,
-            )?);
-        }
+        let plan = Plan::Select(Box::new(plan));
+        let (columns, column_types, renamed_columns) =
+            subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
             name: identifier.clone(),
-            plan: Box::new(Plan::Select(Box::new(plan))),
+            plan: Box::new(plan),
             columns,
+            column_types,
+            renamed_columns,
+            parenthesized_join_columns: None,
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
         }));
         Ok(Self {
             op: Operation::default_scan_for(&table),
+            unmatched_right_rows_plan: None,
             table,
             identifier,
+            has_alias: false,
             internal_id,
             join_info,
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
-            database_id: MAIN_DB_ID,
+            namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
+            row_filter: None,
         })
     }
 
     /// Creates a new TableReference for a subquery from a Plan (either SelectPlan or CompoundSelect).
     /// If `explicit_columns` is provided, those names override the derived column names from the SELECT.
+    /// `names` says how the derived column names are chosen.
     /// If `cte_id` is provided, this subquery is a CTE reference that can share materialized data.
     /// If `materialize_hint` is true, the CTE was declared with AS MATERIALIZED and should always
     /// be materialized regardless of reference count.
+    #[expect(clippy::too_many_arguments)]
     pub fn new_subquery_from_plan(
         identifier: String,
         plan: Plan,
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
         explicit_columns: Option<&[String]>,
+        names: OutputColumnNames,
         cte_id: Option<usize>,
         materialize_hint: bool,
+        resolver: &Resolver,
     ) -> Result<Self> {
-        let columns = query_output_columns(&plan, explicit_columns)?;
+        let (columns, column_types, renamed_columns) =
+            subquery_output_columns(&plan, explicit_columns, names, resolver)?;
         // Get result columns and table references from the plan
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
         // Multi-reference CTEs are also detected at emission time via reference counting,
@@ -2621,27 +3475,47 @@ impl JoinedTable {
             shared_materialization: false,
             materialize_hint,
         });
-        let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
-            name: identifier.clone(),
-            plan: Box::new(plan),
-            columns,
-            result_columns_start_reg: None,
-            materialized_cursor_id: None,
-            cte,
-        }));
-        Ok(Self {
+        Ok(Self::new_from_clause_subquery(
+            identifier.clone(),
+            join_info,
+            internal_id,
+            FromClauseSubquery {
+                name: identifier,
+                plan: Box::new(plan),
+                columns,
+                column_types,
+                renamed_columns,
+                parenthesized_join_columns: None,
+                result_columns_start_reg: None,
+                materialized_cursor_id: None,
+                cte,
+            },
+        ))
+    }
+
+    pub fn new_from_clause_subquery(
+        identifier: String,
+        join_info: Option<JoinInfo>,
+        internal_id: TableInternalId,
+        subquery: FromClauseSubquery,
+    ) -> Self {
+        let table = Table::FromClauseSubquery(Arc::new(subquery));
+        Self {
             op: Operation::default_scan_for(&table),
+            unmatched_right_rows_plan: None,
             table,
             identifier,
+            has_alias: false,
             internal_id,
             join_info,
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
-            database_id: MAIN_DB_ID,
+            namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
-        })
+            row_filter: None,
+        }
     }
 
     pub fn new_recursive_cte_input(
@@ -2649,8 +3523,14 @@ impl JoinedTable {
         query: &Plan,
         internal_id: TableInternalId,
         explicit_columns: Option<&[String]>,
+        resolver: &Resolver,
     ) -> Result<Self> {
-        let mut columns = query_output_columns(query, explicit_columns)?;
+        let (mut columns, column_types, renamed_columns) = subquery_output_columns(
+            query,
+            explicit_columns,
+            OutputColumnNames::AsWritten,
+            resolver,
+        )?;
         // The recursive self-reference reads SQLite's queue table, whose
         // columns have no declared type: comparisons in the recursive term
         // see the stored value without the anchor query's affinity. Only the
@@ -2661,24 +3541,50 @@ impl JoinedTable {
         let table = Table::RecursiveCteInput(Arc::new(RecursiveCteInput {
             name: identifier.clone(),
             columns,
+            column_types,
+            renamed_columns,
         }));
         Ok(Self {
             op: Operation::default_scan_for(&table),
+            unmatched_right_rows_plan: None,
             table,
             identifier,
+            has_alias: false,
             internal_id,
             join_info: None,
             col_used_mask: ColumnUsedMask::default(),
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
-            database_id: MAIN_DB_ID,
+            namespace: NamespaceRef::root_of(MAIN_DB_ID),
             indexed: None,
             plan_estimate: None,
+            row_filter: None,
         })
     }
 
     pub fn columns(&self) -> &[Column] {
         self.table.columns()
+    }
+
+    pub(super) fn columns_for_star(&self) -> impl Iterator<Item = (usize, &Column)> {
+        self.columns()
+            .iter()
+            .enumerate()
+            .filter(|(column_index, _)| !self.column_is_hidden_from_star(*column_index))
+    }
+
+    /// Parenthesized joins keep source copies and rowids for qualified names.
+    /// SQLite does not show those extra values in an unqualified star.
+    fn column_is_hidden_from_star(&self, column_index: usize) -> bool {
+        self.columns()[column_index].hidden()
+            || self
+                .table
+                .parenthesized_join_columns()
+                .is_some_and(|join_columns| {
+                    let saved_column = &join_columns[column_index];
+                    saved_column.visibility != ParenthesizedJoinColumnVisibility::Visible
+                        || saved_column.source.is_rowid()
+                })
     }
 
     /// Mark a column as used in the query.
@@ -2696,30 +3602,19 @@ impl JoinedTable {
         self.expression_index_usages.clear();
     }
 
-    /// Example: SELECT a+b FROM t WHERE a+b=5 with INDEX ON t(a+b)
-    /// We want to remember that (a+b) is available on an index key and that
-    /// columns a and b are only needed to produce that expression. Later we
-    /// can avoid opening the table cursor if all column references are
-    /// covered by expression keys.
-    pub fn register_expression_index_usage(
-        &mut self,
-        normalized_expr: ast::Expr,
-        columns_mask: ColumnUsedMask,
-    ) {
-        if columns_mask.is_empty() {
-            return;
+    /// Returns true if `term` can prove the predicate of a partial index on
+    /// this table. A term can prove it only if it filters this table's rows.
+    pub(crate) fn where_term_can_prove_partial_index(&self, term: &WhereTerm) -> bool {
+        let Some(join_info) = &self.join_info else {
+            return !term.origin.is_outer_join();
+        };
+        if join_info.is_full_outer() {
+            return false;
         }
-        if self
-            .expression_index_usages
-            .iter()
-            .any(|usage| exprs_are_equivalent(&usage.normalized_expr, &normalized_expr))
-        {
-            return;
+        if join_info.is_outer() {
+            return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
         }
-        self.expression_index_usages.push(ExpressionIndexUsage {
-            normalized_expr: Box::new(normalized_expr),
-            columns_mask,
-        });
+        true
     }
 
     /// Provided an index that may contain expression keys, remove any
@@ -2739,17 +3634,19 @@ impl JoinedTable {
             //   SELECT lower(name) FROM t;
             // Column `name` is not otherwise needed, so we can rely on the
             // expression value from the index and drop the table cursor.
-            let matches_where_clause = if let Some(idx_where_clause) = &index.where_clause {
-                exprs_are_equivalent(idx_where_clause, &usage.normalized_expr)
-            } else {
-                false
-            };
-
-            if index
-                .expression_to_index_pos(&usage.normalized_expr)
-                .is_some()
-                || matches_where_clause
-            {
+            //
+            // A WHERE term that is the whole partial index WHERE expression
+            // is consumed when the index is used (see
+            // `partial_index_predicate_terms`), so it reads no columns. The
+            // expression is still evaluated anywhere else, such as inside
+            // `(c > 0) = 1`.
+            let index_name = index.name.as_str();
+            let matches_where_clause = usage.only_proves_partial_index
+                && usage
+                    .where_clause_indexes
+                    .iter()
+                    .any(|name| name == index_name);
+            if matches_where_clause || usage.key_indexes.iter().any(|name| name == index_name) {
                 any_covered = true;
                 for col_idx in usage.columns_mask.iter() {
                     if col_idx >= coverage_counts.len() {
@@ -2782,7 +3679,7 @@ impl JoinedTable {
         &self,
         program: &mut ProgramBuilder,
         mode: OperationMode,
-        schema: &Schema,
+        resolver: &Resolver,
     ) -> Result<(Option<CursorID>, Option<CursorID>)> {
         let index = self.op.index();
         match &self.table {
@@ -2791,7 +3688,8 @@ impl JoinedTable {
                 let index_is_ephemeral = index.is_some_and(|index| index.ephemeral);
                 let table_not_required = matches!(mode, OperationMode::SELECT)
                     && use_covering_index
-                    && !index_is_ephemeral;
+                    && !index_is_ephemeral
+                    && !self.requires_table_cursor_for_unmatched_rows();
                 let table_cursor_id = if table_not_required {
                     None
                 } else if let OperationMode::UPDATE(UpdateRowSource::PrebuiltEphemeralTable {
@@ -2812,13 +3710,16 @@ impl JoinedTable {
                         },
                     ))
                 } else {
-                    // Check if this is a materialized view
-                    let cursor_type =
-                        if let Some(view_mutex) = schema.get_materialized_view(&btree.name) {
-                            CursorType::MaterializedView(btree.clone(), view_mutex)
-                        } else {
-                            CursorType::BTreeTable(btree.clone())
-                        };
+                    // Check if this is a materialized view. Must look up the
+                    // schema of the table's own database: a table in an
+                    // attached database can share a name with a materialized
+                    // view in a different database.
+                    let cursor_type = match resolver.with_schema(self.namespace.database_id, |s| {
+                        s.get_materialized_view(self.namespace.id, btree.name.as_str())
+                    }) {
+                        Some(view_mutex) => CursorType::MaterializedView(btree.clone(), view_mutex),
+                        None => CursorType::BTreeTable(btree.clone()),
+                    };
                     Some(program.alloc_cursor_id_keyed_if_not_exists(
                         CursorKey::table(self.internal_id),
                         cursor_type,
@@ -2836,7 +3737,7 @@ impl JoinedTable {
                 Ok((table_cursor_id, index_cursor_id))
             }
             Table::Virtual(virtual_table) => {
-                let table_cursor_id = Some(program.alloc_cursor_id_keyed(
+                let table_cursor_id = Some(program.alloc_cursor_id_keyed_if_not_exists(
                     CursorKey::table(self.internal_id),
                     CursorType::VirtualTable(virtual_table.clone()),
                 ));
@@ -2915,6 +3816,33 @@ impl JoinedTable {
         }
     }
 
+    pub fn index_covers_columns_except(
+        &self,
+        index: &Index,
+        ignored: impl Iterator<Item = usize> + Clone,
+    ) -> bool {
+        let Table::BTree(btree) = &self.table else {
+            return false;
+        };
+        let rowid_alias_pos = if btree.has_rowid {
+            btree.get_rowid_alias_column().map(|(pos, _)| pos)
+        } else {
+            None
+        };
+        self.col_used_mask.iter().all(|column| {
+            let uses = self.column_use_counts.get(column).copied().unwrap_or(0);
+            let ignored_uses = ignored.clone().filter(|ignored| *ignored == column).count();
+            rowid_alias_pos == Some(column)
+                || uses <= ignored_uses
+                || Self::index_provides_column(index, btree, column)
+        })
+    }
+
+    fn index_provides_column(index: &Index, btree: &BTreeTable, column: usize) -> bool {
+        index.column_table_pos_to_index_pos(column).is_some()
+            && !btree.columns()[column].is_virtual_generated()
+    }
+
     fn index_covers_columns(
         index: &Index,
         btree: &BTreeTable,
@@ -2941,13 +3869,7 @@ impl JoinedTable {
                 // rowid is always implicitly covered by the index
                 continue;
             }
-            let covered_by_index = index.column_table_pos_to_index_pos(required_col).is_some()
-                && !btree
-                    .columns()
-                    .get(required_col)
-                    .expect("column should be in table")
-                    .is_virtual_generated();
-            if !covered_by_index {
+            if !Self::index_provides_column(index, btree, required_col) {
                 return false;
             }
         }
@@ -2957,6 +3879,9 @@ impl JoinedTable {
     /// Returns true if the index selected for use with this [TableReference] is a covering index,
     /// meaning that it contains all the columns that are referenced in the query.
     pub fn utilizes_covering_index(&self) -> bool {
+        if self.requires_table_cursor_for_unmatched_rows() {
+            return false;
+        }
         let Some(index) = self.op.index() else {
             return false;
         };
@@ -2974,6 +3899,16 @@ impl JoinedTable {
             return index.where_clause.is_none();
         }
         Self::index_covers_columns(index.as_ref(), btree, &self.col_used_mask)
+    }
+
+    /// Whether unmatched-row output requires the table cursor.
+    ///
+    /// RIGHT and FULL JOIN use the table rowid to record matches.
+    /// The unmatched-row pass scans the table after the index loop ends, so index-only reads are unsafe.
+    pub fn requires_table_cursor_for_unmatched_rows(&self) -> bool {
+        self.join_info
+            .as_ref()
+            .is_some_and(JoinInfo::keeps_right_rows)
     }
 
     pub fn column_is_used(&self, index: usize) -> bool {
@@ -3249,6 +4184,7 @@ pub struct IndexMethodQuery {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Aggregate {
+    pub order_cursor: Option<usize>,
     pub func: AggFunc,
     pub args: Vec<ast::Expr>,
     pub original_expr: ast::Expr,
@@ -3269,6 +4205,7 @@ impl Aggregate {
         filter_expr: Option<ast::Expr>,
     ) -> Self {
         Aggregate {
+            order_cursor: None,
             func,
             args: args.iter().map(|arg| *arg.clone()).collect(),
             original_expr: expr.clone(),
@@ -3276,6 +4213,38 @@ impl Aggregate {
             filter_expr,
             fraction_reg: None,
         }
+    }
+
+    pub fn order_by(&self) -> &[ast::SortedColumn] {
+        if matches!(self.func, AggFunc::Min | AggFunc::Max) {
+            return &[];
+        }
+        match &self.original_expr {
+            ast::Expr::FunctionCall {
+                order_by,
+                name: _name,
+                distinctness: _distinctness,
+                args: _args,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => order_by,
+            _ => &[],
+        }
+    }
+
+    pub fn distinct_uses_order_key(&self) -> bool {
+        self.is_distinct()
+            && self.args.len() == 1
+            && self.order_by().len() == 1
+            && exprs_are_equivalent(&self.args[0], &self.order_by()[0].expr)
+    }
+
+    pub fn input_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
+        self.args
+            .iter()
+            .chain(self.filter_expr.iter())
+            .chain(self.order_by().iter().map(|term| term.expr.as_ref()))
     }
 
     pub fn is_distinct(&self) -> bool {
@@ -3366,33 +4335,55 @@ impl Window {
         // spawns its own subquery layer, and only the layer that owns a
         // function's rewrite pass populates `WindowFunction::rewritten` —
         // a duplicate layer would emit against un-rewritten expressions.
-        if &self.frame != frame {
-            return false;
-        }
+        self.has_definition(
+            frame,
+            ast.partition_by.iter().map(AsRef::as_ref),
+            ast.order_by.iter().map(|column| {
+                (
+                    column.expr.as_ref(),
+                    column.order.unwrap_or(Self::DEFAULT_SORT_ORDER),
+                    column.nulls,
+                )
+            }),
+        )
+    }
 
-        if self.partition_by.len() != ast.partition_by.len() {
-            return false;
-        }
-        if !self
-            .partition_by
-            .iter()
-            .zip(&ast.partition_by)
-            .all(|(a, b)| exprs_are_equivalent(a, b))
-        {
-            return false;
-        }
+    /// Whether `other` has the same PARTITION BY, ORDER BY and frame, as
+    /// SQLite's sqlite3WindowCompare. A named window and an inline window can
+    /// have the same definition.
+    pub fn has_same_definition(&self, other: &Window) -> bool {
+        self.has_definition(
+            &other.frame,
+            other.partition_by.iter(),
+            other
+                .order_by
+                .iter()
+                .map(|(expr, order, nulls)| (expr, *order, *nulls)),
+        )
+    }
 
-        if self.order_by.len() != ast.order_by.len() {
-            return false;
-        }
-        self.order_by
-            .iter()
-            .zip(&ast.order_by)
-            .all(|((expr_a, order_a, nulls_a), col_b)| {
-                exprs_are_equivalent(expr_a, &col_b.expr)
-                    && *order_a == col_b.order.unwrap_or(Self::DEFAULT_SORT_ORDER)
-                    && *nulls_a == col_b.nulls
-            })
+    /// Whether this window has the given frame, PARTITION BY and ORDER BY.
+    fn has_definition<'a>(
+        &self,
+        frame: &Frame,
+        partition_by: impl ExactSizeIterator<Item = &'a Expr>,
+        order_by: impl ExactSizeIterator<Item = (&'a Expr, SortOrder, Option<ast::NullsOrder>)>,
+    ) -> bool {
+        &self.frame == frame
+            && self.partition_by.len() == partition_by.len()
+            && self
+                .partition_by
+                .iter()
+                .zip(partition_by)
+                .all(|(a, b)| exprs_are_equivalent(a, b))
+            && self.order_by.len() == order_by.len()
+            && self.order_by.iter().zip(order_by).all(
+                |((expr_a, order_a, nulls_a), (expr_b, order_b, nulls_b))| {
+                    exprs_are_equivalent(expr_a, expr_b)
+                        && *order_a == order_b
+                        && *nulls_a == nulls_b
+                },
+            )
     }
 }
 
@@ -3415,23 +4406,20 @@ pub fn validate_frame_clause(
         exclude,
     } = clause;
 
-    let start_bound = translate_frame_bound(start, /* is_start = */ true)?;
-    let end_bound = match end {
-        Some(b) => translate_frame_bound(b, /* is_start = */ false)?,
-        // No END clause means CURRENT ROW per SQL standard.
-        None => FrameBoundary::CurrentRow,
-    };
+    let start_bound = start.clone();
+    // No END clause means CURRENT ROW per SQL standard.
+    let end_bound = end.clone().unwrap_or(FrameBound::CurrentRow);
 
     // Combinations that can never describe a real frame (start past
     // the end, etc.). SQLite rejects the same set at
     // `window.c:1217-1221`.
     let illegal = matches!(
         (&start_bound, &end_bound),
-        (FrameBoundary::UnboundedFollowing, _)
-            | (_, FrameBoundary::UnboundedPreceding)
-            | (FrameBoundary::CurrentRow, FrameBoundary::Preceding(_))
-            | (FrameBoundary::Following(_), FrameBoundary::Preceding(_))
-            | (FrameBoundary::Following(_), FrameBoundary::CurrentRow)
+        (FrameBound::UnboundedFollowing, _)
+            | (_, FrameBound::UnboundedPreceding)
+            | (FrameBound::CurrentRow, FrameBound::Preceding(_))
+            | (FrameBound::Following(_), FrameBound::Preceding(_))
+            | (FrameBound::Following(_), FrameBound::CurrentRow)
     );
     if illegal {
         crate::bail_parse_error!("unsupported frame specification");
@@ -3443,10 +4431,10 @@ pub fn validate_frame_clause(
     if *mode == FrameMode::Range
         && (matches!(
             &start_bound,
-            FrameBoundary::Preceding(_) | FrameBoundary::Following(_)
+            FrameBound::Preceding(_) | FrameBound::Following(_)
         ) || matches!(
             &end_bound,
-            FrameBoundary::Preceding(_) | FrameBoundary::Following(_)
+            FrameBound::Preceding(_) | FrameBound::Following(_)
         ))
         && order_by_len != 1
     {
@@ -3461,35 +4449,6 @@ pub fn validate_frame_clause(
         end: end_bound,
         exclude: exclude.clone(),
     }))
-}
-
-/// Convert a parser-level `FrameBound` to the planner's `FrameBoundary`,
-/// cloning any offset expression out of the AST for the emit code to
-/// evaluate.
-fn translate_frame_bound(bound: &FrameBound, is_start: bool) -> Result<FrameBoundary> {
-    // The parser enforces start/end orientation: TK_PRECEDING is only
-    // emitted as a start bound, TK_FOLLOWING only as an end bound
-    // (parser.rs: `frame_start_bound` / `frame_end_bound`). Mirrors
-    // SQLite's parser-level guarantee at window.c:1213-1215.
-    match bound {
-        FrameBound::CurrentRow => Ok(FrameBoundary::CurrentRow),
-        FrameBound::UnboundedPreceding => {
-            debug_assert!(
-                is_start,
-                "parser only emits UNBOUNDED PRECEDING as a start bound"
-            );
-            Ok(FrameBoundary::UnboundedPreceding)
-        }
-        FrameBound::UnboundedFollowing => {
-            debug_assert!(
-                !is_start,
-                "parser only emits UNBOUNDED FOLLOWING as an end bound"
-            );
-            Ok(FrameBoundary::UnboundedFollowing)
-        }
-        FrameBound::Preceding(expr) => Ok(FrameBoundary::Preceding(expr.clone())),
-        FrameBound::Following(expr) => Ok(FrameBoundary::Following(expr.clone())),
-    }
 }
 
 /// A named WINDOW clause definition, captured before any function references
@@ -3515,22 +4474,15 @@ pub struct NamedWindowDef {
     /// They live here, rather than inside the frame, so taking them
     /// doesn't disturb `user_frame_clause`.
     pub bound: Option<NamedWindowBound>,
+    /// The names in `bound` are bound. The first window function call that
+    /// uses the window binds them (see `bind_named_window`).
+    pub names_bound: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct NamedWindowBound {
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<(Expr, SortOrder, Option<ast::NullsOrder>)>,
-}
-
-/// One bound of a window function's effective frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FrameBoundary {
-    UnboundedPreceding,
-    Preceding(Box<Expr>),
-    CurrentRow,
-    Following(Box<Expr>),
-    UnboundedFollowing,
 }
 
 /// A window function's effective frame. The bounds are interpreted per `mode`:
@@ -3541,8 +4493,8 @@ pub enum FrameBoundary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub mode: ast::FrameMode,
-    pub start: FrameBoundary,
-    pub end: FrameBoundary,
+    pub start: FrameBound,
+    pub end: FrameBound,
     /// The EXCLUDE clause the user wrote, or `None` if they wrote none.
     ///
     /// `Some(NoOthers)` (an explicit `EXCLUDE NO OTHERS`) excludes
@@ -3558,8 +4510,8 @@ impl Default for Frame {
     fn default() -> Self {
         Self {
             mode: ast::FrameMode::Range,
-            start: FrameBoundary::UnboundedPreceding,
-            end: FrameBoundary::CurrentRow,
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::CurrentRow,
             exclude: None,
         }
     }
@@ -3631,41 +4583,11 @@ pub enum SubqueryState {
         /// We keep these so later analysis can still understand dependencies
         /// even after the plan is consumed.
         outer_ref_ids: Vec<TableInternalId>,
+        /// Set when the subquery was emitted as a subroutine that a `Gosub`
+        /// can run again, for example against the NULL row of an aggregate
+        /// query that read no rows.
+        subroutine: Option<Subroutine>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubqueryPosition {
-    ResultColumn,
-    Where,
-    GroupBy,
-    Having,
-    OrderBy,
-    LimitOffset,
-}
-
-impl SubqueryPosition {
-    /// Returns true if a subquery in this position of the SELECT can be correlated, i.e. if it can reference columns from the outer query.
-    pub fn allow_correlated(&self) -> bool {
-        matches!(
-            self,
-            SubqueryPosition::ResultColumn
-                | SubqueryPosition::Where
-                | SubqueryPosition::GroupBy
-                | SubqueryPosition::OrderBy
-        )
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            SubqueryPosition::ResultColumn => "SELECT list",
-            SubqueryPosition::Where => "WHERE",
-            SubqueryPosition::GroupBy => "GROUP BY",
-            SubqueryPosition::Having => "HAVING",
-            SubqueryPosition::OrderBy => "ORDER BY",
-            SubqueryPosition::LimitOffset => "LIMIT/OFFSET",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -3681,7 +4603,13 @@ pub struct NonFromClauseSubquery {
     pub correlated: bool,
     pub origin: SubqueryOrigin,
     pub eval_phase: SubqueryEvalPhase,
-    /// Run after this table when a later loop needs fewer calls.
+    /// The nearest enclosing query whose aggregate the subquery reads,
+    /// counted in queries out from the query of `origin`, and the name of
+    /// that aggregate. A subquery that reads an aggregate of its own query
+    /// (depth 0) runs after the aggregate is computed.
+    pub reads_aggregate: Option<(usize, String)>,
+    /// Run after this table, either because a later loop needs fewer calls or
+    /// because this table's hash join loads columns the subquery reads.
     pub preferred_eval_after_table: Option<TableInternalId>,
 }
 
@@ -3696,10 +4624,10 @@ impl NonFromClauseSubquery {
             && matches!(self.eval_phase, SubqueryEvalPhase::PostWriteReturning)
     }
 
-    pub fn reads_table(&self, database_id: usize, table_name: &str) -> bool {
+    pub fn reads_table(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         match &self.state {
             SubqueryState::Unevaluated { plan: Some(plan) } => {
-                Plan::reads_table(plan, database_id, table_name)
+                Plan::reads_table(plan, namespace, table_name)
             }
             _ => false,
         }
@@ -3746,6 +4674,7 @@ impl NonFromClauseSubquery {
                 self.state = SubqueryState::Evaluated {
                     evaluated_at,
                     outer_ref_ids,
+                    subroutine: None,
                 };
                 plan
             }
@@ -3753,6 +4682,13 @@ impl NonFromClauseSubquery {
                 panic!("subquery has already been evaluated");
             }
         }
+    }
+
+    pub fn set_subroutine(&mut self, new_subroutine: Option<Subroutine>) {
+        let SubqueryState::Evaluated { subroutine, .. } = &mut self.state else {
+            panic!("subquery must be emitted before its subroutine is recorded");
+        };
+        *subroutine = new_subroutine;
     }
 }
 
@@ -3907,10 +4843,6 @@ pub fn plan_has_outer_scope_dependency(plan: &Plan) -> bool {
     plan_has_outer_scope_dependency_with_tables(plan, &mut Vec::new())
 }
 
-pub fn select_plan_has_outer_scope_dependency(plan: &SelectPlan) -> bool {
-    select_plan_has_outer_scope_dependency_with_tables(plan, &mut Vec::new())
-}
-
 /// Determine when a SELECT plan can be evaluated, including nested non-FROM and FROM-clause subqueries.
 fn eval_at_for_select_plan(
     plan: &SelectPlan,
@@ -3932,8 +4864,22 @@ fn eval_at_for_select_plan(
         }
     }
     for subquery in plan.non_from_clause_subqueries.iter() {
-        let eval_at_inner = subquery.get_eval_at(join_order, table_references)?;
-        eval_at = eval_at.max(eval_at_inner);
+        match &subquery.state {
+            SubqueryState::Unevaluated { .. } => {
+                eval_at = eval_at.max(subquery.get_eval_at(join_order, table_references)?);
+            }
+            // A nested subquery is already emitted when it is inside a pre-materialized CTE.
+            // Its `evaluated_at` is a loop of the nested plan, not of `join_order`.
+            SubqueryState::Evaluated { outer_ref_ids, .. } => {
+                for outer_ref_id in outer_ref_ids {
+                    if let Some(loop_idx) =
+                        resolve_outer_ref_loop(*outer_ref_id, join_order, table_references)
+                    {
+                        eval_at = eval_at.max(EvalAt::Loop(loop_idx));
+                    }
+                }
+            }
+        }
     }
     for joined_table in plan.table_references.joined_tables().iter() {
         if let Table::FromClauseSubquery(from_clause_subquery) = &joined_table.table {
@@ -3983,6 +4929,14 @@ mod tests {
     };
 
     type TestResult = std::result::Result<(), alloc::TryReserveError>;
+
+    /// The planner moves and clones joined tables by value, and each move
+    /// copies all the bytes of a `JoinedTable`.
+    #[test]
+    fn joined_table_stays_small() {
+        let size = std::mem::size_of::<JoinedTable>();
+        assert!(size <= 640, "JoinedTable is {size} bytes");
+    }
 
     #[test]
     fn test_column_used_mask_empty() -> TestResult {

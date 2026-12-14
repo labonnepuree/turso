@@ -1,7 +1,7 @@
+use crate::ast::SortOrder;
 use crate::types::IOResultOr;
 use crate::{turso_assert, turso_assert_eq};
 use branches::mark_unlikely;
-use turso_parser::ast::SortOrder;
 
 use crate::sync::RwLock;
 use crate::sync::{atomic, Arc};
@@ -13,21 +13,18 @@ use std::rc::Rc;
 use crate::alloc::vec;
 use crate::alloc::*;
 use crate::io::TempFile;
-use crate::types::{cmp_in_column, cmp_with_sort, IOCompletions, ValueIterator};
+#[cfg(anodized_panic)]
+use crate::types::compare_immutable_iter;
+use crate::types::{cmp_in_column, IOCompletions, ValueIterator};
 use crate::{
     error::LimboError,
-    io::{Buffer, Completion, CompletionGroup, File, IO},
+    io::{start_in_group, Buffer, Completion, CompletionGroup, File, IO},
     storage::sqlite3_ondisk::{read_varint, varint_len, write_varint},
     translate::collate::CollationSeq,
     types::{IOResult, ImmutableRecord, KeyInfo, RecordBuf, ValueRef},
     Result,
 };
 use crate::{io_yield_one, return_if_io, CompletionError};
-
-/// A custom comparison function for sorting custom type columns.
-/// Takes two value references and returns an Ordering.
-/// Used when a custom type defines a `<` operator for correct sort behavior.
-pub type SortComparator = Arc<dyn Fn(&ValueRef, &ValueRef) -> Result<Ordering> + Send + Sync>;
 
 /// Bit position of the 3-bit class rank in a normalized key.
 const NORM_CLASS_SHIFT: u32 = 61;
@@ -41,20 +38,16 @@ const NORM_CLASS_SHIFT: u32 = 61;
 ///
 /// Invariant: `norm < other_norm` implies the full key comparison orders this
 /// record first, so the sort comparator only falls back to the full (collation
-/// and comparator aware) comparison when two normalized keys are equal. The
+/// aware) comparison when two normalized keys are equal. The
 /// returned `decisive` flag is true when equal normalized keys additionally
 /// prove the full keys are equal, letting the comparator skip the fallback.
-fn normalized_first_key(
-    values: &[ValueRef<'_>],
-    key_info: &[KeyInfo],
-    comparators: &[Option<SortComparator>],
-) -> (u64, bool) {
+fn normalized_first_key(values: &[ValueRef<'_>], key_info: &[KeyInfo]) -> (u64, bool) {
     use crate::numeric::Numeric;
     let (Some(value), Some(key)) = (values.first(), key_info.first()) else {
         return (0, false);
     };
-    if comparators.first().is_some_and(|c| c.is_some()) {
-        // Custom ordering: the normalized key cannot mirror it.
+    if !matches!(key.collation, CollationSeq::Text(_)) {
+        // A type's order: the normalized key cannot mirror it.
         return (0, false);
     }
     let (norm, mut decisive) = match value {
@@ -65,10 +58,10 @@ fn normalized_first_key(
             // NULL last, matching the reversed comparison.
             let rank_high = match (key.nulls_order, key.sort_order) {
                 (None, _) => false,
-                (Some(turso_parser::ast::NullsOrder::First), SortOrder::Asc) => false,
-                (Some(turso_parser::ast::NullsOrder::First), SortOrder::Desc) => true,
-                (Some(turso_parser::ast::NullsOrder::Last), SortOrder::Asc) => true,
-                (Some(turso_parser::ast::NullsOrder::Last), SortOrder::Desc) => false,
+                (Some(crate::ast::NullsOrder::First), SortOrder::Asc) => false,
+                (Some(crate::ast::NullsOrder::First), SortOrder::Desc) => true,
+                (Some(crate::ast::NullsOrder::Last), SortOrder::Asc) => true,
+                (Some(crate::ast::NullsOrder::Last), SortOrder::Desc) => false,
             };
             (
                 if rank_high {
@@ -89,8 +82,9 @@ fn normalized_first_key(
                 Numeric::Integer(i) => (*i as f64, i.unsigned_abs() < (1u64 << 49)),
                 Numeric::Float(f) => (f64::from(*f), false),
             };
-            let f = if f == 0.0 { 0.0 } else { f }; // collapse -0.0 with +0.0
-            let bits = f.to_bits();
+            // Equality treats all NaNs alike. Their sign and payload must not
+            // change the prefix or bypass a secondary-column comparison.
+            let bits = crate::Double::new(f).canonical_bits();
             let monotone = if bits >> 63 == 1 {
                 !bits
             } else {
@@ -99,7 +93,7 @@ fn normalized_first_key(
             ((1u64 << NORM_CLASS_SHIFT) | (monotone >> 3), exact)
         }
         ValueRef::Text(t) => {
-            if !matches!(key.collation, CollationSeq::Unset | CollationSeq::Binary) {
+            if key.collation != CollationSeq::BINARY {
                 // Non-binary collation: constant key, always full comparison.
                 (2u64 << NORM_CLASS_SHIFT, false)
             } else {
@@ -166,9 +160,6 @@ pub struct Sorter {
     key_len: usize,
     /// The key info.
     pub index_key_info: Rc<Vec<KeyInfo>>,
-    /// Per-column custom comparators for custom type ordering.
-    /// When present, used instead of standard ValueRef comparison for that column.
-    comparators: Rc<Vec<Option<SortComparator>>>,
     /// Sorted chunks stored on disk.
     chunks: Vec<SortedChunk>,
     /// The heap of records consumed from the chunks and their corresponding chunk index.
@@ -201,12 +192,10 @@ pub struct Sorter {
 }
 
 impl Sorter {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         order: &[SortOrder],
         collations: Vec<CollationSeq>,
-        nulls_orders: Vec<Option<turso_parser::ast::NullsOrder>>,
-        comparators: Vec<Option<SortComparator>>,
+        nulls_orders: Vec<Option<crate::ast::NullsOrder>>,
         max_buffer_size_bytes: usize,
         min_chunk_read_buffer_size_bytes: usize,
         io: Arc<dyn IO>,
@@ -229,7 +218,6 @@ impl Sorter {
             current: None,
             key_len: order.len(),
             index_key_info: Rc::new(index_key_info),
-            comparators: Rc::new(comparators),
             chunks: vec![],
             chunk_heap: TursoAllocExt::new(),
             max_buffer_size: max_buffer_size_bytes,
@@ -257,6 +245,14 @@ impl Sorter {
     }
 
     // We do the sorting here since this is what is called by the SorterSort instruction
+    #[turso_macros::spec(
+        captures: (matches!(self.sort_state, SortState::Start) && self.chunks.is_empty())
+            .then_some(self.records.len()) as in_memory_rows,
+        ensures: |out| !matches!(out, Ok(IOResult::Done(_))) || in_memory_rows.is_none_or(|rows| {
+            self.records.len() + usize::from(self.current.is_some()) == rows
+                && records_in_order(self.records.iter().rev())
+        }),
+    )]
     pub fn sort(&mut self) -> IOResultOr<()> {
         loop {
             match self.sort_state {
@@ -310,6 +306,9 @@ impl Sorter {
     }
 
     #[allow(clippy::should_implement_trait)]
+    #[turso_macros::spec(
+        ensures: |out| !matches!(out, Ok(IOResult::Done(_))) || self.current_precedes_rest(),
+    )]
     pub fn next(&mut self) -> IOResultOr<()> {
         if self.chunks.is_empty() {
             match self.records.pop() {
@@ -358,6 +357,36 @@ impl Sorter {
         Ok(IOResult::Done(()))
     }
 
+    /// Returns true when no record that the sorter can return after the current record sorts
+    /// before it. In memory, this is the next record to pop. In a merge, these are the heads of
+    /// the chunks in the heap. Only the specs use this function.
+    #[cfg(anodized_panic)]
+    fn current_precedes_rest(&self) -> bool {
+        let Some(current) = self.current.as_ref() else {
+            return true;
+        };
+        let current = current.get_payload();
+        let not_after = |other: &[u8]| {
+            let (Ok(a), Ok(b)) = (ValueIterator::new(current), ValueIterator::new(other)) else {
+                return true;
+            };
+            !matches!(
+                compare_immutable_iter(a, b, &self.index_key_info),
+                Ok(Ordering::Greater)
+            )
+        };
+        if self.chunks.is_empty() {
+            // SAFETY: the arena is reset only when `records` is empty.
+            self.records
+                .last()
+                .is_none_or(|next| not_after(unsafe { next.as_ref() }.payload()))
+        } else {
+            self.chunk_heap.iter().all(|(head, _)| {
+                head.0.deserialization_error.is_some() || not_after(head.0.record.get_payload())
+            })
+        }
+    }
+
     pub const fn record(&self) -> Option<&ImmutableRecord> {
         self.current.as_ref()
     }
@@ -403,7 +432,6 @@ impl Sorter {
                         record,
                         self.key_len,
                         &self.index_key_info,
-                        &self.comparators,
                     )?;
                     let record_ref = self.arena.try_alloc(sortable_record)?;
                     // SAFETY: try_alloc returns a valid, aligned, non-null pointer.
@@ -509,7 +537,6 @@ impl Sorter {
                         record,
                         self.key_len,
                         self.index_key_info.clone(),
-                        self.comparators.clone(),
                     )?)),
                     chunk_idx,
                 ))?;
@@ -520,6 +547,14 @@ impl Sorter {
         }
     }
 
+    #[turso_macros::spec(
+        captures: [self.chunks.len() as chunks0, self.records.is_empty() as empty0],
+        ensures: |out| match out {
+            Ok(Some(_)) => self.records.is_empty() && self.chunks.len() == chunks0 + 1,
+            Ok(None) => empty0 && self.chunks.len() == chunks0,
+            Err(_) => true,
+        },
+    )]
     fn flush(&mut self) -> Result<Option<Completion>> {
         if self.records.is_empty() {
             // Dummy completion to not complicate logic handling
@@ -824,16 +859,20 @@ impl SortedChunk {
         });
 
         let c = Completion::new_read(read_buffer_ref, read_complete);
-        if let Some(group) = group {
-            group.add(&c);
-        }
-        let c = self.file.pread(
-            self.start_offset + self.total_bytes_read.load(atomic::Ordering::SeqCst) as u64,
-            c,
-        )?;
+        let offset =
+            self.start_offset + self.total_bytes_read.load(atomic::Ordering::SeqCst) as u64;
+        let c = start_in_group(group, c, |c| self.file.pread(offset, c))?;
         Ok(Some(c))
     }
 
+    #[turso_macros::spec(requires: [
+        records_in_order(records.iter()),
+        record_size_lengths.len() == records.len(),
+        // SAFETY: the caller keeps the arena of `records` alive.
+        chunk_size == records.iter().zip(&record_size_lengths)
+            .map(|(r, len)| len + unsafe { r.as_ref() }.payload().len())
+            .sum::<usize>(),
+    ])]
     fn write(
         &mut self,
         records: &[NonNull<ArenaSortableRecord>],
@@ -893,8 +932,6 @@ struct ArenaSortableRecord {
     /// Shared KeyInfo owned by Sorter. Avoids Rc refcount overhead that would
     /// leak when arena.reset() skips Drop.
     index_key_info: NonNull<[KeyInfo]>,
-    /// Shared comparators owned by Sorter. Same safety model as index_key_info.
-    comparators: NonNull<[Option<SortComparator>]>,
     /// Order-preserving prefix of the first key column; see [normalized_first_key].
     norm_key: u64,
     /// True when equal `norm_key`s prove the full keys are equal.
@@ -907,7 +944,6 @@ impl ArenaSortableRecord {
         record: &ImmutableRecord,
         key_len: usize,
         index_key_info: &[KeyInfo],
-        comparators: &[Option<SortComparator>],
     ) -> Result<Self> {
         let payload = arena.try_alloc_slice_copy(record.get_payload())?;
 
@@ -915,25 +951,26 @@ impl ArenaSortableRecord {
 
         let mut key_values = bumpalo::collections::Vec::new_in(arena);
         key_values.try_reserve(key_len)?;
-        for _ in 0..key_len {
+        for key_index in 0..key_len {
             let value = match payload_iter.next() {
                 Some(Ok(v)) => v,
                 Some(Err(e)) => return Err(e),
                 None => crate::bail_corrupt_error!("Not enough columns in record"),
             };
+            if let Some(key) = index_key_info.get(key_index) {
+                key.collation.check_stored(value)?;
+            }
             // SAFETY: value borrows from payload which is in the arena and outlives this struct.
             let value: ValueRef<'static> = unsafe { std::mem::transmute(value) };
             key_values.push(value);
         }
 
         let key_values = key_values.into_bump_slice();
-        let (norm_key, norm_decisive) =
-            normalized_first_key(key_values, index_key_info, comparators);
+        let (norm_key, norm_decisive) = normalized_first_key(key_values, index_key_info);
         Ok(Self {
             payload: NonNull::from(payload),
             key_values: NonNull::from(key_values),
             index_key_info: NonNull::from(index_key_info),
-            comparators: NonNull::from(comparators),
             norm_key,
             norm_decisive,
         })
@@ -965,23 +1002,15 @@ impl ArenaSortableRecord {
     fn full_cmp(&self, other: &Self) -> Ordering {
         let self_values = self.key_values();
         let other_values = other.key_values();
-        // SAFETY: index_key_info and comparators point to Sorter-owned data that outlives all records.
+        // SAFETY: index_key_info points to Sorter-owned data that outlives all records.
         let index_key_info = unsafe { self.index_key_info.as_ref() };
-        let comparators = unsafe { self.comparators.as_ref() };
 
-        for (i, ((&self_val, &other_val), key_info)) in self_values
+        for ((&self_val, &other_val), key_info) in self_values
             .iter()
             .zip(other_values.iter())
             .zip(index_key_info.iter())
-            .enumerate()
         {
-            let cmp = if let Some(Some(comparator)) = comparators.get(i) {
-                let base =
-                    comparator(&self_val, &other_val).expect("Memory allocation failed here");
-                cmp_with_sort(base, &self_val, &other_val, key_info)
-            } else {
-                cmp_in_column(&self_val, &other_val, key_info)
-            };
+            let cmp = cmp_in_column(&self_val, &other_val, key_info);
             if cmp != Ordering::Equal {
                 return cmp;
             }
@@ -993,6 +1022,7 @@ impl ArenaSortableRecord {
 
 impl Ord for ArenaSortableRecord {
     #[inline]
+    #[turso_macros::spec(ensures: |out| *out == self.full_cmp(other))]
     fn cmp(&self, other: &Self) -> Ordering {
         match self.norm_key.cmp(&other.norm_key) {
             Ordering::Equal if self.norm_decisive && other.norm_decisive => Ordering::Equal,
@@ -1016,13 +1046,23 @@ impl PartialEq for ArenaSortableRecord {
 
 impl Eq for ArenaSortableRecord {}
 
+/// Returns true when each record is not greater than the next one by the full key comparison.
+/// Only the specs use this function.
+#[cfg(anodized_panic)]
+fn records_in_order<'a>(records: impl Iterator<Item = &'a NonNull<ArenaSortableRecord>>) -> bool {
+    // SAFETY: the callers pass records whose arena is not reset.
+    let records: Vec<&ArenaSortableRecord> = records.map(|r| unsafe { r.as_ref() }).collect();
+    records
+        .windows(2)
+        .all(|pair| pair[0].full_cmp(pair[1]) != Ordering::Greater)
+}
+
 /// Heap-allocated record for external merge sort. Used when records are read
 /// back from chunk files. Normal Drop semantics apply.
 struct BoxedSortableRecord {
     record: ImmutableRecord,
     key_values: Vec<ValueRef<'static>>,
     index_key_info: Rc<Vec<KeyInfo>>,
-    comparators: Rc<Vec<Option<SortComparator>>>,
     deserialization_error: Option<LimboError>,
     /// Order-preserving prefix of the first key column; see [normalized_first_key].
     norm_key: u64,
@@ -1035,7 +1075,6 @@ impl BoxedSortableRecord {
         record: ImmutableRecord,
         key_len: usize,
         index_key_info: Rc<Vec<KeyInfo>>,
-        comparators: Rc<Vec<Option<SortComparator>>>,
     ) -> Result<Self> {
         let mut value_iterator = record.iter()?;
         let mut key_values = Vec::try_with_capacity_ext(key_len)?;
@@ -1065,13 +1104,11 @@ impl BoxedSortableRecord {
             }
         }
 
-        let (norm_key, norm_decisive) =
-            normalized_first_key(&key_values, &index_key_info, &comparators);
+        let (norm_key, norm_decisive) = normalized_first_key(&key_values, &index_key_info);
         Ok(Self {
             record,
             key_values,
             index_key_info,
-            comparators,
             deserialization_error,
             norm_key,
             norm_decisive,
@@ -1082,24 +1119,13 @@ impl BoxedSortableRecord {
 impl BoxedSortableRecord {
     /// Full key comparison; only reached when the normalized keys tie.
     fn full_cmp(&self, other: &Self) -> Ordering {
-        for (i, ((&self_val, &other_val), key_info)) in self
+        for ((&self_val, &other_val), key_info) in self
             .key_values
             .iter()
             .zip(other.key_values.iter())
             .zip(self.index_key_info.iter())
-            .enumerate()
         {
-            let cmp = if let Some(Some(comparator)) = self.comparators.get(i) {
-                comparator(&self_val, &other_val).expect("Memory allocation failed here")
-            } else {
-                match (self_val, other_val) {
-                    (ValueRef::Text(left), ValueRef::Text(right)) => {
-                        key_info.collation.compare_strings(&left, &right)
-                    }
-                    _ => self_val.partial_cmp(&other_val).unwrap_or(Ordering::Equal),
-                }
-            };
-            let cmp = cmp_with_sort(cmp, &self_val, &other_val, key_info);
+            let cmp = cmp_in_column(&self_val, &other_val, key_info);
             if cmp != Ordering::Equal {
                 return cmp;
             }
@@ -1110,6 +1136,11 @@ impl BoxedSortableRecord {
 
 impl Ord for BoxedSortableRecord {
     #[inline]
+    #[turso_macros::spec(ensures: |out| {
+        self.deserialization_error.is_some()
+            || other.deserialization_error.is_some()
+            || *out == self.full_cmp(other)
+    })]
     fn cmp(&self, other: &Self) -> Ordering {
         if self.deserialization_error.is_some() || other.deserialization_error.is_some() {
             return Ordering::Equal;
@@ -1174,8 +1205,8 @@ mod tests {
 
     #[test]
     fn fuzz_normalized_key_invariant() {
+        use crate::ast::NullsOrder;
         use crate::types::AsValueRef;
-        use turso_parser::ast::NullsOrder;
         let seed = get_seed();
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
@@ -1220,7 +1251,7 @@ mod tests {
             } else {
                 SortOrder::Desc
             },
-            collation: CollationSeq::Binary,
+            collation: CollationSeq::BINARY,
             nulls_order: match rng.next_u64() % 3 {
                 0 => None,
                 1 => Some(NullsOrder::First),
@@ -1240,14 +1271,11 @@ mod tests {
             let va = [gen_value(&mut rng), gen_value(&mut rng)];
             let vb = [gen_value(&mut rng), gen_value(&mut rng)];
             let keys = [gen_key(&mut rng), gen_key(&mut rng)];
-            let comparators: [Option<SortComparator>; 2] = [None, None];
             let ra = [va[0].as_value_ref(), va[1].as_value_ref()];
             let rb = [vb[0].as_value_ref(), vb[1].as_value_ref()];
 
-            let (norm_a, dec_a) =
-                normalized_first_key(&ra[..ncols], &keys[..ncols], &comparators[..ncols]);
-            let (norm_b, dec_b) =
-                normalized_first_key(&rb[..ncols], &keys[..ncols], &comparators[..ncols]);
+            let (norm_a, dec_a) = normalized_first_key(&ra[..ncols], &keys[..ncols]);
+            let (norm_b, dec_b) = normalized_first_key(&rb[..ncols], &keys[..ncols]);
             // The normalized key only ever reflects the first column.
             let a = &ra[0];
             let b = &rb[0];
@@ -1295,8 +1323,7 @@ mod tests {
         for _ in 0..attempts {
             let mut sorter = Sorter::new(
                 &[SortOrder::Asc],
-                try_vec![CollationSeq::Binary].unwrap(),
-                try_vec![None].unwrap(),
+                try_vec![CollationSeq::BINARY].unwrap(),
                 try_vec![None].unwrap(),
                 256,
                 64,
@@ -1349,8 +1376,7 @@ mod tests {
         let min_read_buffer_size = 4096;
         let mut sorter = Sorter::new(
             &[SortOrder::Asc],
-            try_vec![CollationSeq::Binary].unwrap(),
-            try_vec![None].unwrap(),
+            try_vec![CollationSeq::BINARY].unwrap(),
             try_vec![None].unwrap(),
             max_buffer_size,
             min_read_buffer_size,
@@ -1411,8 +1437,7 @@ mod tests {
             let io = Arc::new(crate::io::MemoryYieldIO::new());
             let mut sorter = Sorter::new(
                 &[SortOrder::Asc],
-                try_vec![CollationSeq::Binary].unwrap(),
-                try_vec![None].unwrap(),
+                try_vec![CollationSeq::BINARY].unwrap(),
                 try_vec![None].unwrap(),
                 2000 * 1024,
                 4096,
@@ -1466,8 +1491,7 @@ mod tests {
         let io = Arc::new(crate::io::MemoryYieldIO::new());
         let mut sorter = Sorter::new(
             &[SortOrder::Asc],
-            try_vec![CollationSeq::Binary].unwrap(),
-            try_vec![None].unwrap(),
+            try_vec![CollationSeq::BINARY].unwrap(),
             try_vec![None].unwrap(),
             2048,
             64,
@@ -1552,16 +1576,15 @@ mod tests {
 
     fn assert_secondary_key_sort(
         second_order: SortOrder,
-        second_nulls: Option<turso_parser::ast::NullsOrder>,
+        second_nulls: Option<crate::ast::NullsOrder>,
         seconds: &[Value],
         expected: &[ValueRef],
     ) {
         let io = Arc::new(PlatformIO::new().unwrap());
         let mut sorter = Sorter::new(
             &[SortOrder::Asc, second_order],
-            try_vec![CollationSeq::Binary, CollationSeq::Binary].unwrap(),
+            try_vec![CollationSeq::BINARY, CollationSeq::BINARY].unwrap(),
             try_vec![None, second_nulls].unwrap(),
-            try_vec![None, None].unwrap(),
             1 << 20,
             64,
             io.clone(),
@@ -1600,8 +1623,7 @@ mod tests {
         let io = Arc::new(PlatformIO::new().unwrap());
         let mut sorter = Sorter::new(
             &[SortOrder::Asc, SortOrder::Asc],
-            try_vec![CollationSeq::Binary, CollationSeq::Binary].unwrap(),
-            try_vec![None, None].unwrap(),
+            try_vec![CollationSeq::BINARY, CollationSeq::BINARY].unwrap(),
             try_vec![None, None].unwrap(),
             // Tiny buffer so the sorter spills to multiple chunk files.
             256,
@@ -1651,9 +1673,8 @@ mod tests {
         let io = Arc::new(PlatformIO::new().unwrap());
         let mut sorter = Sorter::new(
             &[SortOrder::Asc, SortOrder::Asc],
-            try_vec![CollationSeq::Binary, CollationSeq::Binary].unwrap(),
-            try_vec![None, Some(turso_parser::ast::NullsOrder::Last)].unwrap(),
-            try_vec![None, None].unwrap(),
+            try_vec![CollationSeq::BINARY, CollationSeq::BINARY].unwrap(),
+            try_vec![None, Some(crate::ast::NullsOrder::Last)].unwrap(),
             256,
             64,
             io.clone(),
@@ -1742,7 +1763,7 @@ mod tests {
         .unwrap();
         assert_secondary_key_sort(
             SortOrder::Desc,
-            Some(turso_parser::ast::NullsOrder::Last),
+            Some(crate::ast::NullsOrder::Last),
             &seconds,
             &[
                 ValueRef::from_i64(20),
@@ -1751,5 +1772,41 @@ mod tests {
                 ValueRef::Null,
             ],
         );
+    }
+
+    #[test]
+    fn nan_representations_have_one_sort_prefix() {
+        for sort_order in [SortOrder::Asc, SortOrder::Desc] {
+            let keys: [KeyInfo; 2] = std::array::from_fn(|_| KeyInfo {
+                sort_order,
+                collation: CollationSeq::BINARY,
+                nulls_order: None,
+            });
+            let canonical = [ValueRef::from_f64(f64::NAN), ValueRef::from_i64(1)];
+            let expected = normalized_first_key(&canonical, &keys);
+            assert!(!expected.1, "NaNs must fall back to the secondary column");
+            for bits in [
+                0x7ff8_0000_0000_0000u64,
+                0xfff8_0000_0000_0001,
+                0x7ff0_0000_0000_0001,
+                0x7fff_ffff_ffff_ffff,
+            ] {
+                let values = [
+                    ValueRef::from_f64(f64::from_bits(bits)),
+                    ValueRef::from_i64(2),
+                ];
+                assert_eq!(normalized_first_key(&values, &keys), expected);
+            }
+            let infinity = [ValueRef::from_f64(f64::INFINITY), ValueRef::from_i64(1)];
+            let cmp = expected.0.cmp(&normalized_first_key(&infinity, &keys).0);
+            assert_eq!(
+                cmp,
+                if sort_order == SortOrder::Asc {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            );
+        }
     }
 }

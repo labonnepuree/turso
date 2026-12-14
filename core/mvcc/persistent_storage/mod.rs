@@ -10,7 +10,7 @@ use std::fmt::Debug;
 #[cfg(test)]
 mod discard_pending_tests;
 pub mod logical_log;
-use crate::mvcc::database::{LogRecord, RowVersion};
+use crate::mvcc::database::{LogRecord, RowID, RowVersion};
 use crate::mvcc::persistent_storage::logical_log::{
     LogSerializer, LogicalLog, OnSerializationComplete, DEFAULT_LOG_CHECKPOINT_THRESHOLD,
 };
@@ -28,6 +28,7 @@ pub trait DurableStorage: Send + Sync + Debug {
     fn serialize_row_version(
         &self,
         log_record: &mut LogRecord,
+        row_id: &RowID,
         row_version: &RowVersion,
         portable_extension: Option<&[u8]>,
     ) -> Result<()>;
@@ -54,8 +55,10 @@ pub trait DurableStorage: Send + Sync + Debug {
     ) -> Result<(Completion, u64)>;
 
     /// If `m` needs a logical-log header upgrade before it can be appended,
-    /// start that write and return its completion. Callers must wait for this
-    /// completion and then call `log_tx`.
+    /// start that write and return its completion. While a header write or a
+    /// truncate of the log is in flight, return its completion instead.
+    /// Callers must wait for this completion and call this again; once it
+    /// returns `None`, they call `log_tx`.
     fn upgrade_header_for_log_tx(&self, m: &LogRecord) -> Result<Option<Completion>>;
 
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion>;
@@ -80,11 +83,17 @@ pub trait DurableStorage: Send + Sync + Debug {
     /// above the boundary (uncheckpointed concurrent commits) are preserved.
     ///
     /// Returns whether the log was actually truncated ([`LogicalLogTruncateOutcome::Truncated`])
-    /// or left intact ([`LogicalLogTruncateOutcome::Retained`]).
+    /// or left intact ([`LogicalLogTruncateOutcome::Retained`]). Callers wait for
+    /// the completion and then call `finish_truncate`.
     fn truncate(
         &self,
         checkpointed_through_ts: u64,
     ) -> Result<(Completion, LogicalLogTruncateOutcome)>;
+
+    /// Applies a finished truncate started by `truncate`: if it succeeded, the
+    /// log is empty and `logical_log_offset` returns 0; if it failed, the log
+    /// keeps its frames and offset.
+    fn finish_truncate(&self);
 
     /// After a checkpoint made the frames with `commit_ts <=
     /// checkpointed_through_ts` durable and `truncate` kept the log for later
@@ -163,16 +172,15 @@ impl Storage {
         }
     }
 
-    /// Update the shadow offset to stay in sync with LogicalLog::offset.
-    /// Called after any operation that mutates the canonical offset under the write lock.
-    #[inline(always)]
-    fn shadow_offset_store(&self, value: u64) {
-        self.log_offset.store(value, Ordering::Relaxed);
-    }
-
-    #[inline(always)]
-    fn shadow_offset_advance(&self, bytes: u64) {
-        self.log_offset.fetch_add(bytes, Ordering::Relaxed);
+    /// Runs `f` with the log locked for writing, then copies the log's offset
+    /// to the shadow offset. Every write access goes through here because the
+    /// offset can change in any of them: a truncate that finished after its
+    /// call returned resets the offset to 0 the next time the log is used.
+    fn with_log<R>(&self, f: impl FnOnce(&mut LogicalLog) -> R) -> R {
+        let mut log = self.logical_log.write();
+        let result = f(&mut log);
+        self.log_offset.store(log.offset, Ordering::Relaxed);
+        result
     }
 }
 
@@ -180,11 +188,15 @@ impl DurableStorage for Storage {
     fn serialize_row_version(
         &self,
         log_record: &mut LogRecord,
+        row_id: &RowID,
         row_version: &RowVersion,
         portable_extension: Option<&[u8]>,
     ) -> Result<()> {
-        LogSerializer::new(&mut log_record.buf)
-            .serialize_op_entry(row_version, portable_extension)?;
+        LogSerializer::new(&mut log_record.buf).serialize_op_entry(
+            row_id,
+            row_version,
+            portable_extension,
+        )?;
         log_record.op_count = log_record.op_count.checked_add(1).ok_or_else(|| {
             LimboError::InternalError("logical log op_count exceeds u32".to_string())
         })?;
@@ -213,21 +225,19 @@ impl DurableStorage for Storage {
         m: LogRecord,
         on_serialization_complete: OnSerializationComplete<'_>,
     ) -> Result<(Completion, u64)> {
-        self.logical_log
-            .write()
-            .log_tx_deferred_offset(m, on_serialization_complete)
+        self.with_log(|log| log.log_tx_deferred_offset(m, on_serialization_complete))
     }
 
     fn upgrade_header_for_log_tx(&self, m: &LogRecord) -> Result<Option<Completion>> {
-        self.logical_log.write().upgrade_header_for_log_tx(m)
+        self.with_log(|log| log.upgrade_header_for_log_tx(m))
     }
 
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion> {
-        self.logical_log.write().sync(sync_type)
+        self.with_log(|log| log.sync(sync_type))
     }
 
     fn update_header(&self) -> Result<Completion> {
-        self.logical_log.write().update_header()
+        self.with_log(|log| log.update_header())
     }
 
     #[aristo::intent("after a truncate, once no write is in flight, the in-memory shadow_offset equals the on-disk durable_offset (the tracked end-of-log matches what's been fsync'd)", id = "aristos:logical_log_shadow_offset_matches_durable", verify = "full")]
@@ -235,15 +245,11 @@ impl DurableStorage for Storage {
         &self,
         checkpointed_through_ts: u64,
     ) -> Result<(Completion, LogicalLogTruncateOutcome)> {
-        let mut log = self.logical_log.write();
-        let (c, outcome) = log.truncate(checkpointed_through_ts)?;
-        // Shadow the log's actual offset: 0 if it truncated, unchanged if it
-        // skipped (uncheckpointed frames remain), so should_checkpoint() stays
-        // accurate.
-        let new_offset = log.offset;
-        drop(log);
-        self.shadow_offset_store(new_offset);
-        Ok((c, outcome))
+        self.with_log(|log| log.truncate(checkpointed_through_ts))
+    }
+
+    fn finish_truncate(&self) {
+        self.with_log(|log| log.publish_finished_header_change());
     }
 
     fn compact(
@@ -251,20 +257,11 @@ impl DurableStorage for Storage {
         checkpointed_through_ts: u64,
         sync_type: Option<FileSyncType>,
     ) -> Result<bool> {
-        let mut log = self.logical_log.write();
-        let compacted = log.compact(checkpointed_through_ts, sync_type)?;
-        let offset = log.offset;
-        drop(log);
-        if compacted {
-            self.shadow_offset_store(offset);
-        }
-        Ok(compacted)
+        self.with_log(|log| log.compact(checkpointed_through_ts, sync_type))
     }
 
     fn reset_to_fresh_header(&self) -> Result<Completion> {
-        let c = self.logical_log.write().reset_to_fresh_header()?;
-        self.shadow_offset_store(0);
-        Ok(c)
+        self.with_log(|log| log.reset_to_fresh_header())
     }
 
     fn get_logical_log_file(&self) -> Arc<dyn File> {
@@ -298,25 +295,21 @@ impl DurableStorage for Storage {
     }
 
     fn advance_logical_log_offset_after_success(&self, bytes: u64) -> Result<()> {
-        self.logical_log.write().advance_offset_after_success(bytes);
-        self.shadow_offset_advance(bytes);
+        self.with_log(|log| log.advance_offset_after_success(bytes));
         Ok(())
     }
 
     fn discard_pending_log_write(&self) -> Result<()> {
-        self.logical_log.write().discard_pending_write();
+        self.with_log(|log| log.discard_pending_write());
         Ok(())
     }
 
     fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
-        self.logical_log
-            .write()
-            .restore_after_recovery(offset, running_crc);
-        self.shadow_offset_store(offset);
+        self.with_log(|log| log.restore_after_recovery(offset, running_crc));
     }
 
     fn set_header(&self, header: logical_log::LogHeader) {
-        self.logical_log.write().set_header(header);
+        self.with_log(|log| log.set_header(header));
     }
 }
 

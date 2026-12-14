@@ -1,8 +1,11 @@
 use crate::assertions::{AssertColumn, Cell};
 use crate::common::{limbo_exec_rows, TempDatabase};
+use crate::queued_io::QueuedIo;
 use asserting::prelude::*;
 use rusqlite::types::Value as RValue;
-use turso_core::StepResult;
+use std::sync::Arc;
+use turso_core::{ConnectOpts, Database, IOResult, SessionRole, StepResult, Value};
+use turso_sqlite::SqliteDialect;
 
 #[turso_macros::test(mvcc)]
 fn test_pragma_module_list_returns_list(db: TempDatabase) {
@@ -300,6 +303,50 @@ fn test_pragma_wal_checkpoint_targets_attached_database(db: TempDatabase) {
         );
 }
 
+#[turso_macros::test]
+fn test_pragma_wal_autocheckpoint_zero_keeps_every_frame_in_the_wal(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    conn.execute("INSERT INTO t1 SELECT randomblob(4000) FROM generate_series(1, 1500)")
+        .unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1)").unwrap();
+
+    assert_that!(limbo_exec_rows(&conn, "PRAGMA wal_checkpoint"))
+        .single_element()
+        .satisfies_with_message(
+            "keep a frame for each of the 1500 rows in the WAL",
+            |row| matches!(row[..], [RValue::Integer(0), RValue::Integer(log), _] if log > 1500),
+        );
+}
+
+#[turso_macros::test]
+fn test_pragma_wal_autocheckpoint_small_threshold_checkpoints_after_commit(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA wal_autocheckpoint = 10").unwrap();
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+    conn.execute("INSERT INTO t1 SELECT randomblob(4000) FROM generate_series(1, 20)")
+        .unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1)").unwrap();
+
+    assert_that!(limbo_exec_rows(&conn, "PRAGMA wal_checkpoint"))
+        .single_element()
+        .satisfies_with_message(
+            "restart the WAL after the 20 rows were checkpointed",
+            |row| matches!(row[..], [RValue::Integer(0), RValue::Integer(log), _] if log < 20),
+        );
+}
+
+#[turso_macros::test]
+fn test_pragma_wal_autocheckpoint_is_per_connection(db: TempDatabase) {
+    let conn1 = db.connect_limbo();
+    let conn2 = db.connect_limbo();
+    conn1.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+
+    assert_that!(limbo_exec_rows(&conn2, "PRAGMA wal_autocheckpoint"))
+        .is_equal_to(vec![row![1000]]);
+}
+
 // Regression tests for https://github.com/tursodatabase/turso/issues/7466:
 // querying a pragma virtual table (pragma_table_info, pragma_function_list, ...)
 // left the connection's implicit read transaction open, so every subsequent
@@ -405,4 +452,93 @@ fn test_pragma_vtab_query_with_limit_then_write(db: TempDatabase) {
     assert_that!(limbo_exec_rows(&conn2, "SELECT a FROM t"))
         .named("rows committed after a pragma vtab query with LIMIT")
         .is_equal_to(vec![row![2]]);
+}
+
+/// `Connection::pragma` must wait for page reads instead of returning the rows
+/// it has collected so far.
+#[test]
+fn test_connection_pragma_waits_for_io() -> anyhow::Result<()> {
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io, "pragma-waits-for-io.db", Arc::new(SqliteDialect))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("CREATE TABLE t1(a)")?;
+    conn.execute("INSERT INTO t1 VALUES (1)")?;
+    // A new connection starts with an empty page cache.
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    assert_that!(conn.pragma("integrity_check", 10)?)
+        .is_equal_to(vec![vec![Value::from_text("ok")]]);
+    Ok(())
+}
+
+/// `Connection::storage_stats` returns the page reads it needs to the
+/// caller instead of waiting for them, and then gives what the PRAGMAs give.
+#[test]
+fn test_storage_stats_returns_io_and_matches_pragmas() -> anyhow::Result<()> {
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(
+        io.clone(),
+        "storage-stats-returns-io.db",
+        Arc::new(SqliteDialect),
+    )?;
+    let writer = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    // The writes make the page cache of `conn` stale, so it reads page 1
+    // again.
+    writer.execute("CREATE TABLE t1(a)")?;
+    writer.execute("INSERT INTO t1 VALUES (randomblob(10000))")?;
+    writer.execute("DELETE FROM t1")?;
+
+    let mut read = conn.storage_stats();
+    let mut waits = 0;
+    let stats = loop {
+        match read.read()? {
+            IOResult::Done(stats) => break stats,
+            IOResult::IO(completions) => {
+                waits += 1;
+                completions.wait(&*io)?;
+            }
+        }
+    };
+    drop(read);
+
+    assert!(waits > 0, "page 1 was read without returning IO");
+    let pragma = |name: &str| -> anyhow::Result<i64> {
+        Ok(conn.pragma_query(name)?[0][0].as_int().unwrap())
+    };
+    assert_eq!(stats.page_size as i64, pragma("page_size")?);
+    assert_eq!(stats.page_count as i64, pragma("page_count")?);
+    assert_eq!(stats.freelist_count as i64, pragma("freelist_count")?);
+    assert!(stats.freelist_count > 0, "{stats:?}");
+    assert_eq!(stats.logical_log_bytes, 0);
+    // The read ended its read transaction, so the connection can write.
+    conn.execute("INSERT INTO t1 VALUES (1)")?;
+    Ok(())
+}
+
+/// A pragma table-valued function must wait for the page reads of the
+/// statement that runs the pragma instead of reporting a row.
+#[test]
+fn test_pragma_vtab_waits_for_io() -> anyhow::Result<()> {
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io, "pragma-vtab-waits-for-io.db", Arc::new(SqliteDialect))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("CREATE TABLE t1(a)")?;
+    conn.execute("INSERT INTO t1 VALUES (1), (2)")?;
+    // A new connection starts with an empty page cache.
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    assert_that!(conn
+        .prepare("SELECT * FROM pragma_integrity_check()")?
+        .run_collect_rows()?)
+    .is_equal_to(vec![vec![Value::from_text("ok")]]);
+    // The pragma scan starts again for each row of t1, the first time on an
+    // empty page cache.
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    assert_that!(conn
+        .prepare("SELECT t1.a, ic.* FROM t1, pragma_integrity_check() AS ic")?
+        .run_collect_rows()?)
+    .is_equal_to(vec![
+        vec![Value::from_i64(1), Value::from_text("ok")],
+        vec![Value::from_i64(2), Value::from_text("ok")],
+    ]);
+    Ok(())
 }

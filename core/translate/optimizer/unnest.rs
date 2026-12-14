@@ -107,39 +107,38 @@
 //! A one-value subquery stays as it is unless its result for an empty input is known.
 //!
 //! References:
-//! - SQLite subquery results: https://sqlite.org/lang_expr.html#subquery_expressions
-//! - PostgreSQL subquery results: https://www.postgresql.org/docs/current/functions-subquery.html
-//! - MySQL semi-joins: https://dev.mysql.com/doc/refman/8.4/en/semijoins-antijoins.html
-//! - MySQL scalar decorrelation: https://dev.mysql.com/doc/refman/8.4/en/correlated-subqueries.html
-//! - MySQL optimizer switches: https://dev.mysql.com/doc/refman/8.0/en/switchable-optimizations.html
-//! - MariaDB semi-joins: https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/subquery-optimizations/semi-join-subquery-optimizations
-//! - MariaDB materialization: https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/subquery-optimizations/optimization-strategies/semi-join-materialization-strategy
-//! - MariaDB subquery cache: https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/subquery-optimizations/subquery-cache
-//! - Neumann and Kemper, Unnesting Arbitrary Queries: https://db.cs.tum.edu/teaching/ws2122/foundationsde/unnesting.pdf
-//! - Neumann, A Formalization of Top-Down Unnesting: https://arxiv.org/abs/2412.04294
+//! - SQLite subquery results: <https://sqlite.org/lang_expr.html#subquery_expressions>
+//! - PostgreSQL subquery results: <https://www.postgresql.org/docs/current/functions-subquery.html>
+//! - MySQL semi-joins: <https://dev.mysql.com/doc/refman/8.4/en/semijoins-antijoins.html>
+//! - MySQL scalar decorrelation: <https://dev.mysql.com/doc/refman/8.4/en/correlated-subqueries.html>
+//! - MySQL optimizer switches: <https://dev.mysql.com/doc/refman/8.0/en/switchable-optimizations.html>
+//! - MariaDB semi-joins: <https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/subquery-optimizations/semi-join-subquery-optimizations>
+//! - MariaDB materialization: <https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/subquery-optimizations/optimization-strategies/semi-join-materialization-strategy>
+//! - MariaDB subquery cache: <https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/subquery-optimizations/subquery-cache>
+//! - Neumann and Kemper, Unnesting Arbitrary Queries: <https://db.cs.tum.edu/teaching/ws2122/foundationsde/unnesting.pdf>
+//! - Neumann, A Formalization of Top-Down Unnesting: <https://arxiv.org/abs/2412.04294>
 
+use crate::ast::{self, Expr, FunctionTail, Name, SortOrder, TableInternalId, UnaryOperator};
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
-use turso_parser::ast::{
-    self, Expr, FunctionTail, Name, SortOrder, TableInternalId, UnaryOperator,
-};
 
+use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::Plan;
 
 use crate::function::AggFunc;
 use crate::schema::Table;
 use crate::sync::Arc;
 use crate::translate::{
-    collate::get_collseq_from_expr,
     emitter::Resolver,
     expr::{
         expr_contains_nondeterministic_scalar_function, expr_references_any_subquery,
-        expr_references_subquery_id, expression_can_fail_on_input, get_expr_affinity, walk_expr,
-        walk_expr_mut, WalkControl,
+        expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
+        get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
     },
     plan::{
-        plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinType, JoinedTable,
+        plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
         QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences, WhereTerm,
+        WhereTermOrigin,
     },
 };
 use crate::util::exprs_are_equivalent;
@@ -150,12 +149,11 @@ pub fn rewrite_correlated_subqueries(
     plan: &mut SelectPlan,
     resolver: &Resolver<'_>,
 ) -> Result<bool> {
-    let has_full_join = plan.table_references.joined_tables().iter().any(|table| {
-        table
-            .join_info
-            .as_ref()
-            .is_some_and(JoinInfo::is_full_outer)
-    });
+    if plan.table_references.has_right_or_full_join() {
+        // SQLite keeps correlated subqueries inside the shared join body. A
+        // later semi-join cannot take part in the unmatched-right scan.
+        return Ok(false);
+    }
     let mut changed = false;
     let mut subquery_index = 0;
     while subquery_index < plan.non_from_clause_subqueries.len() {
@@ -190,7 +188,7 @@ pub fn rewrite_correlated_subqueries(
                     continue;
                 }
             }
-            ast::SubqueryType::RowValue { num_regs: 1, .. } if !has_full_join => {
+            ast::SubqueryType::RowValue { num_regs: 1, .. } => {
                 if let Some(replacement) = same_query
                     .and_then(|same_query| aggregate_replacements.get(&same_query))
                     .cloned()
@@ -307,15 +305,21 @@ fn try_rewrite_in(
     // any inner WHERE expression can fail. JSON is only one example; the same
     // rule applies to any function or operator that can return an error.
     if inner_plan.result_columns.len() != 1
-        || expression_can_fail_on_input(&left)
-        || expression_can_fail_on_input(&right)
+        || expression_can_fail_on_input(
+            &left,
+            &TypeEnv::new(Some(&plan.table_references), resolver),
+        )
+        || expression_can_fail_on_input(
+            &right,
+            &TypeEnv::new(Some(&inner_plan.table_references), resolver),
+        )
     {
         return Ok(false);
     }
 
     let extra_term = WhereTerm {
         expr: Expr::Binary(Box::new(left), ast::Operator::Equals, Box::new(right)),
-        from_outer_join: None,
+        origin: WhereTermOrigin::Where,
         consumed: false,
     };
     rewrite_as_semi_or_anti_join(
@@ -414,10 +418,13 @@ fn rewrite_as_semi_or_anti_join(
                 join_type,
                 using: vec![],
                 no_reorder: false,
+                lateral: false,
             });
         }
         plan.table_references.add_joined_table(table);
     }
+    plan.table_references
+        .take_scalar_subquery_affinities_from(&mut inner_plan.table_references);
 
     // The terms now run in the outer plan, so prior access choices do not apply.
     for mut term in inner_plan.where_clause {
@@ -427,26 +434,6 @@ fn rewrite_as_semi_or_anti_join(
 
     for inner_subquery in inner_plan.non_from_clause_subqueries {
         plan.non_from_clause_subqueries.push(inner_subquery);
-    }
-
-    // EXISTS ignores its SELECT list. Keep any parameters from that list so
-    // callers can still bind them.
-    if matches!(
-        plan.non_from_clause_subqueries[subquery_index].query_type,
-        ast::SubqueryType::Exists { .. }
-    ) {
-        for result_column in &inner_plan.result_columns {
-            walk_expr(
-                &result_column.expr,
-                &mut |expr: &Expr| -> Result<WalkControl> {
-                    if let Expr::Variable(variable) = expr {
-                        plan.phantom_params.push(variable.clone());
-                    }
-                    Ok(WalkControl::Continue)
-                },
-            )
-            .expect("walking a result expression cannot fail");
-        }
     }
 
     replace_subquery_term_with_true(&mut plan.where_clause, where_term_index);
@@ -478,7 +465,6 @@ struct ColumnPair {
 }
 
 /// Where the aggregate result is stored after a rewrite.
-#[expect(clippy::large_enum_variant)]
 enum AggregateRewrite {
     /// The result is a column in a grouped table. Another reference to the same
     /// subquery can read that column instead of building another grouped table.
@@ -513,7 +499,7 @@ fn try_rewrite_single_value_aggregate(
     // A value used by an outer join condition must be ready before that join
     // decides whether to fill its right side with NULL values.
     if plan.where_clause.iter().any(|term| {
-        term.from_outer_join.is_some() && expr_references_subquery_id(&term.expr, subquery_id)
+        term.origin.is_outer_join() && expr_references_subquery_id(&term.expr, subquery_id)
     }) {
         return Ok(None);
     }
@@ -531,11 +517,10 @@ fn try_rewrite_single_value_aggregate(
     let outer_tables = inner_plan.table_references.outer_query_refs();
     if outer_tables.iter().any(|outer_table| {
         outer_table.is_used()
-            && (outer_table.scope_depth != 0
-                || plan
-                    .table_references
-                    .find_joined_table_by_internal_id(outer_table.internal_id)
-                    .is_none())
+            && plan
+                .table_references
+                .find_joined_table_by_internal_id(outer_table.internal_id)
+                .is_none()
     }) {
         return Ok(None);
     }
@@ -567,13 +552,13 @@ fn try_rewrite_single_value_aggregate(
             inner_where.push(term);
             continue;
         }
-        if term.from_outer_join.is_some() {
+        if term.origin.is_outer_join() {
             return Ok(None);
         }
         let Some(pair) = read_column_pair(&term.expr, &outer_table_ids, &inner_table_ids) else {
             return Ok(None);
         };
-        if !column_pair_compares_the_same(&pair, &inner_plan.table_references)? {
+        if !column_pair_compares_the_same(&pair, &inner_plan.table_references, resolver)? {
             return Ok(None);
         }
         pairs.push(pair);
@@ -582,7 +567,7 @@ fn try_rewrite_single_value_aggregate(
         return Ok(None);
     }
 
-    if !aggregate_can_run_for_unused_rows(inner_plan) {
+    if !aggregate_can_run_for_unused_rows(inner_plan, resolver) {
         return rewrite_aggregate_as_join_then_group(plan, subquery_index, subquery_id, resolver);
     }
 
@@ -614,7 +599,9 @@ fn try_rewrite_single_value_aggregate(
             expr: column.clone(),
             alias: Some(format!("correlation_key_{index}")),
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
+            values_condition_type: None,
         });
     }
     let column_count = group_columns.len();
@@ -624,6 +611,8 @@ fn try_rewrite_single_value_aggregate(
         nulls_order: vec![None; column_count],
         sort_elided: false,
         having: None,
+        columns_read_by_group_subqueries: Vec::new(),
+        synthesized: true,
     });
 
     let mut grouped_table = JoinedTable::new_subquery(
@@ -633,8 +622,10 @@ fn try_rewrite_single_value_aggregate(
             join_type: JoinType::LeftOuter,
             using: vec![],
             no_reorder: false,
+            lateral: false,
         }),
         subquery_id,
+        resolver,
     )?;
     // A scalar subquery result has no text order. Do not give its replacement
     // the text order of the grouped table's first result column.
@@ -678,7 +669,7 @@ fn try_rewrite_single_value_aggregate(
         };
         plan.where_clause.push(WhereTerm {
             expr: Expr::Binary(Box::new(left), ast::Operator::Equals, Box::new(right)),
-            from_outer_join: Some(subquery_id),
+            origin: WhereTermOrigin::Join(JoinOrigin::Outer(subquery_id)),
             consumed: false,
         });
     }
@@ -777,11 +768,19 @@ fn rewrite_aggregate_as_join_then_group(
         join_type: JoinType::LeftOuter,
         using: vec![],
         no_reorder: false,
+        lateral: false,
     });
     plan.table_references.add_joined_table(inner_table);
 
     for mut term in inner_plan.where_clause {
-        term.from_outer_join = Some(inner_table_id);
+        term.origin = match term.origin {
+            WhereTermOrigin::TableFunction(_) => {
+                WhereTermOrigin::TableFunction(JoinOrigin::Outer(inner_table_id))
+            }
+            WhereTermOrigin::Where | WhereTermOrigin::Join(_) => {
+                WhereTermOrigin::Join(JoinOrigin::Outer(inner_table_id))
+            }
+        };
         term.consumed = false;
         plan.where_clause.push(term);
     }
@@ -811,6 +810,8 @@ fn rewrite_aggregate_as_join_then_group(
         nulls_order: vec![None],
         sort_elided: false,
         having: Some(vec![having]),
+        columns_read_by_group_subqueries: Vec::new(),
+        synthesized: true,
     });
     plan.non_from_clause_subqueries.remove(subquery_index);
     Ok(Some(AggregateRewrite::Joined))
@@ -864,7 +865,7 @@ fn find_direct_aggregate_comparison(
             }
             continue;
         }
-        if found.is_some() || term.from_outer_join.is_some() {
+        if found.is_some() || term.origin.is_outer_join() {
             return Ok(None);
         }
         let Expr::Binary(left, operator, right) = &term.expr else {
@@ -994,7 +995,7 @@ fn can_rewrite_single_value_aggregate(plan: &SelectPlan, resolver: &Resolver<'_>
 /// safe for unused keys. The caller then tries join-first, which computes only
 /// keys requested by outer rows. If join-first does not support this kind of
 /// query, the correlated subquery stays unchanged.
-fn aggregate_can_run_for_unused_rows(plan: &SelectPlan) -> bool {
+fn aggregate_can_run_for_unused_rows(plan: &SelectPlan, resolver: &Resolver<'_>) -> bool {
     if !plan.aggregates.iter().all(|aggregate| {
         matches!(
             aggregate.func,
@@ -1012,11 +1013,12 @@ fn aggregate_can_run_for_unused_rows(plan: &SelectPlan) -> bool {
     let aggregate_expressions = plan
         .aggregates
         .iter()
-        .flat_map(|aggregate| aggregate.args.iter().chain(aggregate.filter_expr.iter()));
+        .flat_map(|aggregate| aggregate.input_exprs());
     let filter_expressions = plan.where_clause.iter().map(|term| &term.expr);
+    let env = TypeEnv::new(Some(&plan.table_references), resolver);
     !aggregate_expressions
         .chain(filter_expressions)
-        .any(expression_can_fail_on_input)
+        .any(|expr| expression_can_fail_on_input(expr, &env))
 }
 
 /// Return the result for no input rows, if it is known.
@@ -1094,10 +1096,16 @@ fn read_column_pair(
     match (left.as_ref(), right.as_ref()) {
         (
             inner @ Expr::Column {
-                table: inner_table, ..
+                table: inner_table,
+                database: _inner_database,
+                column: _inner_column,
+                is_rowid_alias: _inner_is_rowid_alias,
             },
             outer @ Expr::Column {
-                table: outer_table, ..
+                table: outer_table,
+                database: _outer_database,
+                column: _outer_column,
+                is_rowid_alias: _outer_is_rowid_alias,
             },
         ) if inner_table_ids.contains(inner_table) && outer_table_ids.contains(outer_table) => {
             Some(ColumnPair {
@@ -1108,10 +1116,16 @@ fn read_column_pair(
         }
         (
             outer @ Expr::Column {
-                table: outer_table, ..
+                table: outer_table,
+                database: _outer_database,
+                column: _outer_column,
+                is_rowid_alias: _outer_is_rowid_alias,
             },
             inner @ Expr::Column {
-                table: inner_table, ..
+                table: inner_table,
+                database: _inner_database,
+                column: _inner_column,
+                is_rowid_alias: _inner_is_rowid_alias,
             },
         ) if outer_table_ids.contains(outer_table) && inner_table_ids.contains(inner_table) => {
             Some(ColumnPair {
@@ -1132,15 +1146,21 @@ fn read_column_pair(
 /// to both. Either case would return the outer row twice. Use the grouped form
 /// only when both columns use the same number/text conversion rule and the same
 /// text order.
-fn column_pair_compares_the_same(pair: &ColumnPair, tables: &TableReferences) -> Result<bool> {
-    if get_expr_affinity(&pair.inner, Some(tables), None)
-        != get_expr_affinity(&pair.outer, Some(tables), None)
+fn column_pair_compares_the_same(
+    pair: &ColumnPair,
+    tables: &TableReferences,
+    resolver: &Resolver,
+) -> Result<bool> {
+    let affinity_metadata = TableMetadata::new(Some(tables));
+    if get_expr_affinity(&pair.inner, &affinity_metadata)
+        != get_expr_affinity(&pair.outer, &affinity_metadata)
     {
         return Ok(false);
     }
 
-    let inner_collation = get_collseq_from_expr(&pair.inner, tables)?.unwrap_or_default();
-    let outer_collation = get_collseq_from_expr(&pair.outer, tables)?.unwrap_or_default();
+    let collation_metadata = super::ExprContext::new(Some(tables), resolver);
+    let inner_collation = collation_metadata.expr_collation(&pair.inner)?;
+    let outer_collation = collation_metadata.expr_collation(&pair.outer)?;
     Ok(inner_collation == outer_collation)
 }
 
@@ -1181,6 +1201,7 @@ fn coalesce_with_zero(value: Expr, zero: &str) -> Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -1293,8 +1314,9 @@ fn can_rewrite_as_semi_join(plan: &SelectPlan, resolver: &Resolver<'_>) -> Resul
         return Ok(false);
     }
 
+    let env = TypeEnv::new(Some(&plan.table_references), resolver);
     for term in &plan.where_clause {
-        if expression_can_fail_on_input(&term.expr)
+        if expression_can_fail_on_input(&term.expr, &env)
             || expr_contains_nondeterministic_scalar_function(&term.expr, resolver)?
         {
             return Ok(false);
@@ -1321,7 +1343,7 @@ fn find_exists_in_where(
     for (index, term) in where_clause.iter().enumerate() {
         // An EXISTS inside an outer join condition must still allow the outer
         // row through when it is false.
-        if term.from_outer_join.is_some() {
+        if term.origin.is_outer_join() {
             continue;
         }
         if let Expr::SubqueryResult {
@@ -1359,7 +1381,7 @@ fn find_exists_in_where(
 /// Find a direct IN term. IN under OR and NOT IN stay as subqueries.
 fn find_in_term(where_clause: &[WhereTerm], subquery_id: TableInternalId) -> Option<(usize, Expr)> {
     where_clause.iter().enumerate().find_map(|(index, term)| {
-        if term.from_outer_join.is_some() {
+        if term.origin.is_outer_join() {
             return None;
         }
         let Expr::SubqueryResult {

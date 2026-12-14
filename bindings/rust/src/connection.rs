@@ -155,7 +155,7 @@ impl Connection {
     ///
     /// The statements execute in order. Execution stops at the first
     /// statement that fails: the remaining statements are skipped and the
-    /// returned [`Error::BatchStatementFailed`](crate::Error::BatchStatementFailed)
+    /// returned [`Error::BatchStatementFailed`]
     /// carries the zero-based index of the failing statement together with
     /// the underlying error.
     ///
@@ -208,7 +208,7 @@ impl Connection {
     /// Like [`batch`](Connection::batch), but the statements are wrapped in
     /// `BEGIN <behavior>` / `COMMIT`, with a `ROLLBACK` on failure: either
     /// every statement commits or none does. On failure the returned
-    /// [`Error::BatchStatementFailed`](crate::Error::BatchStatementFailed)
+    /// [`Error::BatchStatementFailed`]
     /// carries the zero-based index of the failing statement.
     ///
     /// This method owns the surrounding transaction, so the statements must
@@ -479,6 +479,19 @@ impl Connection {
         Ok(())
     }
 
+    /// For each column of materialized view `view_name`, the collation under
+    /// which the view chose the value it shows among several values that
+    /// compare equal, or `None` when the value is exact. For test oracles that
+    /// compare a view with a fresh run of its definition.
+    #[cfg(feature = "test_helper")]
+    pub fn materialized_view_chosen_value_collations(
+        &self,
+        view_name: &str,
+    ) -> Result<Vec<Option<String>>> {
+        let conn = self.get_inner_connection()?;
+        Ok(conn.materialized_view_chosen_value_collations(view_name)?)
+    }
+
     pub fn is_autocommit(&self) -> Result<bool> {
         let conn = self.get_inner_connection()?;
         Ok(conn.get_auto_commit())
@@ -486,7 +499,7 @@ impl Connection {
 
     /// Sets maximum total accumuated timeout. If the duration is None or Zero, we unset the busy handler for this Connection
     ///
-    /// This api defers slighty from: https://www.sqlite.org/c3ref/busy_timeout.html
+    /// This api defers slighty from: <https://www.sqlite.org/c3ref/busy_timeout.html>
     ///
     /// Instead of sleeping for linear amount of time specified by the user,
     /// we will sleep in phases, until the the total amount of time is reached.
@@ -501,6 +514,52 @@ impl Connection {
     pub fn busy_timeout(&self, duration: std::time::Duration) -> Result<()> {
         let conn = self.get_inner_connection()?;
         conn.set_busy_timeout(duration);
+        Ok(())
+    }
+
+    /// Sets a wall-clock limit for each statement run on this connection.
+    ///
+    /// The VM checks the deadline before every instruction, so a statement that
+    /// runs past it fails with [`Error::Interrupt`] even when it never yields
+    /// (for example a long aggregate over an in-memory or cached table).
+    /// `Duration::ZERO` disables the limit, which is the default.
+    pub fn set_query_timeout(&self, duration: std::time::Duration) -> Result<()> {
+        let conn = self.get_inner_connection()?;
+        conn.set_query_timeout(duration);
+        Ok(())
+    }
+
+    /// Registers a callback invoked approximately every `ops` virtual machine
+    /// instructions while a statement runs on this connection, like
+    /// [`sqlite3_progress_handler`](https://www.sqlite.org/c3ref/progress_handler.html).
+    ///
+    /// A callback that returns `true` interrupts the running statement, which
+    /// fails with [`Error::Interrupt`]. The callback runs on the thread
+    /// executing the statement, so it stops one that never yields, and it can
+    /// carry a cancellation signal such as a token checked on every call.
+    /// Passing `None` or `ops == 0` removes the handler. One handler is set
+    /// per connection; setting another replaces it.
+    pub fn set_progress_handler<F>(&self, ops: u64, handler: Option<F>) -> Result<()>
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        let conn = self.get_inner_connection()?;
+        conn.set_progress_handler(
+            ops,
+            handler.map(|f| Box::new(f) as Box<dyn Fn() -> bool + Send + Sync>),
+        );
+        Ok(())
+    }
+
+    /// Interrupts the statement currently running on this connection, like
+    /// [`sqlite3_interrupt`](https://www.sqlite.org/c3ref/interrupt.html).
+    ///
+    /// The running statement fails with [`Error::Interrupt`]. This is safe to
+    /// call from another thread through a clone of the connection, and it is a
+    /// no-op when no statement is running.
+    pub fn interrupt(&self) -> Result<()> {
+        let conn = self.get_inner_connection()?;
+        conn.interrupt();
         Ok(())
     }
 }

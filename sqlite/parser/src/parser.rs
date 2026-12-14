@@ -1,23 +1,24 @@
-use crate::ast::{
-    check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
-    CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateTypeBody,
-    CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EqpFormat, Expr,
-    ForeignKeyClause, FrameBound, FrameClause, FrameExclude, FrameMode, FromClause, FunctionTail,
-    GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
-    JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
-    Materialized, Name, NamedColumnConstraint, NamedTableConstraint, NullsOrder, OneSelect,
-    Operator, Over, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg, ResolveType,
-    ResultColumn, Select, SelectBody, SelectTable, Set, SortOrder, SortedColumn, Stmt,
-    TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type,
-    TypeField, TypeOperator, TypeParam, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
-    UpsertIndex, Variable, Window, WindowDef, With,
-};
-use crate::error::Error;
 use crate::lexer::{Lexer, Token};
 use crate::token::TokenType::{self, *};
 use crate::Result;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use turso_ast::error::Error;
+use turso_ast::{
+    check::ColumnCount, AlterTable, AlterTableBody, AlterTypeBody, As, Cmd, ColumnConstraint,
+    ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
+    CreateTypeBody, CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel,
+    EnumPosition, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause, FrameExclude,
+    FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed, IndexedColumn,
+    InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType, JoinedSelectTable,
+    LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint, NamedTableConstraint,
+    NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName,
+    RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable,
+    Set, SortOrder, SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd,
+    TriggerEvent, TriggerTime, Type, TypeField, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
+    UpsertIndex, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
+};
+use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
 
 macro_rules! peek_expect {
@@ -27,23 +28,12 @@ macro_rules! peek_expect {
             match token.token_type  {
                 $($x => token,)*
                 tt => {
-                    let token_len = token.value.len();
                     // handle fallback TK_ID
                     match (TK_ID, tt.fallback_id_if_ok()) {
                         $(($x, TK_ID) => token,)*
                         _ => {
-                            let token_text = token.to_utf8();
-                            let offset = $parser.offset();
-                            return Err(Error::ParseUnexpectedToken {
-                                parsed_offset: ($parser.offset(), token_len).into(),
-                                expected: &[
-                                    $($x,)*
-                                ],
-                                got: tt,
-                                token_text: token_text.clone(),
-                                offset,
-                                expected_display: crate::token::TokenType::format_expected_tokens(&[$($x,)*]),
-                            })
+                            let token = token.clone();
+                            return Err(unexpected_token_error(&token, $parser.offset(), &[$($x,)*]));
                         }
                     }
                 }
@@ -88,6 +78,49 @@ macro_rules! eat_expect {
             eat_assert!($parser, $( $x ),*)
         }
     };
+}
+
+/// Builds the error for [peek_expect!]. It is never inlined, so that the many
+/// parser functions that use the macro do not each hold the error's strings in
+/// their stack frames. This matters for the functions that parse expressions,
+/// which recurse once per level of nesting.
+#[cold]
+#[inline(never)]
+fn unexpected_token_error(
+    token: &Token<'_>,
+    offset: usize,
+    expected: &'static [TokenType],
+) -> Error {
+    Error::ParseUnexpectedToken {
+        parsed_offset: (offset, token.value.len()).into(),
+        token_text: token.to_utf8(),
+        offset,
+        expected_display: TokenType::format_expected_tokens(expected),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn expression_tree_too_large_error() -> Error {
+    Error::ParseError(format!(
+        "Expression tree is too large (maximum depth {MAX_EXPR_DEPTH})"
+    ))
+}
+
+/// The message of the error for a compound SELECT with more terms than
+/// [`MAX_COMPOUND_SELECT`].
+pub const TOO_MANY_COMPOUND_TERMS_MESSAGE: &str = "too many terms in compound SELECT";
+
+#[cold]
+#[inline(never)]
+fn too_many_compound_terms_error() -> Error {
+    Error::ParseError(TOO_MANY_COMPOUND_TERMS_MESSAGE.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn query_nested_too_deeply_error() -> Error {
+    Error::ParseError(query_nested_too_deeply_message())
 }
 
 #[inline(always)]
@@ -154,10 +187,10 @@ fn is_bare_subquery(e: &Expr) -> bool {
 }
 
 /// Unwrap a bare subquery previously confirmed by [`is_bare_subquery`].
-fn into_bare_subquery(e: Box<Expr>) -> Select {
-    match *e {
+fn into_bare_subquery(e: Expr) -> Box<Select> {
+    match e {
         Expr::Subquery(select) => select,
-        Expr::Parenthesized(mut inner) => into_bare_subquery(inner.pop().expect("single element")),
+        Expr::Parenthesized(mut inner) => into_bare_subquery(*inner.pop().expect("single element")),
         _ => unreachable!("into_bare_subquery called on a non-subquery expression"),
     }
 }
@@ -169,17 +202,24 @@ pub struct Parser<'a> {
     current_token: Token<'a>,
     peekable: bool,
 
-    /// Last assigned id of positional variable
-    /// Parser tracks that in order to properly auto-assign variable ids in correct order for anonymous parameters '?'
-    last_variable_id: u32,
-    named_variables: HashMap<&'a [u8], NonZeroU32>,
+    /// Last assigned id of a positional parameter
+    /// The parser tracks it to assign ids, in order, to anonymous parameters (`?`)
+    last_parameter_id: u32,
+    named_parameters: HashMap<&'a [u8], NonZeroU32>,
     /// Tracks STRUCT/UNION nesting depth to prevent stack overflow from deeply nested types
     type_nesting_depth: u32,
     /// Current expression recursion depth of the parser, bounded by [`MAX_EXPR_DEPTH`]
     expr_nesting_depth: u32,
+    /// Number of queries and parenthesized FROM terms that enclose the current
+    /// position, without the query of the statement, bounded by [`MAX_QUERY_DEPTH`]
+    query_nesting_depth: u32,
     /// Height of the most recently parsed expression (`1 + max(child heights)`,
     /// like SQLite's `Expr.nHeight`), bounded by [`MAX_EXPR_DEPTH`]
     last_expr_height: usize,
+    /// Set while parsing a domain's `DEFAULT expr` outside any parentheses,
+    /// brackets, function call, CAST or CASE. A `NOT NULL` found there is the
+    /// domain's NOT NULL clause, so it ends the expression
+    domain_default_ends_at_not_null: bool,
 }
 
 /// Maximum query expression depth, our equivalent of SQLite's
@@ -187,6 +227,11 @@ pub struct Parser<'a> {
 /// translator/optimizer uses larger stack frames per nesting level, so a
 /// 1000-deep tree still overflows a default 8 MiB thread stack in debug builds.
 pub const MAX_EXPR_DEPTH: usize = 100;
+
+/// Maximum number of terms in a compound SELECT, the same as SQLite's
+/// `SQLITE_MAX_COMPOUND_SELECT` (default 500). The code generator recurses one
+/// time for each term, so this limit bounds its stack use.
+pub const MAX_COMPOUND_SELECT: usize = 500;
 
 impl<'a> Iterator for Parser<'a> {
     type Item = Result<Cmd>;
@@ -208,55 +253,57 @@ impl<'a> Parser<'a> {
             lexer: Lexer::new(input),
             peekable: false,
             current_token: Token::new(&input[..0], TokenType::TK_NONE),
-            last_variable_id: 0,
-            named_variables: HashMap::new(),
+            last_parameter_id: 0,
+            named_parameters: HashMap::new(),
             type_nesting_depth: 0,
             expr_nesting_depth: 0,
+            query_nesting_depth: 0,
             last_expr_height: 0,
+            domain_default_ends_at_not_null: false,
         }
     }
 
-    fn create_variable(&mut self, token: &'a [u8]) -> Result<Expr> {
+    fn create_parameter(&mut self, token: &'a [u8]) -> Result<Expr> {
         debug_assert!(!token.is_empty());
         if token == b"?" {
-            // Rewrite anonymous variables in encounter order
-            self.last_variable_id += 1;
-            let index = NonZeroU32::new(self.last_variable_id).unwrap();
-            Ok(Expr::Variable(Variable::indexed(index)))
+            // Number anonymous parameters in encounter order
+            self.last_parameter_id += 1;
+            let index = NonZeroU32::new(self.last_parameter_id).unwrap();
+            Ok(Expr::Parameter(Parameter::indexed(index)))
         } else if token[0] == b'?' {
-            let variable_str = std::str::from_utf8(&token[1..])
+            let parameter_str = std::str::from_utf8(&token[1..])
                 .map_err(|e| Error::Custom(format!("non-utf8 positional variable id: {e}")))?;
-            let variable_id = variable_str
+            let parameter_id = parameter_str
                 .parse::<u32>()
                 .map_err(|e| Error::Custom(format!("non-integer positional variable id: {e}")))?;
-            if variable_id == 0 {
+            if parameter_id == 0 {
                 return Err(Error::Custom(
                     "variable number must be between ?1 and ?250000".to_string(),
                 ));
             }
-            if variable_id > 250000 {
+            if parameter_id > 250000 {
                 return Err(Error::Custom(
                     "variable number must be between ?1 and ?250000".to_string(),
                 ));
             }
-            self.last_variable_id = self.last_variable_id.max(variable_id);
-            let index = NonZeroU32::new(variable_id).unwrap();
+            self.last_parameter_id = self.last_parameter_id.max(parameter_id);
+            let index = NonZeroU32::new(parameter_id).unwrap();
             // An explicit ?N is distinct from an anonymous ?: its "?N"
             // spelling is its name (sqlite3_bind_parameter_name returns it,
             // bind_parameter_index resolves it), derived from the index on
             // demand rather than allocated per marker.
-            Ok(Expr::Variable(Variable::numbered(index)))
+            Ok(Expr::Parameter(Parameter::numbered(index)))
         } else {
             debug_assert!(matches!(token[0], b':' | b'@' | b'$'));
-            let index = if let Some(index) = self.named_variables.get(token).copied() {
+            let index = if let Some(index) = self.named_parameters.get(token).copied() {
                 index
             } else {
-                self.last_variable_id += 1;
-                let index = NonZeroU32::new(self.last_variable_id).unwrap();
-                self.named_variables.insert(token, index);
+                self.last_parameter_id += 1;
+                let index = NonZeroU32::new(self.last_parameter_id).unwrap();
+                self.named_parameters.insert(token, index);
                 index
             };
-            Ok(Expr::Variable(Variable::named(
+            Ok(Expr::Parameter(Parameter::named(
                 from_bytes_as_str(token),
                 index,
             )))
@@ -276,8 +323,8 @@ impl<'a> Parser<'a> {
 
     // entrypoint of parsing
     pub fn next_cmd(&mut self) -> Result<Option<Cmd>> {
-        self.last_variable_id = 0;
-        self.named_variables.clear();
+        self.last_parameter_id = 0;
+        self.named_parameters.clear();
 
         // consumes prefix SEMI
         while let Some(token) = self.peek()? {
@@ -320,18 +367,13 @@ impl<'a> Parser<'a> {
                 }
                 Some(token) => {
                     if !found_semi {
-                        let tt = token.token_type;
                         let token_text = token.to_utf8();
                         let offset = self.offset();
                         return Err(Error::ParseUnexpectedToken {
                             parsed_offset: (offset, 1).into(),
-                            expected: &[TK_SEMI],
-                            got: tt,
                             token_text,
                             offset,
-                            expected_display: crate::token::TokenType::format_expected_tokens(&[
-                                TK_SEMI,
-                            ]),
+                            expected_display: TokenType::format_expected_tokens(&[TK_SEMI]),
                         });
                     }
 
@@ -385,244 +427,9 @@ impl<'a> Parser<'a> {
         debug_assert!(!self.peekable);
         let mut next = self.consume_lexer_without_whitespaces_or_comments();
 
-        fn get_token(tt: TokenType) -> TokenType {
-            match tt {
-                TK_ID | TK_STRING | TK_JOIN_KW | TK_UNION | TK_EXCEPT | TK_INTERSECT
-                | TK_GENERATED | TK_WITHOUT | TK_COLUMNKW | TK_WINDOW | TK_FILTER | TK_OVER
-                | TK_WITHIN => TK_ID,
-                _ => tt.fallback_id_if_ok(),
-            }
-        }
-
         if let Some(Ok(ref mut tok)) = next {
-            /*
-             ** The following three functions are called immediately after the tokenizer
-             ** reads the keywords WINDOW, OVER and FILTER, respectively, to determine
-             ** whether the token should be treated as a keyword or an SQL identifier.
-             ** This cannot be handled by the usual lemon %fallback method, due to
-             ** the ambiguity in some constructions. e.g.
-             **
-             **   SELECT sum(x) OVER ...
-             **
-             ** In the above, "OVER" might be a keyword, or it might be an alias for the
-             ** sum(x) expression. If a "%fallback ID OVER" directive were added to
-             ** grammar, then SQLite would always treat "OVER" as an alias, making it
-             ** impossible to call a window-function without a FILTER clause.
-             **
-             ** WINDOW is treated as a keyword if:
-             **
-             **   * the following token is an identifier, or a keyword that can fallback
-             **     to being an identifier, and
-             **   * the token after than one is TK_AS.
-             **
-             ** OVER is a keyword if:
-             **
-             **   * the previous token was TK_RP, and
-             **   * the next token is either TK_LP or an identifier.
-             **
-             ** FILTER is a keyword if:
-             **
-             **   * the previous token was TK_RP, and
-             **   * the next token is TK_LP.
-             **
-             ** UNION is a keyword if:
-             **
-             **   * the next token is TK_ALL|TK_SELECT|TK_VALUES.
-             **
-             ** EXCEPT is a keyword if:
-             **
-             **   * the next token is TK_SELECT|TK_VALUES.
-             **
-             ** INTERSECT is a keyword if:
-             **
-             **   * the next token is TK_SELECT|TK_VALUES.
-             **
-             ** COLUMNKW is a keyword if:
-             **
-             **   * the previous token is TK_ADD|TK_RENAME|TK_DROP.
-             **
-             ** GENERATED is a keyword if:
-             **
-             **   * the next token is TK_ALWAYS.
-             **   * the token after than one is TK_AS.
-             **
-             ** WITHOUT is a keyword if:
-             **
-             **   * the previous token is TK_RP|TK_COMMA.
-             **   * the next token is TK_ID.
-             */
-            match tok.token_type {
-                TK_WINDOW => {
-                    let can_be_window = self.try_parse(|p| {
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => return Ok(false),
-                            Some(tok) => match get_token(tok?.token_type) {
-                                TK_ID => {}
-                                _ => return Ok(false),
-                            },
-                        }
-
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_AS => Ok(true),
-                                _ => Ok(false),
-                            },
-                        }
-                    })?;
-
-                    if !can_be_window {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_OVER => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_over = {
-                        if prev_tt == TK_RP {
-                            self.try_parse(|p| {
-                                match p.consume_lexer_without_whitespaces_or_comments() {
-                                    None => Ok(false),
-                                    Some(tok) => match get_token(tok?.token_type) {
-                                        TK_LP | TK_ID => Ok(true),
-                                        _ => Ok(false),
-                                    },
-                                }
-                            })?
-                        } else {
-                            false
-                        }
-                    };
-
-                    if !can_be_over {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_FILTER => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_filter = {
-                        if prev_tt == TK_RP {
-                            self.try_parse(|p| {
-                                match p.consume_lexer_without_whitespaces_or_comments() {
-                                    None => Ok(false),
-                                    Some(tok) => match tok?.token_type {
-                                        TK_LP => Ok(true),
-                                        _ => Ok(false),
-                                    },
-                                }
-                            })?
-                        } else {
-                            false
-                        }
-                    };
-
-                    if !can_be_filter {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_WITHIN => {
-                    // WITHIN is a keyword only in `<aggregate>(...) WITHIN GROUP (...)`:
-                    // the previous token must be `)` and the next token must be GROUP.
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_within = if prev_tt == TK_RP {
-                        self.try_parse(|p| {
-                            match p.consume_lexer_without_whitespaces_or_comments() {
-                                None => Ok(false),
-                                Some(tok) => match tok?.token_type {
-                                    TK_GROUP => Ok(true),
-                                    _ => Ok(false),
-                                },
-                            }
-                        })?
-                    } else {
-                        false
-                    };
-
-                    if !can_be_within {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_UNION => {
-                    let can_be_union = self.try_parse(|p| {
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_ALL | TK_SELECT | TK_VALUES => Ok(true),
-                                _ => Ok(false),
-                            },
-                        }
-                    })?;
-
-                    if !can_be_union {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_EXCEPT | TK_INTERSECT => {
-                    let can_be_except = self.try_parse(|p| {
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_SELECT | TK_VALUES => Ok(true),
-                                _ => Ok(false),
-                            },
-                        }
-                    })?;
-
-                    if !can_be_except {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_COLUMNKW => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_columnkw =
-                        matches!(prev_tt, TK_ADD | TK_RENAME | TK_DROP | TK_ALTER);
-
-                    if !can_be_columnkw {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_GENERATED => {
-                    let can_be_generated = self.try_parse(|p| {
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => return Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_ALWAYS => {}
-                                _ => return Ok(false),
-                            },
-                        }
-
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_AS => Ok(true),
-                                _ => Ok(false),
-                            },
-                        }
-                    })?;
-
-                    if !can_be_generated {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_WITHOUT => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_without = match prev_tt {
-                        TK_RP | TK_COMMA => self.try_parse(|p| {
-                            match p.consume_lexer_without_whitespaces_or_comments() {
-                                None => Ok(false),
-                                Some(tok) => match get_token(tok?.token_type) {
-                                    TK_ID => Ok(true),
-                                    _ => Ok(false),
-                                },
-                            }
-                        })?,
-                        _ => false,
-                    };
-
-                    if !can_be_without {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                _ => {}
+            if Self::is_contextual_keyword(tok.token_type) {
+                self.resolve_contextual_keyword(tok)?;
             }
         }
 
@@ -635,6 +442,302 @@ impl<'a> Parser<'a> {
             }
             Some(Err(err)) => Err(err),
         }
+    }
+
+    /// Whether `tt` is a keyword that the parser reads as an identifier in some
+    /// contexts. [`Self::resolve_contextual_keyword`] decides which one applies.
+    #[inline(always)]
+    fn is_contextual_keyword(tt: TokenType) -> bool {
+        matches!(
+            tt,
+            TK_WINDOW
+                | TK_OVER
+                | TK_FILTER
+                | TK_WITHIN
+                | TK_LATERAL
+                | TK_UNION
+                | TK_EXCEPT
+                | TK_INTERSECT
+                | TK_COLUMNKW
+                | TK_GENERATED
+                | TK_WITHOUT
+        )
+    }
+
+    /// Changes `tok`, a keyword that [`Self::is_contextual_keyword`] accepts,
+    /// to `TK_ID` when the tokens around it make it an identifier.
+    ///
+    /// This function is not inlined: [`Self::next_token`] runs for each
+    /// token, and these checks are rare. Inlined, they gave `next_token` a
+    /// stack frame of 712 bytes, and each token went through one more copy.
+    #[inline(never)]
+    fn resolve_contextual_keyword(&mut self, tok: &mut Token<'a>) -> Result<()> {
+        fn get_token(tt: TokenType) -> TokenType {
+            match tt {
+                TK_ID | TK_STRING | TK_JOIN_KW | TK_UNION | TK_EXCEPT | TK_INTERSECT
+                | TK_GENERATED | TK_WITHOUT | TK_COLUMNKW | TK_WINDOW | TK_FILTER | TK_OVER
+                | TK_WITHIN | TK_LATERAL => TK_ID,
+                _ => tt.fallback_id_if_ok(),
+            }
+        }
+
+        /*
+         ** The following three functions are called immediately after the tokenizer
+         ** reads the keywords WINDOW, OVER and FILTER, respectively, to determine
+         ** whether the token should be treated as a keyword or an SQL identifier.
+         ** This cannot be handled by the usual lemon %fallback method, due to
+         ** the ambiguity in some constructions. e.g.
+         **
+         **   SELECT sum(x) OVER ...
+         **
+         ** In the above, "OVER" might be a keyword, or it might be an alias for the
+         ** sum(x) expression. If a "%fallback ID OVER" directive were added to
+         ** grammar, then SQLite would always treat "OVER" as an alias, making it
+         ** impossible to call a window-function without a FILTER clause.
+         **
+         ** WINDOW is treated as a keyword if:
+         **
+         **   * the following token is an identifier, or a keyword that can fallback
+         **     to being an identifier, and
+         **   * the token after than one is TK_AS.
+         **
+         ** OVER is a keyword if:
+         **
+         **   * the previous token was TK_RP, and
+         **   * the next token is either TK_LP or an identifier.
+         **
+         ** FILTER is a keyword if:
+         **
+         **   * the previous token was TK_RP, and
+         **   * the next token is TK_LP.
+         **
+         ** UNION is a keyword if:
+         **
+         **   * the next token is TK_ALL|TK_SELECT|TK_VALUES.
+         **
+         ** EXCEPT is a keyword if:
+         **
+         **   * the next token is TK_SELECT|TK_VALUES.
+         **
+         ** INTERSECT is a keyword if:
+         **
+         **   * the next token is TK_SELECT|TK_VALUES.
+         **
+         ** COLUMNKW is a keyword if:
+         **
+         **   * the previous token is TK_ADD|TK_RENAME|TK_DROP.
+         **
+         ** GENERATED is a keyword if:
+         **
+         **   * the next token is TK_ALWAYS.
+         **   * the token after than one is TK_AS.
+         **
+         ** WITHOUT is a keyword if:
+         **
+         **   * the previous token is TK_RP|TK_COMMA.
+         **   * the next token is TK_ID.
+         */
+        match tok.token_type {
+            TK_WINDOW => {
+                let can_be_window = self.try_parse(|p| {
+                    match p.consume_lexer_without_whitespaces_or_comments() {
+                        None => return Ok(false),
+                        Some(tok) => match get_token(tok?.token_type) {
+                            TK_ID => {}
+                            _ => return Ok(false),
+                        },
+                    }
+
+                    match p.consume_lexer_without_whitespaces_or_comments() {
+                        None => Ok(false),
+                        Some(tok) => match tok?.token_type {
+                            TK_AS => Ok(true),
+                            _ => Ok(false),
+                        },
+                    }
+                })?;
+
+                if !can_be_window {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_OVER => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_over = {
+                    if prev_tt == TK_RP {
+                        self.try_parse(|p| {
+                            match p.consume_lexer_without_whitespaces_or_comments() {
+                                None => Ok(false),
+                                Some(tok) => match get_token(tok?.token_type) {
+                                    TK_LP | TK_ID => Ok(true),
+                                    _ => Ok(false),
+                                },
+                            }
+                        })?
+                    } else {
+                        false
+                    }
+                };
+
+                if !can_be_over {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_FILTER => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_filter = {
+                    if prev_tt == TK_RP {
+                        self.try_parse(|p| {
+                            match p.consume_lexer_without_whitespaces_or_comments() {
+                                None => Ok(false),
+                                Some(tok) => match tok?.token_type {
+                                    TK_LP => Ok(true),
+                                    _ => Ok(false),
+                                },
+                            }
+                        })?
+                    } else {
+                        false
+                    }
+                };
+
+                if !can_be_filter {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_WITHIN => {
+                // WITHIN is a keyword only in `<aggregate>(...) WITHIN GROUP (...)`:
+                // the previous token must be `)` and the next token must be GROUP.
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_within = if prev_tt == TK_RP {
+                    self.try_parse(
+                        |p| match p.consume_lexer_without_whitespaces_or_comments() {
+                            None => Ok(false),
+                            Some(tok) => match tok?.token_type {
+                                TK_GROUP => Ok(true),
+                                _ => Ok(false),
+                            },
+                        },
+                    )?
+                } else {
+                    false
+                };
+
+                if !can_be_within {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_LATERAL => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let starts_from_item = matches!(prev_tt, TK_FROM | TK_COMMA | TK_JOIN);
+                let precedes_subquery = starts_from_item
+                    && self.try_parse(|p| {
+                        let mut open_parentheses = 0;
+                        loop {
+                            match p.consume_lexer_without_whitespaces_or_comments() {
+                                None => return Ok(false),
+                                Some(tok) => match tok?.token_type {
+                                    TK_LP => open_parentheses += 1,
+                                    TK_SELECT | TK_VALUES | TK_WITH => {
+                                        return Ok(open_parentheses > 0)
+                                    }
+                                    _ => return Ok(false),
+                                },
+                            }
+                        }
+                    })?;
+
+                if !precedes_subquery {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_UNION => {
+                let can_be_union =
+                    self.try_parse(
+                        |p| match p.consume_lexer_without_whitespaces_or_comments() {
+                            None => Ok(false),
+                            Some(tok) => match tok?.token_type {
+                                TK_ALL | TK_SELECT | TK_VALUES => Ok(true),
+                                _ => Ok(false),
+                            },
+                        },
+                    )?;
+
+                if !can_be_union {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_EXCEPT | TK_INTERSECT => {
+                let can_be_except =
+                    self.try_parse(
+                        |p| match p.consume_lexer_without_whitespaces_or_comments() {
+                            None => Ok(false),
+                            Some(tok) => match tok?.token_type {
+                                TK_SELECT | TK_VALUES => Ok(true),
+                                _ => Ok(false),
+                            },
+                        },
+                    )?;
+
+                if !can_be_except {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_COLUMNKW => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_columnkw = matches!(prev_tt, TK_ADD | TK_RENAME | TK_DROP | TK_ALTER);
+
+                if !can_be_columnkw {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_GENERATED => {
+                let can_be_generated = self.try_parse(|p| {
+                    match p.consume_lexer_without_whitespaces_or_comments() {
+                        None => return Ok(false),
+                        Some(tok) => match tok?.token_type {
+                            TK_ALWAYS => {}
+                            _ => return Ok(false),
+                        },
+                    }
+
+                    match p.consume_lexer_without_whitespaces_or_comments() {
+                        None => Ok(false),
+                        Some(tok) => match tok?.token_type {
+                            TK_AS => Ok(true),
+                            _ => Ok(false),
+                        },
+                    }
+                })?;
+
+                if !can_be_generated {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_WITHOUT => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_without = match prev_tt {
+                    TK_RP | TK_COMMA => self.try_parse(|p| {
+                        match p.consume_lexer_without_whitespaces_or_comments() {
+                            None => Ok(false),
+                            Some(tok) => match get_token(tok?.token_type) {
+                                TK_ID => Ok(true),
+                                _ => Ok(false),
+                            },
+                        }
+                    })?,
+                    _ => false,
+                };
+
+                if !can_be_without {
+                    tok.token_type = TK_ID;
+                }
+            }
+            // `next_token` calls this function only for the keywords that
+            // `is_contextual_keyword` accepts, and each of them has an arm.
+            other => unreachable!("{other:?} is not a contextual keyword"),
+        }
+        Ok(())
     }
 
     #[inline]
@@ -844,6 +947,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Begin {
             typ: transtype,
             name: self.parse_transopt()?,
+            access_mode: None,
         })
     }
 
@@ -906,7 +1010,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.parse_if_not_exists()?;
         let view_name = self.parse_fullname(false)?;
         if temporary {
-            if let Some(ref db_name) = view_name.db_name {
+            if let Some(ref db_name) = view_name.namespace {
                 if !db_name.as_str().eq_ignore_ascii_case("TEMP") {
                     return Err(Error::Custom(
                         "temporary table name must be unqualified".to_owned(),
@@ -914,20 +1018,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let columns = self.parse_eid_list(true)?;
-        eat_expect!(self, TK_AS);
-        let select = self.parse_select()?;
-        if let (ColumnCount::Fixed(n), false) = (select.column_count(), columns.is_empty()) {
-            if n != columns.len() {
-                return Err(Error::Custom(format!(
-                    "expected {} columns for {} but got {}",
-                    columns.len(),
-                    view_name,
-                    n
-                )));
-            }
-        }
-
+        let (columns, select) = self.parse_view_columns_and_select(&view_name)?;
         Ok(Stmt::CreateView {
             temporary,
             if_not_exists,
@@ -942,9 +1033,7 @@ impl<'a> Parser<'a> {
         eat_expect!(self, TK_VIEW);
         let if_not_exists = self.parse_if_not_exists()?;
         let view_name = self.parse_fullname(false)?;
-        let columns = self.parse_eid_list(false)?;
-        eat_expect!(self, TK_AS);
-        let select = self.parse_select()?;
+        let (columns, select) = self.parse_view_columns_and_select(&view_name)?;
         Ok(Stmt::CreateMaterializedView {
             if_not_exists,
             view_name,
@@ -953,8 +1042,31 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_view_columns_and_select(
+        &mut self,
+        view_name: &QualifiedName,
+    ) -> Result<(Vec<IndexedColumn>, Select)> {
+        let columns = self.parse_eid_list(true)?;
+        eat_expect!(self, TK_AS);
+        let select = self.parse_select()?;
+        if let (ColumnCount::Fixed(n), false) = (select.column_count(), columns.is_empty()) {
+            if n != columns.len() {
+                return Err(Error::Custom(format!(
+                    "expected {} columns for {} but got {}",
+                    columns.len(),
+                    view_name,
+                    n
+                )));
+            }
+        }
+        Ok((columns, select))
+    }
+
     fn parse_vtab_arg(&mut self) -> Result<String> {
         let start_idx = self.offset();
+        // Like SQLite, an argument ends at its last token, so whitespace and
+        // comments before the next comma or `)` are not part of it.
+        let mut end_idx = start_idx;
 
         loop {
             match self.peek_no_eof()?.token_type {
@@ -981,12 +1093,7 @@ impl<'a> Parser<'a> {
                     self.eat_no_eof()?;
                 }
             }
-        }
-
-        // minus 1 because lexer already consumed TK_COMMA or TK_RP
-        let end_idx = self.offset();
-        if start_idx == end_idx {
-            return Err(Error::Custom("unexpected COMMA in vtab args".to_owned()));
+            end_idx = self.offset();
         }
 
         Ok(from_bytes(&self.lexer.input[start_idx..end_idx]))
@@ -1005,18 +1112,13 @@ impl<'a> Parser<'a> {
                     eat_assert!(self, TK_LP);
                     let mut result = vec![];
                     loop {
-                        if self.peek_no_eof()?.token_type == TK_RP {
-                            break; // handle empty args case
-                        }
-
-                        result.push(self.parse_vtab_arg()?);
-                        let tok = peek_expect!(self, TK_COMMA, TK_RP);
-                        match tok.token_type {
+                        // Like SQLite, an argument with no tokens, as in `(a,,b)`, is skipped.
+                        match self.peek_no_eof()?.token_type {
                             TK_COMMA => {
                                 eat_assert!(self, TK_COMMA);
                             }
                             TK_RP => break,
-                            _ => unreachable!(),
+                            _ => result.push(self.parse_vtab_arg()?),
                         }
                     }
 
@@ -1141,13 +1243,13 @@ impl<'a> Parser<'a> {
 
         if let Some(second_name) = second_name {
             Ok(QualifiedName {
-                db_name: Some(first_name),
+                namespace: Some(first_name),
                 name: second_name,
                 alias: alias_name,
             })
         } else {
             Ok(QualifiedName {
-                db_name: None,
+                namespace: None,
                 name: first_name,
                 alias: alias_name,
             })
@@ -1170,13 +1272,13 @@ impl<'a> Parser<'a> {
 
         if let Some(second_name) = second_name {
             Ok(QualifiedName {
-                db_name: Some(first_name),
+                namespace: Some(first_name),
                 name: second_name,
                 alias: None,
             })
         } else {
             Ok(QualifiedName {
-                db_name: None,
+                namespace: None,
                 name: first_name,
                 alias: None,
             })
@@ -1191,11 +1293,9 @@ impl<'a> Parser<'a> {
             let token_text = token.to_utf8();
             return Err(Error::ParseUnexpectedToken {
                 parsed_offset: (offset, token_len).into(),
-                expected: &[TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW, TK_LBRACKET],
-                got: token.token_type,
                 token_text,
                 offset,
-                expected_display: crate::token::TokenType::format_expected_tokens(&[
+                expected_display: TokenType::format_expected_tokens(&[
                     TK_ID,
                     TK_STRING,
                     TK_INDEXED,
@@ -1230,28 +1330,31 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Like SQLite, the type name keeps the source text from its first word to
+    /// its last one, comments and quotes included: both affect the affinity.
     fn parse_type(&mut self) -> Result<Option<Type>> {
-        let mut type_name = if let Some(tok) = self.peek()? {
-            match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING => {
-                    let tok = eat_assert!(self, TK_ID, TK_STRING);
-                    from_bytes(tok.as_bytes())
-                }
-                TK_LBRACKET if !self.peeked_empty_brackets() => {
-                    self.parse_bracket_quoted_name()?.as_str().to_owned()
-                }
-                _ => return Ok(None),
-            }
-        } else {
+        let Some(token_type) = self.peek()?.map(|tok| tok.token_type) else {
             return Ok(None);
         };
+        let start = self.offset();
+        let is_struct_or_union =
+            |word: &str| word.eq_ignore_ascii_case("STRUCT") || word.eq_ignore_ascii_case("UNION");
+        let first_word_is_struct_or_union = match token_type.fallback_id_if_ok() {
+            TK_ID | TK_STRING => {
+                let tok = eat_assert!(self, TK_ID, TK_STRING);
+                is_struct_or_union(from_bytes_as_str(tok.as_bytes()))
+            }
+            TK_LBRACKET if !self.peeked_empty_brackets() => {
+                is_struct_or_union(self.parse_bracket_quoted_name()?.as_str())
+            }
+            _ => return Ok(None),
+        };
+        let mut end = self.offset();
 
         // Inline STRUCT/UNION types (e.g. `col STRUCT(x INT)`) are only valid
         // inside CREATE TYPE field lists (tracked by type_nesting_depth > 0).
         // In column definitions and CAST expressions, reject them.
-        let is_struct = type_name.eq_ignore_ascii_case("STRUCT");
-        let is_union = type_name.eq_ignore_ascii_case("UNION");
-        if (is_struct || is_union) && self.peek()?.is_some_and(|t| t.token_type == TK_LP) {
+        if first_word_is_struct_or_union && self.peek()?.is_some_and(|t| t.token_type == TK_LP) {
             if self.type_nesting_depth == 0 {
                 return Err(Error::ParseError(
                     "inline STRUCT/UNION column types are not supported; \
@@ -1267,18 +1370,16 @@ impl<'a> Parser<'a> {
         while let Some(tok) = self.peek()? {
             match tok.token_type.fallback_id_if_ok() {
                 TK_ID | TK_STRING => {
-                    let tok = eat_assert!(self, TK_ID, TK_STRING);
-                    type_name.push(' ');
-                    type_name.push_str(from_bytes_as_str(tok.value));
+                    eat_assert!(self, TK_ID, TK_STRING);
                 }
                 TK_LBRACKET if !self.peeked_empty_brackets() => {
-                    let name = self.parse_bracket_quoted_name()?;
-                    type_name.push(' ');
-                    type_name.push_str(name.as_str());
+                    self.parse_bracket_quoted_name()?;
                 }
                 _ => break,
             }
+            end = self.offset();
         }
+        let type_name = from_bytes(&self.lexer.input[start..end]);
 
         let size = if let Some(tok) = self.peek()? {
             if tok.token_type == TK_LP {
@@ -1308,6 +1409,11 @@ impl<'a> Parser<'a> {
             eat_expect!(self, TK_RBRACKET);
             array_dimensions += 1;
         }
+        if array_dimensions > MAX_ARRAY_DIMENSIONS {
+            return Err(Error::Custom(format!(
+                "array type {type_name} has {array_dimensions} dimensions, but arrays have at most {MAX_ARRAY_DIMENSIONS}"
+            )));
+        }
 
         Ok(Some(Type {
             name: type_name,
@@ -1329,6 +1435,57 @@ impl<'a> Parser<'a> {
         let result = self.parse_type_field_list_inner();
         self.type_nesting_depth -= 1;
         result
+    }
+
+    /// Parses `('label' [= id], ...) [IDENTITY n]`.
+    fn parse_enum_body(&mut self) -> Result<CreateTypeBody> {
+        let labels = self.parse_enum_label_list()?;
+        let identity =
+            match self.peek()? {
+                Some(tok)
+                    if tok.token_type.fallback_id_if_ok() == TK_ID
+                        && from_bytes_as_str(tok.as_bytes()).eq_ignore_ascii_case("IDENTITY") =>
+                {
+                    eat_assert!(self, TK_ID);
+                    let tok = eat_expect!(self, TK_INTEGER);
+                    let digits = from_bytes_as_str(tok.as_bytes());
+                    Some(digits.parse::<u64>().map_err(|_| {
+                        Error::ParseError(format!("invalid enum identity {digits}"))
+                    })?)
+                }
+                _ => None,
+            };
+        Ok(CreateTypeBody::Enum { labels, identity })
+    }
+
+    /// Parses `('label' [= id], ...)`.
+    fn parse_enum_label_list(&mut self) -> Result<Vec<EnumLabel>> {
+        eat_expect!(self, TK_LP);
+        let mut labels = Vec::new();
+        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_RP) {
+            eat_assert!(self, TK_RP);
+            return Ok(labels);
+        }
+        loop {
+            let tok = eat_expect!(self, TK_STRING);
+            let label = Name::from_bytes(tok.as_bytes()).as_str().to_owned();
+            let id = match self.peek()? {
+                Some(tok) if tok.token_type == TK_EQ => {
+                    eat_assert!(self, TK_EQ);
+                    Some(self.parse_signed_i64()?)
+                }
+                _ => None,
+            };
+            labels.push(EnumLabel { label, id });
+            match self.peek()? {
+                Some(tok) if tok.token_type == TK_COMMA => {
+                    eat_assert!(self, TK_COMMA);
+                }
+                _ => break,
+            }
+        }
+        eat_expect!(self, TK_RP);
+        Ok(labels)
     }
 
     fn parse_type_field_list_inner(&mut self) -> Result<Vec<TypeField>> {
@@ -1634,7 +1791,7 @@ impl<'a> Parser<'a> {
         self.last_expr_height = max_h;
         Ok(FunctionTail {
             filter_clause,
-            over_clause,
+            over_clause: over_clause.map(Box::new),
         })
     }
 
@@ -1704,30 +1861,19 @@ impl<'a> Parser<'a> {
             TK_DEFAULT,
         );
 
-        match tok.token_type {
+        let token_type = tok.token_type;
+        if self.domain_default_ends_at_not_null
+            && !matches!(token_type, TK_NOT | TK_BITNOT | TK_PLUS | TK_MINUS)
+        {
+            return self.with_domain_default_rule_off(|p| p.parse_expr_operand());
+        }
+
+        match token_type {
             TK_DEFAULT => {
                 eat_assert!(self, TK_DEFAULT);
                 Ok(Box::new(Expr::Default))
             }
-            TK_LP => {
-                eat_assert!(self, TK_LP);
-                match self.peek_no_eof()?.token_type {
-                    TK_WITH | TK_SELECT | TK_VALUES => {
-                        let select = self.parse_select()?;
-                        eat_expect!(self, TK_RP);
-                        // Subquery is compiled separately: a leaf for height.
-                        self.last_expr_height = 1;
-                        Ok(Box::new(Expr::Subquery(select)))
-                    }
-                    _ => {
-                        let exprs = self.parse_nexpr_list()?;
-                        eat_expect!(self, TK_RP);
-                        // `parse_nexpr_list` left the tallest element's height.
-                        self.last_expr_height += 1;
-                        Ok(Box::new(Expr::Parenthesized(exprs)))
-                    }
-                }
-            }
+            TK_LP => self.parse_parenthesized_expr_or_subquery(),
             TK_NULL => {
                 eat_assert!(self, TK_NULL);
                 Ok(Box::new(Expr::Literal(Literal::Null)))
@@ -1752,21 +1898,9 @@ impl<'a> Parser<'a> {
             }
             TK_VARIABLE => {
                 let tok = eat_assert!(self, TK_VARIABLE);
-                Ok(Box::new(self.create_variable(tok.value)?))
+                Ok(Box::new(self.create_parameter(tok.value)?))
             }
-            TK_CAST => {
-                eat_assert!(self, TK_CAST);
-                eat_expect!(self, TK_LP);
-                let expr = self.parse_expr(0)?;
-                eat_expect!(self, TK_AS);
-                let typ = self.parse_type()?;
-                eat_expect!(self, TK_RP);
-                self.last_expr_height += 1;
-                Ok(Box::new(Expr::Cast {
-                    expr,
-                    type_name: typ,
-                }))
-            }
+            TK_CAST => self.parse_cast_expr(),
             TK_CTIME_KW => {
                 let tok = eat_assert!(self, TK_CTIME_KW);
                 match_ignore_ascii_case!(match tok.value {
@@ -1800,265 +1934,324 @@ impl<'a> Parser<'a> {
                 self.last_expr_height += 1;
                 Ok(Box::new(Expr::Unary(UnaryOperator::Negative, expr)))
             }
-            TK_EXISTS => {
-                eat_assert!(self, TK_EXISTS);
-                eat_expect!(self, TK_LP);
-                let select = self.parse_select()?;
-                eat_expect!(self, TK_RP);
-                // Subquery is compiled separately: a leaf for height.
-                self.last_expr_height = 1;
-                Ok(Box::new(Expr::Exists(select)))
-            }
-            TK_CASE => {
-                eat_assert!(self, TK_CASE);
-                // Tallest of the base/when/then/else sub-expressions.
-                let mut max_h = 0usize;
-                let base = if self.peek_no_eof()?.token_type != TK_WHEN {
-                    let base = self.parse_expr(0)?;
-                    max_h = max_h.max(self.last_expr_height);
-                    Some(base)
-                } else {
-                    None
-                };
+            TK_EXISTS => self.parse_exists_expr(),
+            TK_CASE => self.parse_case_expr(),
+            TK_RAISE => self.parse_raise_expr(),
+            TK_LBRACKET => self.parse_bracket_quoted_name_expr(),
+            tt => self.parse_name_or_function_call_expr(tt == TK_STRING),
+        }
+    }
 
-                eat_expect!(self, TK_WHEN);
-                let first_when = self.parse_expr(0)?;
-                max_h = max_h.max(self.last_expr_height);
-                eat_expect!(self, TK_THEN);
-                let first_then = self.parse_expr(0)?;
-                max_h = max_h.max(self.last_expr_height);
-                let mut when_then_pairs = vec![(first_when, first_then)];
+    // The operands below are parsed in functions that are never inlined, so
+    // that `parse_expr_operand`, which recurses once per level of nesting, does
+    // not pay for their stack slots at every level.
 
-                while let Some(tok) = self.peek()? {
-                    if tok.token_type != TK_WHEN {
-                        break;
-                    }
-
-                    eat_assert!(self, TK_WHEN);
-                    let when = self.parse_expr(0)?;
-                    max_h = max_h.max(self.last_expr_height);
-                    eat_expect!(self, TK_THEN);
-                    let then = self.parse_expr(0)?;
-                    max_h = max_h.max(self.last_expr_height);
-                    when_then_pairs.push((when, then));
-                }
-
-                let else_expr = if let Some(ok) = self.peek()? {
-                    if ok.token_type == TK_ELSE {
-                        eat_assert!(self, TK_ELSE);
-                        let else_expr = self.parse_expr(0)?;
-                        max_h = max_h.max(self.last_expr_height);
-                        Some(else_expr)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                eat_expect!(self, TK_END);
-                self.last_expr_height = 1 + max_h;
-                Ok(Box::new(Expr::Case {
-                    base,
-                    when_then_pairs,
-                    else_expr,
-                }))
-            }
-            TK_RAISE => {
-                eat_assert!(self, TK_RAISE);
-                eat_expect!(self, TK_LP);
-
-                let (resolve, shorthand) = match self.peek_no_eof()?.token_type {
-                    TK_IGNORE => {
-                        eat_assert!(self, TK_IGNORE);
-                        (ResolveType::Ignore, false)
-                    }
-                    // RAISE('message') shorthand — defaults to ABORT
-                    TK_STRING => (ResolveType::Abort, true),
-                    _ => (self.parse_raise_type()?, false),
-                };
-
-                let expr = if resolve != ResolveType::Ignore {
-                    if !shorthand {
-                        eat_expect!(self, TK_COMMA);
-                    }
-                    Some(self.parse_expr(0)?)
-                } else {
-                    None
-                };
-
-                eat_expect!(self, TK_RP);
-                if expr.is_some() {
-                    self.last_expr_height += 1;
-                }
-                Ok(Box::new(Expr::Raise(resolve, expr)))
-            }
-            TK_LBRACKET => {
-                // Bracket-quoted identifier: [name] or [multi word name],
-                // optionally qualified: [tbl].[col] or [db].[tbl].[col]
-                let name = self.parse_bracket_quoted_name()?;
-                let second_name = if self.peek()?.is_some_and(|t| t.token_type == TK_DOT) {
-                    eat_assert!(self, TK_DOT);
-                    Some(self.parse_nm()?)
-                } else {
-                    None
-                };
-                let third_name = if second_name.is_some()
-                    && self.peek()?.is_some_and(|t| t.token_type == TK_DOT)
-                {
-                    eat_assert!(self, TK_DOT);
-                    Some(self.parse_nm()?)
-                } else {
-                    None
-                };
-                match (second_name, third_name) {
-                    (Some(second), Some(third)) => {
-                        Ok(Box::new(Expr::DoublyQualified(name, second, third)))
-                    }
-                    (Some(second), None) => Ok(Box::new(Expr::Qualified(name, second))),
-                    _ => Ok(Box::new(Expr::Id(name))),
-                }
-            }
+    #[inline(never)]
+    fn parse_parenthesized_expr_or_subquery(&mut self) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_LP);
+        match self.peek_no_eof()?.token_type {
+            TK_WITH | TK_SELECT | TK_VALUES => self.parse_subquery_expr(),
             _ => {
-                let can_be_lit_str = tok.token_type == TK_STRING;
+                let exprs = self.parse_nexpr_list()?;
+                eat_expect!(self, TK_RP);
+                // `parse_nexpr_list` left the tallest element's height.
+                self.last_expr_height += 1;
+                Ok(Box::new(Expr::Parenthesized(exprs)))
+            }
+        }
+    }
 
-                // can be either Literal::String or Name - so we parse raw value early and decide later
-                let tok = eat_expect!(self, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
-                let name = tok.value;
+    /// Parses the rest of a subquery after its opening parenthesis. Never
+    /// inlined, so that nested parentheses do not pay for the stack slots of
+    /// a whole SELECT at every level.
+    #[inline(never)]
+    fn parse_subquery_expr(&mut self) -> Result<Box<Expr>> {
+        let select = self.parse_nested(Self::parse_select)?;
+        eat_expect!(self, TK_RP);
+        // Subquery is compiled separately: a leaf for height.
+        self.last_expr_height = 1;
+        Ok(Box::new(Expr::Subquery(Box::new(select))))
+    }
 
-                // Check for ARRAY[...] literal
-                if name.eq_ignore_ascii_case(b"array") {
-                    if let Some(tok) = self.peek()? {
-                        if tok.token_type == TK_LBRACKET {
-                            eat_assert!(self, TK_LBRACKET);
-                            let elements = self.parse_expr_list()?;
-                            eat_expect!(self, TK_RBRACKET);
-                            // `parse_expr_list` left the tallest element's height.
-                            self.last_expr_height += 1;
-                            // Desugar ARRAY[...] into array(...) function call
-                            return Ok(Box::new(Expr::FunctionCall {
-                                name: Name::from_bytes(b"array"),
-                                distinctness: None,
-                                args: elements,
-                                order_by: vec![],
-                                within_group: vec![],
-                                filter_over: FunctionTail {
-                                    filter_clause: None,
-                                    over_clause: None,
-                                },
-                            }));
-                        }
-                    }
-                }
+    #[inline(never)]
+    fn parse_cast_expr(&mut self) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_CAST);
+        eat_expect!(self, TK_LP);
+        let expr = self.parse_expr(0)?;
+        eat_expect!(self, TK_AS);
+        let typ = self.parse_type()?;
+        eat_expect!(self, TK_RP);
+        self.last_expr_height += 1;
+        Ok(Box::new(Expr::Cast {
+            expr,
+            type_name: typ,
+        }))
+    }
 
-                let second_name = if let Some(tok) = self.peek()? {
-                    if tok.token_type == TK_DOT {
-                        eat_assert!(self, TK_DOT);
-                        Some(self.parse_nm()?)
-                    } else if tok.token_type == TK_LP {
-                        if can_be_lit_str {
-                            let token = self.peek_no_eof()?;
-                            let token_text = token.to_utf8();
-                            let offset = self.offset();
-                            return Err(Error::ParseUnexpectedToken {
-                                parsed_offset: (self.offset() - name.len(), name.len()).into(),
-                                got: TK_STRING,
-                                expected: &[TK_ID, TK_INDEXED, TK_JOIN_KW],
-                                token_text,
-                                offset,
-                                expected_display: crate::token::TokenType::format_expected_tokens(
-                                    &[TK_ID, TK_INDEXED, TK_JOIN_KW],
-                                ),
-                            });
-                        } // can not be literal string in function name
+    #[inline(never)]
+    fn parse_exists_expr(&mut self) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_EXISTS);
+        eat_expect!(self, TK_LP);
+        let select = self.parse_nested(Self::parse_select)?;
+        eat_expect!(self, TK_RP);
+        // Subquery is compiled separately: a leaf for height.
+        self.last_expr_height = 1;
+        Ok(Box::new(Expr::Exists(Box::new(select))))
+    }
 
-                        eat_assert!(self, TK_LP);
-                        let tok = self.peek_no_eof()?;
-                        match tok.token_type {
-                            TK_STAR => {
-                                eat_assert!(self, TK_STAR);
-                                eat_expect!(self, TK_RP);
-                                let filter_over = self.parse_filter_over()?;
-                                // No arguments, but later passes still walk any
-                                // FILTER/OVER sub-expressions, so fold their
-                                // height into this node's height.
-                                self.last_expr_height += 1;
-                                return Ok(Box::new(Expr::FunctionCallStar {
-                                    name: Name::from_bytes(name),
-                                    filter_over,
-                                }));
-                            }
-                            _ => {
-                                let distinct = self.parse_distinct()?;
-                                let exprs = self.parse_expr_list()?;
-                                // Height is the tallest sub-expression later
-                                // passes can descend into: the arguments plus the
-                                // ORDER BY / WITHIN GROUP / FILTER / OVER clauses.
-                                let mut clause_height = self.last_expr_height;
-                                let order_by = self.parse_order_by()?;
-                                clause_height = clause_height.max(self.last_expr_height);
-                                eat_expect!(self, TK_RP);
-                                let within_group = self.parse_within_group()?;
-                                clause_height = clause_height.max(self.last_expr_height);
-                                let filter_over = self.parse_filter_over()?;
-                                clause_height = clause_height.max(self.last_expr_height);
-                                self.last_expr_height = 1 + clause_height;
-                                return Ok(Box::new(Expr::FunctionCall {
-                                    name: Name::from_bytes(name),
-                                    distinctness: distinct,
-                                    args: exprs,
-                                    order_by,
-                                    within_group,
-                                    filter_over,
-                                }));
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+    #[inline(never)]
+    fn parse_case_expr(&mut self) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_CASE);
+        // Tallest of the base/when/then/else sub-expressions.
+        let mut max_h = 0usize;
+        let base = if self.peek_no_eof()?.token_type != TK_WHEN {
+            let base = self.parse_expr(0)?;
+            max_h = max_h.max(self.last_expr_height);
+            Some(base)
+        } else {
+            None
+        };
 
-                let third_name = if let Some(tok) = self.peek()? {
-                    if tok.token_type == TK_DOT {
-                        debug_assert!(second_name.is_some());
-                        eat_assert!(self, TK_DOT);
-                        Some(self.parse_nm()?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+        eat_expect!(self, TK_WHEN);
+        let first_when = self.parse_expr(0)?;
+        max_h = max_h.max(self.last_expr_height);
+        eat_expect!(self, TK_THEN);
+        let first_then = self.parse_expr(0)?;
+        max_h = max_h.max(self.last_expr_height);
+        let mut when_then_pairs = vec![(first_when, first_then)];
 
-                if let Some(second_name) = second_name {
-                    if let Some(third_name) = third_name {
-                        Ok(Box::new(Expr::DoublyQualified(
-                            Name::from_bytes(name),
-                            second_name,
-                            third_name,
-                        )))
-                    } else {
-                        Ok(Box::new(Expr::Qualified(
-                            Name::from_bytes(name),
-                            second_name,
-                        )))
-                    }
-                } else if can_be_lit_str {
-                    Ok(Box::new(Expr::Literal(Literal::String(from_bytes(name)))))
-                } else {
-                    match_ignore_ascii_case!(match name {
-                        b"true" => {
-                            Ok(Box::new(Expr::Literal(Literal::True)))
-                        }
-                        b"false" => {
-                            Ok(Box::new(Expr::Literal(Literal::False)))
-                        }
-                        _ => Ok(Box::new(Expr::Id(Name::from_bytes(name)))),
-                    })
+        while let Some(tok) = self.peek()? {
+            if tok.token_type != TK_WHEN {
+                break;
+            }
+
+            eat_assert!(self, TK_WHEN);
+            let when = self.parse_expr(0)?;
+            max_h = max_h.max(self.last_expr_height);
+            eat_expect!(self, TK_THEN);
+            let then = self.parse_expr(0)?;
+            max_h = max_h.max(self.last_expr_height);
+            when_then_pairs.push((when, then));
+        }
+
+        let else_expr = if let Some(ok) = self.peek()? {
+            if ok.token_type == TK_ELSE {
+                eat_assert!(self, TK_ELSE);
+                let else_expr = self.parse_expr(0)?;
+                max_h = max_h.max(self.last_expr_height);
+                Some(else_expr)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        eat_expect!(self, TK_END);
+        self.last_expr_height = 1 + max_h;
+        Ok(Box::new(Expr::Case {
+            base,
+            when_then_pairs,
+            else_expr,
+        }))
+    }
+
+    #[inline(never)]
+    fn parse_raise_expr(&mut self) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_RAISE);
+        eat_expect!(self, TK_LP);
+
+        let (resolve, shorthand) = match self.peek_no_eof()?.token_type {
+            TK_IGNORE => {
+                eat_assert!(self, TK_IGNORE);
+                (ResolveType::Ignore, false)
+            }
+            // RAISE('message') shorthand — defaults to ABORT
+            TK_STRING => (ResolveType::Abort, true),
+            _ => (self.parse_raise_type()?, false),
+        };
+
+        let expr = if resolve != ResolveType::Ignore {
+            if !shorthand {
+                eat_expect!(self, TK_COMMA);
+            }
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+
+        eat_expect!(self, TK_RP);
+        if expr.is_some() {
+            self.last_expr_height += 1;
+        }
+        Ok(Box::new(Expr::Raise(resolve, expr)))
+    }
+
+    #[inline(never)]
+    fn parse_bracket_quoted_name_expr(&mut self) -> Result<Box<Expr>> {
+        // Bracket-quoted identifier: [name] or [multi word name],
+        // optionally qualified: [tbl].[col] or [db].[tbl].[col]
+        let name = self.parse_bracket_quoted_name()?;
+        let second_name = if self.peek()?.is_some_and(|t| t.token_type == TK_DOT) {
+            eat_assert!(self, TK_DOT);
+            Some(self.parse_nm()?)
+        } else {
+            None
+        };
+        let third_name =
+            if second_name.is_some() && self.peek()?.is_some_and(|t| t.token_type == TK_DOT) {
+                eat_assert!(self, TK_DOT);
+                Some(self.parse_nm()?)
+            } else {
+                None
+            };
+        match (second_name, third_name) {
+            (Some(second), Some(third)) => Ok(Box::new(Expr::DoublyQualified(name, second, third))),
+            (Some(second), None) => Ok(Box::new(Expr::Qualified(name, second))),
+            _ => Ok(Box::new(Expr::Id(name))),
+        }
+    }
+
+    /// Parses a name, a qualified name, a string literal, or a function call.
+    /// `can_be_lit_str` is true when the first token is a string.
+    #[inline(never)]
+    fn parse_name_or_function_call_expr(&mut self, can_be_lit_str: bool) -> Result<Box<Expr>> {
+        // can be either Literal::String or Name - so we parse raw value early and decide later
+        let tok = eat_expect!(self, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+        let name = tok.value;
+
+        // Check for ARRAY[...] literal
+        if name.eq_ignore_ascii_case(b"array") {
+            if let Some(tok) = self.peek()? {
+                if tok.token_type == TK_LBRACKET {
+                    eat_assert!(self, TK_LBRACKET);
+                    let elements = self.parse_expr_list()?;
+                    eat_expect!(self, TK_RBRACKET);
+                    // `parse_expr_list` left the tallest element's height.
+                    self.last_expr_height += 1;
+                    // Desugar ARRAY[...] into array(...) function call
+                    return Ok(Box::new(Expr::FunctionCall {
+                        name: Name::from_bytes(b"array"),
+                        distinctness: None,
+                        args: elements,
+                        order_by: vec![],
+                        within_group: vec![],
+                        filter_over: FunctionTail {
+                            filter_clause: None,
+                            over_clause: None,
+                        },
+                        schema_expr: Default::default(),
+                    }));
                 }
             }
+        }
+
+        let second_name = if let Some(tok) = self.peek()? {
+            if tok.token_type == TK_DOT {
+                eat_assert!(self, TK_DOT);
+                Some(self.parse_nm()?)
+            } else if tok.token_type == TK_LP {
+                if can_be_lit_str {
+                    let token = self.peek_no_eof()?;
+                    let token_text = token.to_utf8();
+                    let offset = self.offset();
+                    return Err(Error::ParseUnexpectedToken {
+                        parsed_offset: (self.offset() - name.len(), name.len()).into(),
+                        token_text,
+                        offset,
+                        expected_display: TokenType::format_expected_tokens(&[
+                            TK_ID, TK_INDEXED, TK_JOIN_KW,
+                        ]),
+                    });
+                } // can not be literal string in function name
+
+                eat_assert!(self, TK_LP);
+                let tok = self.peek_no_eof()?;
+                match tok.token_type {
+                    TK_STAR => {
+                        eat_assert!(self, TK_STAR);
+                        eat_expect!(self, TK_RP);
+                        let filter_over = self.parse_filter_over()?;
+                        // No arguments, but later passes still walk any
+                        // FILTER/OVER sub-expressions, so fold their
+                        // height into this node's height.
+                        self.last_expr_height += 1;
+                        return Ok(Box::new(Expr::FunctionCallStar {
+                            name: Name::from_bytes(name),
+                            filter_over,
+                            schema_expr: Default::default(),
+                        }));
+                    }
+                    _ => {
+                        let distinct = self.parse_distinct()?;
+                        let exprs = self.parse_expr_list()?;
+                        // Height is the tallest sub-expression later
+                        // passes can descend into: the arguments plus the
+                        // ORDER BY / WITHIN GROUP / FILTER / OVER clauses.
+                        let mut clause_height = self.last_expr_height;
+                        let order_by = self.parse_order_by()?;
+                        clause_height = clause_height.max(self.last_expr_height);
+                        eat_expect!(self, TK_RP);
+                        let within_group = self.parse_within_group()?;
+                        clause_height = clause_height.max(self.last_expr_height);
+                        let filter_over = self.parse_filter_over()?;
+                        clause_height = clause_height.max(self.last_expr_height);
+                        self.last_expr_height = 1 + clause_height;
+                        return Ok(Box::new(Expr::FunctionCall {
+                            name: Name::from_bytes(name),
+                            distinctness: distinct,
+                            args: exprs,
+                            order_by,
+                            within_group,
+                            filter_over,
+                            schema_expr: Default::default(),
+                        }));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let third_name = if let Some(tok) = self.peek()? {
+            if tok.token_type == TK_DOT {
+                debug_assert!(second_name.is_some());
+                eat_assert!(self, TK_DOT);
+                Some(self.parse_nm()?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(second_name) = second_name {
+            if let Some(third_name) = third_name {
+                Ok(Box::new(Expr::DoublyQualified(
+                    Name::from_bytes(name),
+                    second_name,
+                    third_name,
+                )))
+            } else {
+                Ok(Box::new(Expr::Qualified(
+                    Name::from_bytes(name),
+                    second_name,
+                )))
+            }
+        } else if can_be_lit_str {
+            Ok(Box::new(Expr::Literal(Literal::String(from_bytes(name)))))
+        } else {
+            match_ignore_ascii_case!(match name {
+                b"true" => {
+                    Ok(Box::new(Expr::Literal(Literal::True)))
+                }
+                b"false" => {
+                    Ok(Box::new(Expr::Literal(Literal::False)))
+                }
+                _ => Ok(Box::new(Expr::Id(Name::from_bytes(name)))),
+            })
         }
     }
 
@@ -2097,9 +2290,7 @@ impl<'a> Parser<'a> {
         self.expr_nesting_depth += 1;
         if self.expr_nesting_depth as usize > MAX_EXPR_DEPTH {
             self.expr_nesting_depth -= 1;
-            return Err(Error::ParseError(format!(
-                "Expression tree is too large (maximum depth {MAX_EXPR_DEPTH})"
-            )));
+            return Err(expression_tree_too_large_error());
         }
         let result = self.parse_expr_inner(precedence);
         self.expr_nesting_depth -= 1;
@@ -2114,9 +2305,7 @@ impl<'a> Parser<'a> {
         // limit on its own without being followed by an operator.
         let mut result_height = self.last_expr_height;
         if result_height > MAX_EXPR_DEPTH {
-            return Err(Error::ParseError(format!(
-                "Expression tree is too large (maximum depth {MAX_EXPR_DEPTH})"
-            )));
+            return Err(expression_tree_too_large_error());
         }
 
         loop {
@@ -2132,6 +2321,11 @@ impl<'a> Parser<'a> {
             // instead of wrapping it, so its height resets to 1.
             let mut leaf = false;
             if tok.token_type == TK_NOT {
+                if self.domain_default_ends_at_not_null
+                    && self.peeked_token_is_followed_by(TK_NULL)?
+                {
+                    break;
+                }
                 eat_assert!(self, TK_NOT);
                 tok = peek_expect!(
                     self, TK_BETWEEN, TK_IN, TK_MATCH, TK_LIKE_KW, TK_NULL, // `NOT NULL`
@@ -2146,204 +2340,15 @@ impl<'a> Parser<'a> {
                     eat_assert!(self, TK_NULL);
                     Box::new(Expr::NotNull(result))
                 }
-                TK_OR => {
-                    eat_assert!(self, TK_OR);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Or,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_AND => {
-                    eat_assert!(self, TK_AND);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::And,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_EQ => {
-                    eat_assert!(self, TK_EQ);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Equals,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_NE => {
-                    eat_assert!(self, TK_NE);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::NotEquals,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_IS => {
-                    eat_assert!(self, TK_IS);
-
-                    let not = match self.peek_no_eof()?.token_type {
-                        TK_NOT => {
-                            eat_assert!(self, TK_NOT);
-                            true
-                        }
-                        _ => false,
-                    };
-
-                    let op = match self.peek_no_eof()?.token_type {
-                        TK_DISTINCT => {
-                            eat_assert!(self, TK_DISTINCT);
-                            eat_expect!(self, TK_FROM);
-                            if not {
-                                Operator::Is
-                            } else {
-                                Operator::IsNot
-                            }
-                        }
-                        _ => {
-                            if not {
-                                Operator::IsNot
-                            } else {
-                                Operator::Is
-                            }
-                        }
-                    };
-
-                    Box::new(Expr::Binary(result, op, self.parse_expr(pre + 1)?))
-                }
-                TK_BETWEEN => {
-                    eat_assert!(self, TK_BETWEEN);
-                    let start = self.parse_expr(pre)?;
-                    let start_height = self.last_expr_height;
-                    eat_expect!(self, TK_AND);
-                    // Use pre + 1 so that same-precedence operators (like IS NOT NULL)
-                    // bind to the whole BETWEEN expression, not just the end value
-                    let end = self.parse_expr(pre + 1)?;
-                    self.last_expr_height = start_height.max(self.last_expr_height);
-                    Box::new(Expr::Between {
-                        lhs: result,
-                        not,
-                        start,
-                        end,
-                    })
-                }
+                TK_IS => self.parse_is_expr(result, pre)?,
+                TK_BETWEEN => self.parse_between_expr(result, not, pre)?,
                 TK_IN => {
-                    eat_assert!(self, TK_IN);
-                    let tok = self.peek_no_eof()?;
-                    match tok.token_type {
-                        TK_LP => {
-                            eat_assert!(self, TK_LP);
-                            let tok = self.peek_no_eof()?;
-                            match tok.token_type {
-                                TK_SELECT | TK_WITH | TK_VALUES => {
-                                    let select = self.parse_select()?;
-                                    eat_expect!(self, TK_RP);
-                                    // The subquery is compiled separately, so it
-                                    // counts as a leaf for this expression's height.
-                                    self.last_expr_height = 1;
-                                    Box::new(Expr::InSelect {
-                                        lhs: result,
-                                        not,
-                                        rhs: select,
-                                    })
-                                }
-                                _ => {
-                                    let exprs = self.parse_expr_list()?;
-                                    eat_expect!(self, TK_RP);
-                                    // Expressions in the form:
-                                    // lhs IN ()
-                                    // lhs NOT IN ()
-                                    // can be simplified to constants 0 (false) and 1 (true), respectively.
-                                    //
-                                    // todo: should check if lhs has a function. If so, this optimization cannot
-                                    // be done.
-                                    if exprs.is_empty() {
-                                        let name = if not { "1" } else { "0" };
-                                        // Simplified to a constant leaf.
-                                        leaf = true;
-                                        Box::new(Expr::Literal(Literal::Numeric(name.into())))
-                                    } else if exprs.len() == 1 && is_bare_subquery(&exprs[0]) {
-                                        // `x IN ((SELECT ...))` is subquery membership,
-                                        // the same as `x IN (SELECT ...)`: an empty
-                                        // subquery yields 0/1, not NULL. This matches
-                                        // SQLite. A list of two or more values, or a
-                                        // subquery embedded in a larger expression, stays
-                                        // a value list.
-                                        self.last_expr_height = 1;
-                                        Box::new(Expr::InSelect {
-                                            lhs: result,
-                                            not,
-                                            rhs: into_bare_subquery(
-                                                exprs.into_iter().next().expect("one element"),
-                                            ),
-                                        })
-                                    } else {
-                                        Box::new(Expr::InList {
-                                            lhs: result,
-                                            rhs: exprs,
-                                            not,
-                                        })
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            let name = self.parse_fullname(false)?;
-                            let mut exprs = vec![];
-                            if let Some(tok) = self.peek()? {
-                                if tok.token_type == TK_LP {
-                                    eat_assert!(self, TK_LP);
-                                    exprs = self.parse_expr_list()?;
-                                    eat_expect!(self, TK_RP);
-                                }
-                            }
-
-                            Box::new(Expr::InTable {
-                                lhs: result,
-                                not,
-                                rhs: name,
-                                args: exprs,
-                            })
-                        }
-                    }
+                    let (in_expr, in_expr_is_leaf) =
+                        self.with_domain_default_rule_off(|p| p.parse_in_expr(result, not))?;
+                    leaf = in_expr_is_leaf;
+                    in_expr
                 }
-                TK_MATCH | TK_LIKE_KW => {
-                    let tok = eat_assert!(self, TK_MATCH, TK_LIKE_KW);
-                    let op = match tok.token_type {
-                        TK_MATCH => LikeOperator::Match,
-                        TK_LIKE_KW => match_ignore_ascii_case!(match tok.value {
-                            b"LIKE" => LikeOperator::Like,
-                            b"GLOB" => LikeOperator::Glob,
-                            b"REGEXP" => LikeOperator::Regexp,
-                            _ => unreachable!(),
-                        }),
-                        _ => unreachable!(),
-                    };
-
-                    // Use pre + 1 so that same-precedence operators (like IS NOT NULL)
-                    // bind to the whole LIKE expression, not just the pattern
-                    let expr = self.parse_expr(pre + 1)?;
-                    let rhs_height = self.last_expr_height;
-                    let escape = if let Some(tok) = self.peek()? {
-                        if tok.token_type == TK_ESCAPE {
-                            eat_assert!(self, TK_ESCAPE);
-                            let escape = self.parse_expr(pre + 1)?;
-                            self.last_expr_height = rhs_height.max(self.last_expr_height);
-                            Some(escape)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    Box::new(Expr::Like {
-                        lhs: result,
-                        not,
-                        op,
-                        rhs: expr,
-                        escape,
-                    })
-                }
+                TK_MATCH | TK_LIKE_KW => self.parse_like_expr(result, not, pre)?,
                 TK_ISNULL => {
                     eat_assert!(self, TK_ISNULL);
                     Box::new(Expr::IsNull(result))
@@ -2352,135 +2357,7 @@ impl<'a> Parser<'a> {
                     eat_assert!(self, TK_NOTNULL);
                     Box::new(Expr::NotNull(result))
                 }
-                TK_LT => {
-                    eat_assert!(self, TK_LT);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Less,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_GT => {
-                    eat_assert!(self, TK_GT);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Greater,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_LE => {
-                    eat_assert!(self, TK_LE);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::LessEquals,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_GE => {
-                    eat_assert!(self, TK_GE);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::GreaterEquals,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
                 TK_ESCAPE => unreachable!(),
-                TK_BITAND => {
-                    eat_assert!(self, TK_BITAND);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::BitwiseAnd,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_BITOR => {
-                    eat_assert!(self, TK_BITOR);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::BitwiseOr,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_LSHIFT => {
-                    eat_assert!(self, TK_LSHIFT);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::LeftShift,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_RSHIFT => {
-                    eat_assert!(self, TK_RSHIFT);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::RightShift,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_PLUS => {
-                    eat_assert!(self, TK_PLUS);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Add,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_MINUS => {
-                    eat_assert!(self, TK_MINUS);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Subtract,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_STAR => {
-                    eat_assert!(self, TK_STAR);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Multiply,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_SLASH => {
-                    eat_assert!(self, TK_SLASH);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Divide,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_REM => {
-                    eat_assert!(self, TK_REM);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Modulus,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_ARRAY_CONTAINS => {
-                    eat_assert!(self, TK_ARRAY_CONTAINS);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::ArrayContains,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_ARRAY_OVERLAP => {
-                    eat_assert!(self, TK_ARRAY_OVERLAP);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::ArrayOverlap,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
-                TK_CONCAT => {
-                    eat_assert!(self, TK_CONCAT);
-                    Box::new(Expr::Binary(
-                        result,
-                        Operator::Concat,
-                        self.parse_expr(pre + 1)?,
-                    ))
-                }
                 TK_PTR => {
                     let tok = eat_assert!(self, TK_PTR);
                     let op = if tok.value.len() == 2 {
@@ -2493,42 +2370,40 @@ impl<'a> Parser<'a> {
                 }
                 TK_COLLATE => Box::new(Expr::Collate(result, self.parse_collate()?.unwrap())),
                 TK_LBRACKET => {
-                    eat_assert!(self, TK_LBRACKET);
-                    let first = self.parse_expr(0)?;
-                    let first_height = self.last_expr_height;
-                    // Slice syntax: expr[start:end]
-                    if self.peek()?.is_some_and(|t| t.token_type == TK_COLON) {
-                        eat_assert!(self, TK_COLON);
-                        let second = self.parse_expr(0)?;
-                        self.last_expr_height = first_height.max(self.last_expr_height);
-                        eat_expect!(self, TK_RBRACKET);
-                        // Desugar to array_slice(expr, start, end)
-                        Box::new(Expr::FunctionCall {
-                            name: Name::from_bytes(b"array_slice"),
-                            distinctness: None,
-                            args: vec![result, first, second],
-                            order_by: vec![],
-                            within_group: vec![],
-                            filter_over: FunctionTail {
-                                filter_clause: None,
-                                over_clause: None,
-                            },
-                        })
-                    } else {
-                        // Desugar expr[index] into array_element(expr, index)
-                        eat_expect!(self, TK_RBRACKET);
-                        Box::new(Expr::FunctionCall {
-                            name: Name::from_bytes(b"array_element"),
-                            distinctness: None,
-                            args: vec![result, first],
-                            order_by: vec![],
-                            within_group: vec![],
-                            filter_over: FunctionTail {
-                                filter_clause: None,
-                                over_clause: None,
-                            },
-                        })
-                    }
+                    self.with_domain_default_rule_off(|p| p.parse_subscript_expr(result))?
+                }
+                tt @ (TK_OR | TK_AND | TK_EQ | TK_NE | TK_LT | TK_GT | TK_LE | TK_GE
+                | TK_BITAND | TK_BITOR | TK_LSHIFT | TK_RSHIFT | TK_PLUS | TK_MINUS
+                | TK_STAR | TK_SLASH | TK_REM | TK_ARRAY_CONTAINS | TK_ARRAY_OVERLAP
+                | TK_CONCAT) => {
+                    eat_assert!(
+                        self,
+                        TK_OR,
+                        TK_AND,
+                        TK_EQ,
+                        TK_NE,
+                        TK_LT,
+                        TK_GT,
+                        TK_LE,
+                        TK_GE,
+                        TK_BITAND,
+                        TK_BITOR,
+                        TK_LSHIFT,
+                        TK_RSHIFT,
+                        TK_PLUS,
+                        TK_MINUS,
+                        TK_STAR,
+                        TK_SLASH,
+                        TK_REM,
+                        TK_ARRAY_CONTAINS,
+                        TK_ARRAY_OVERLAP,
+                        TK_CONCAT,
+                    );
+                    Box::new(Expr::Binary(
+                        result,
+                        Self::binary_operator(tt),
+                        self.parse_expr(pre + 1)?,
+                    ))
                 }
                 _ => unreachable!(),
             };
@@ -2541,14 +2416,294 @@ impl<'a> Parser<'a> {
                 1 + result_height.max(self.last_expr_height)
             };
             if result_height > MAX_EXPR_DEPTH {
-                return Err(Error::ParseError(format!(
-                    "Expression tree is too large (maximum depth {MAX_EXPR_DEPTH})"
-                )));
+                return Err(expression_tree_too_large_error());
             }
         }
 
         self.last_expr_height = result_height;
         Ok(result)
+    }
+
+    fn with_domain_default_rule_off<R>(&mut self, parse: impl FnOnce(&mut Self) -> R) -> R {
+        let ends_at_not_null = std::mem::replace(&mut self.domain_default_ends_at_not_null, false);
+        let result = parse(self);
+        self.domain_default_ends_at_not_null = ends_at_not_null;
+        result
+    }
+
+    fn peeked_token_is_followed_by(&mut self, token_type: TokenType) -> Result<bool> {
+        debug_assert!(self.peekable);
+        self.peekable = false;
+        let followed =
+            self.try_parse(
+                |p| match p.consume_lexer_without_whitespaces_or_comments() {
+                    None => Ok(false),
+                    Some(tok) => Ok(tok?.token_type == token_type),
+                },
+            );
+        self.peekable = true;
+        followed
+    }
+
+    /// The operator of a binary expression whose operator is a single token
+    /// that needs no further parsing, such as `+` or `OR`.
+    fn binary_operator(token_type: TokenType) -> Operator {
+        match token_type {
+            TK_OR => Operator::Or,
+            TK_AND => Operator::And,
+            TK_EQ => Operator::Equals,
+            TK_NE => Operator::NotEquals,
+            TK_LT => Operator::Less,
+            TK_GT => Operator::Greater,
+            TK_LE => Operator::LessEquals,
+            TK_GE => Operator::GreaterEquals,
+            TK_BITAND => Operator::BitwiseAnd,
+            TK_BITOR => Operator::BitwiseOr,
+            TK_LSHIFT => Operator::LeftShift,
+            TK_RSHIFT => Operator::RightShift,
+            TK_PLUS => Operator::Add,
+            TK_MINUS => Operator::Subtract,
+            TK_STAR => Operator::Multiply,
+            TK_SLASH => Operator::Divide,
+            TK_REM => Operator::Modulus,
+            TK_ARRAY_CONTAINS => Operator::ArrayContains,
+            TK_ARRAY_OVERLAP => Operator::ArrayOverlap,
+            TK_CONCAT => Operator::Concat,
+            _ => unreachable!("{token_type:?} is not a binary operator"),
+        }
+    }
+
+    // The operators below are parsed in functions that are never inlined, so
+    // that `parse_expr_inner`, which recurses once per level of nesting, does
+    // not pay for their stack slots at every level.
+
+    #[inline(never)]
+    fn parse_is_expr(&mut self, lhs: Box<Expr>, pre: u8) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_IS);
+
+        let not = match self.peek_no_eof()?.token_type {
+            TK_NOT => {
+                eat_assert!(self, TK_NOT);
+                true
+            }
+            _ => false,
+        };
+
+        let op = match self.peek_no_eof()?.token_type {
+            TK_DISTINCT => {
+                eat_assert!(self, TK_DISTINCT);
+                eat_expect!(self, TK_FROM);
+                if not {
+                    Operator::Is
+                } else {
+                    Operator::IsNot
+                }
+            }
+            _ => {
+                if not {
+                    Operator::IsNot
+                } else {
+                    Operator::Is
+                }
+            }
+        };
+
+        Ok(Box::new(Expr::Binary(lhs, op, self.parse_expr(pre + 1)?)))
+    }
+
+    #[inline(never)]
+    fn parse_between_expr(&mut self, lhs: Box<Expr>, not: bool, pre: u8) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_BETWEEN);
+        let start = self.parse_expr(pre)?;
+        let start_height = self.last_expr_height;
+        eat_expect!(self, TK_AND);
+        // Use pre + 1 so that same-precedence operators (like IS NOT NULL)
+        // bind to the whole BETWEEN expression, not just the end value
+        let end = self.parse_expr(pre + 1)?;
+        self.last_expr_height = start_height.max(self.last_expr_height);
+        Ok(Box::new(Expr::Between {
+            lhs,
+            not,
+            start,
+            end,
+        }))
+    }
+
+    /// Returns the parsed expression, and whether it is a leaf that replaces
+    /// `lhs` instead of wrapping it.
+    #[inline(never)]
+    fn parse_in_expr(&mut self, lhs: Box<Expr>, not: bool) -> Result<(Box<Expr>, bool)> {
+        eat_assert!(self, TK_IN);
+        let tok = self.peek_no_eof()?;
+        match tok.token_type {
+            TK_LP => {
+                eat_assert!(self, TK_LP);
+                let tok = self.peek_no_eof()?;
+                match tok.token_type {
+                    TK_SELECT | TK_WITH | TK_VALUES => {
+                        let select = self.parse_nested(Self::parse_select)?;
+                        eat_expect!(self, TK_RP);
+                        // The subquery is compiled separately, so it
+                        // counts as a leaf for this expression's height.
+                        self.last_expr_height = 1;
+                        Ok((
+                            Box::new(Expr::InSelect {
+                                lhs,
+                                not,
+                                rhs: Box::new(select),
+                            }),
+                            false,
+                        ))
+                    }
+                    _ => {
+                        let exprs = self.parse_expr_list()?;
+                        eat_expect!(self, TK_RP);
+                        // Expressions in the form:
+                        // lhs IN ()
+                        // lhs NOT IN ()
+                        // can be simplified to constants 0 (false) and 1 (true), respectively.
+                        //
+                        // todo: should check if lhs has a function. If so, this optimization cannot
+                        // be done.
+                        if exprs.is_empty() {
+                            let name = if not { "1" } else { "0" };
+                            // Simplified to a constant leaf.
+                            Ok((Box::new(Expr::Literal(Literal::Numeric(name.into()))), true))
+                        } else if exprs.len() == 1 && is_bare_subquery(&exprs[0]) {
+                            // `x IN ((SELECT ...))` is subquery membership,
+                            // the same as `x IN (SELECT ...)`: an empty
+                            // subquery yields 0/1, not NULL. This matches
+                            // SQLite. A list of two or more values, or a
+                            // subquery embedded in a larger expression, stays
+                            // a value list.
+                            self.last_expr_height = 1;
+                            Ok((
+                                Box::new(Expr::InSelect {
+                                    lhs,
+                                    not,
+                                    rhs: into_bare_subquery(
+                                        *exprs.into_iter().next().expect("one element"),
+                                    ),
+                                }),
+                                false,
+                            ))
+                        } else {
+                            Ok((
+                                Box::new(Expr::InList {
+                                    lhs,
+                                    rhs: exprs,
+                                    not,
+                                }),
+                                false,
+                            ))
+                        }
+                    }
+                }
+            }
+            _ => {
+                let name = self.parse_fullname(false)?;
+                let mut exprs = vec![];
+                if let Some(tok) = self.peek()? {
+                    if tok.token_type == TK_LP {
+                        eat_assert!(self, TK_LP);
+                        exprs = self.parse_expr_list()?;
+                        eat_expect!(self, TK_RP);
+                    }
+                }
+
+                Ok((
+                    Box::new(Expr::InTable {
+                        lhs,
+                        not,
+                        rhs: Box::new(name),
+                        args: exprs,
+                    }),
+                    false,
+                ))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn parse_like_expr(&mut self, lhs: Box<Expr>, not: bool, pre: u8) -> Result<Box<Expr>> {
+        let tok = eat_assert!(self, TK_MATCH, TK_LIKE_KW);
+        let op = match tok.token_type {
+            TK_MATCH => LikeOperator::Match,
+            TK_LIKE_KW => match_ignore_ascii_case!(match tok.value {
+                b"LIKE" => LikeOperator::Like,
+                b"GLOB" => LikeOperator::Glob,
+                b"REGEXP" => LikeOperator::Regexp,
+                _ => unreachable!(),
+            }),
+            _ => unreachable!(),
+        };
+
+        // Use pre + 1 so that same-precedence operators (like IS NOT NULL)
+        // bind to the whole LIKE expression, not just the pattern
+        let expr = self.parse_expr(pre + 1)?;
+        let rhs_height = self.last_expr_height;
+        let escape = if let Some(tok) = self.peek()? {
+            if tok.token_type == TK_ESCAPE {
+                eat_assert!(self, TK_ESCAPE);
+                let escape = self.parse_expr(pre + 1)?;
+                self.last_expr_height = rhs_height.max(self.last_expr_height);
+                Some(escape)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(Box::new(Expr::Like {
+            lhs,
+            not,
+            op,
+            rhs: expr,
+            escape,
+        }))
+    }
+
+    #[inline(never)]
+    fn parse_subscript_expr(&mut self, lhs: Box<Expr>) -> Result<Box<Expr>> {
+        eat_assert!(self, TK_LBRACKET);
+        let first = self.parse_expr(0)?;
+        let first_height = self.last_expr_height;
+        // Slice syntax: expr[start:end]
+        if self.peek()?.is_some_and(|t| t.token_type == TK_COLON) {
+            eat_assert!(self, TK_COLON);
+            let second = self.parse_expr(0)?;
+            self.last_expr_height = first_height.max(self.last_expr_height);
+            eat_expect!(self, TK_RBRACKET);
+            // Desugar to array_slice(expr, start, end)
+            Ok(Box::new(Expr::FunctionCall {
+                name: Name::from_bytes(b"array_slice"),
+                distinctness: None,
+                args: vec![lhs, first, second],
+                order_by: vec![],
+                within_group: vec![],
+                filter_over: FunctionTail {
+                    filter_clause: None,
+                    over_clause: None,
+                },
+                schema_expr: Default::default(),
+            }))
+        } else {
+            // Desugar expr[index] into array_element(expr, index)
+            eat_expect!(self, TK_RBRACKET);
+            Ok(Box::new(Expr::FunctionCall {
+                name: Name::from_bytes(b"array_element"),
+                distinctness: None,
+                args: vec![lhs, first],
+                order_by: vec![],
+                within_group: vec![],
+                filter_over: FunctionTail {
+                    filter_clause: None,
+                    over_clause: None,
+                },
+                schema_expr: Default::default(),
+            }))
+        }
     }
 
     fn parse_collate(&mut self) -> Result<Option<Name>> {
@@ -2605,7 +2760,7 @@ impl<'a> Parser<'a> {
             return Ok(vec![]);
         }
 
-        let mut columns = vec![self.parse_eid()?];
+        let mut columns = list_with_first(self.parse_eid()?);
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
@@ -2650,7 +2805,7 @@ impl<'a> Parser<'a> {
             _ => Materialized::Any,
         };
         eat_expect!(self, TK_LP);
-        let select = self.parse_select()?;
+        let select = self.parse_nested(Self::parse_select)?;
         eat_expect!(self, TK_RP);
         Ok(CommonTableExpr {
             tbl_name: nm,
@@ -2822,7 +2977,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_nm_list(&mut self) -> Result<Vec<Name>> {
-        let mut names = vec![self.parse_nm()?];
+        let mut names = list_with_first(self.parse_nm()?);
 
         loop {
             match self.peek()? {
@@ -2871,138 +3026,122 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses the joins that follow the first table of a FROM clause. This
+    /// function is not inlined, so that its values are not in the frame of
+    /// [Self::parse_from_clause] while the first table is parsed.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in joins. The join operator and the work after the joined table are in
+    /// functions that are not inlined, so that their values are not in this
+    /// frame while a nested query is parsed.
+    #[inline(never)]
     fn parse_joined_tables(&mut self) -> Result<Vec<JoinedSelectTable>> {
         let mut result = vec![];
-        while let Some(tok) = self.peek()? {
-            let op = match tok.token_type {
-                TK_COMMA => {
-                    eat_assert!(self, TK_COMMA);
-                    JoinOperator::Comma
-                }
-                TK_JOIN => {
-                    eat_assert!(self, TK_JOIN);
-                    JoinOperator::TypedJoin(None)
-                }
-                TK_JOIN_KW => {
-                    let jkw = eat_assert!(self, TK_JOIN_KW);
-                    let tok = eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
-
-                    match tok.token_type {
-                        TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
-                            jkw.as_bytes(),
-                            None,
-                            None,
-                        )?)),
-                        _ => {
-                            let name_1 = tok.value;
-                            let tok = eat_expect!(
-                                self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW,
-                            );
-
-                            match tok.token_type {
-                                TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
-                                    jkw.as_bytes(),
-                                    Some(name_1),
-                                    None,
-                                )?)),
-                                _ => {
-                                    let name_2 = tok.value;
-                                    eat_expect!(self, TK_JOIN);
-                                    JoinOperator::TypedJoin(Some(new_join_type(
-                                        jkw.as_bytes(),
-                                        Some(name_1),
-                                        Some(name_2),
-                                    )?))
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => break,
-            };
-
-            let tok = peek_expect!(
-                self,
-                TK_ID,
-                TK_STRING,
-                TK_INDEXED,
-                TK_JOIN_KW,
-                TK_LP,
-                TK_LBRACKET
-            );
-
-            match tok.token_type.fallback_id_if_ok() {
-                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
-                    let name = self.parse_fullname(false)?;
-                    match self.peek()? {
-                        None => {
-                            result.push(JoinedSelectTable {
-                                operator: op,
-                                table: Box::new(SelectTable::Table(name, None, None)),
-                                constraint: None,
-                            });
-                        }
-                        Some(tok) => match tok.token_type {
-                            TK_LP => {
-                                eat_assert!(self, TK_LP);
-                                let exprs = self.parse_expr_list()?;
-                                eat_expect!(self, TK_RP);
-                                let alias = self.parse_as()?;
-                                let on_using = self.parse_on_using()?;
-                                result.push(JoinedSelectTable {
-                                    operator: op,
-                                    table: Box::new(SelectTable::TableCall(name, exprs, alias)),
-                                    constraint: on_using,
-                                });
-                            }
-                            _ => {
-                                let alias = self.parse_as()?;
-                                let indexed = self.parse_indexed()?;
-                                let on_using = self.parse_on_using()?;
-                                result.push(JoinedSelectTable {
-                                    operator: op,
-                                    table: Box::new(SelectTable::Table(name, alias, indexed)),
-                                    constraint: on_using,
-                                });
-                            }
-                        },
-                    }
-                }
-                TK_LP => {
-                    eat_assert!(self, TK_LP);
-                    match self.peek_no_eof()?.token_type {
-                        TK_SELECT | TK_WITH | TK_VALUES => {
-                            let select = self.parse_select()?;
-                            eat_expect!(self, TK_RP);
-                            let alias = self.parse_as()?;
-                            let on_using = self.parse_on_using()?;
-                            result.push(JoinedSelectTable {
-                                operator: op,
-                                table: Box::new(SelectTable::Select(select, alias)),
-                                constraint: on_using,
-                            });
-                        }
-                        _ => {
-                            let fr = self.parse_from_clause()?;
-                            eat_expect!(self, TK_RP);
-                            let alias = self.parse_as()?;
-                            let on_using = self.parse_on_using()?;
-                            result.push(JoinedSelectTable {
-                                operator: op,
-                                table: Box::new(SelectTable::Sub(fr, alias)),
-                                constraint: on_using,
-                            });
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
+        while let Some(operator) = self.parse_join_operator()? {
+            let table = self.parse_select_table();
+            self.push_joined_table(&mut result, operator, table)?;
         }
 
         Ok(result)
     }
 
+    /// Parses the operator of the next join of a FROM clause. Returns None if
+    /// the next token does not start a join.
+    #[inline(never)]
+    fn parse_join_operator(&mut self) -> Result<Option<JoinOperator>> {
+        let Some(tok) = self.peek()? else {
+            return Ok(None);
+        };
+        let op = match tok.token_type {
+            TK_COMMA => {
+                eat_assert!(self, TK_COMMA);
+                JoinOperator::Comma
+            }
+            TK_JOIN => {
+                eat_assert!(self, TK_JOIN);
+                JoinOperator::TypedJoin(None)
+            }
+            TK_JOIN_KW => {
+                let jkw = eat_assert!(self, TK_JOIN_KW);
+                let tok = eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+
+                match tok.token_type {
+                    TK_JOIN => {
+                        JoinOperator::TypedJoin(Some(new_join_type(jkw.as_bytes(), None, None)?))
+                    }
+                    _ => {
+                        let name_1 = tok.value;
+                        let tok =
+                            eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+
+                        match tok.token_type {
+                            TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
+                                jkw.as_bytes(),
+                                Some(name_1),
+                                None,
+                            )?)),
+                            _ => {
+                                let name_2 = tok.value;
+                                eat_expect!(self, TK_JOIN);
+                                JoinOperator::TypedJoin(Some(new_join_type(
+                                    jkw.as_bytes(),
+                                    Some(name_1),
+                                    Some(name_2),
+                                )?))
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(op))
+    }
+
+    /// Parses the constraint of a joined table, and adds the join to `joins`.
+    #[inline(never)]
+    fn push_joined_table(
+        &mut self,
+        joins: &mut Vec<JoinedSelectTable>,
+        operator: JoinOperator,
+        table: Result<Box<SelectTable>>,
+    ) -> Result<()> {
+        let table = table?;
+        let constraint = self.parse_on_using()?;
+        joins.push(JoinedSelectTable {
+            operator,
+            table,
+            constraint,
+        });
+        Ok(())
+    }
+
+    /// Parses a FROM clause: the first table or subquery, and the joins that
+    /// follow it.
     fn parse_from_clause(&mut self) -> Result<FromClause> {
+        let select = self.parse_select_table();
+        self.finish_from_clause(select)
+    }
+
+    /// Makes a FROM clause from the result of the parsing of its first table.
+    /// Then parses the joins that follow it. This function is not inlined, so
+    /// that its values are not in the frame of [Self::parse_from_clause] while
+    /// a nested query is parsed.
+    #[inline(never)]
+    fn finish_from_clause(&mut self, select: Result<Box<SelectTable>>) -> Result<FromClause> {
+        let select = select?;
+        let joins = self.parse_joined_tables()?;
+        Ok(FromClause { select, joins })
+    }
+
+    /// Parses one table or subquery of a FROM clause, without the join
+    /// constraint that follows it.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in FROM clauses. The tables are made in functions that are not inlined,
+    /// so that the large [SelectTable] values are not in this frame while a
+    /// nested query is parsed.
+    fn parse_select_table(&mut self) -> Result<Box<SelectTable>> {
         let tok = peek_expect!(
             self,
             TK_ID,
@@ -3010,59 +3149,25 @@ impl<'a> Parser<'a> {
             TK_INDEXED,
             TK_JOIN_KW,
             TK_LP,
-            TK_LBRACKET
+            TK_LBRACKET,
+            TK_LATERAL
         );
 
+        // The results of the nested parsers go to the functions that make the
+        // tables before they are unwrapped, so that this frame holds one copy.
         match tok.token_type.fallback_id_if_ok() {
-            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
-                let name = self.parse_fullname(false)?;
-                match self.peek()? {
-                    None => Ok(FromClause {
-                        select: Box::new(SelectTable::Table(name, None, None)),
-                        joins: vec![],
-                    }),
-                    Some(tok) => match tok.token_type {
-                        TK_LP => {
-                            eat_assert!(self, TK_LP);
-                            let exprs = self.parse_expr_list()?;
-                            eat_expect!(self, TK_RP);
-                            let alias = self.parse_as()?;
-                            Ok(FromClause {
-                                select: Box::new(SelectTable::TableCall(name, exprs, alias)),
-                                joins: self.parse_joined_tables()?,
-                            })
-                        }
-                        _ => {
-                            let alias = self.parse_as()?;
-                            let indexed = self.parse_indexed()?;
-                            Ok(FromClause {
-                                select: Box::new(SelectTable::Table(name, alias, indexed)),
-                                joins: self.parse_joined_tables()?,
-                            })
-                        }
-                    },
-                }
-            }
+            TK_LATERAL => self.parse_lateral_subquery_table(),
+            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => self.parse_named_table(),
             TK_LP => {
                 eat_assert!(self, TK_LP);
                 match self.peek_no_eof()?.token_type {
                     TK_SELECT | TK_WITH | TK_VALUES => {
-                        let select = self.parse_select()?;
-                        eat_expect!(self, TK_RP);
-                        let alias = self.parse_as()?;
-                        Ok(FromClause {
-                            select: Box::new(SelectTable::Select(select, alias)),
-                            joins: self.parse_joined_tables()?,
-                        })
+                        let select = self.parse_nested(Self::parse_boxed_select);
+                        self.finish_subquery_table(select, 1, false)
                     }
                     _ => {
-                        let fr = self.parse_from_clause()?;
-                        eat_expect!(self, TK_RP);
-                        let alias = self.parse_as()?;
-                        Ok(FromClause {
-                            select: Box::new(SelectTable::Sub(fr, alias)),
-                            joins: self.parse_joined_tables()?,
-                        })
+                        let from_clause = self.parse_nested(Self::parse_from_clause);
+                        self.finish_join_group_table(from_clause)
                     }
                 }
             }
@@ -3070,16 +3175,128 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_from_clause_opt(&mut self) -> Result<Option<FromClause>> {
+    /// Parses a LATERAL subquery of a FROM clause, with its alias.
+    #[inline(never)]
+    fn parse_lateral_subquery_table(&mut self) -> Result<Box<SelectTable>> {
+        eat_assert!(self, TK_LATERAL);
+        eat_assert!(self, TK_LP);
+        let mut open_parentheses = 1;
+        while self.peek_no_eof()?.token_type == TK_LP {
+            eat_assert!(self, TK_LP);
+            open_parentheses += 1;
+        }
+        let select = self.parse_nested(Self::parse_boxed_select);
+        self.finish_subquery_table(select, open_parentheses, true)
+    }
+
+    /// Parses a table or a table-valued function of a FROM clause, by name.
+    #[inline(never)]
+    fn parse_named_table(&mut self) -> Result<Box<SelectTable>> {
+        let name = self.parse_fullname(false)?;
         match self.peek()? {
-            None => return Ok(None),
+            None => Ok(Box::new(SelectTable::Table(name, None, None))),
+            Some(tok) => match tok.token_type {
+                TK_LP => {
+                    eat_assert!(self, TK_LP);
+                    let exprs = self.parse_expr_list()?;
+                    eat_expect!(self, TK_RP);
+                    let alias = self.parse_as()?;
+                    Ok(Box::new(SelectTable::TableCall(name, exprs, alias)))
+                }
+                _ => {
+                    let alias = self.parse_as()?;
+                    let indexed = self.parse_indexed()?;
+                    Ok(Box::new(SelectTable::Table(name, alias, indexed)))
+                }
+            },
+        }
+    }
+
+    /// Makes the table of a subquery in a FROM clause from the result of the
+    /// parsing of its query. Then parses the `closing_parentheses` closing
+    /// parentheses and the alias that follow the query. This function is not
+    /// inlined, so that its values are not in the frame of
+    /// [Self::parse_select_table] while a nested query is parsed.
+    #[inline(never)]
+    fn finish_subquery_table(
+        &mut self,
+        select: Result<Box<Select>>,
+        closing_parentheses: usize,
+        lateral: bool,
+    ) -> Result<Box<SelectTable>> {
+        let select = *select?;
+        for _ in 0..closing_parentheses {
+            eat_expect!(self, TK_RP);
+        }
+        let alias = self.parse_as()?;
+        Ok(Box::new(SelectTable::Select {
+            select,
+            alias,
+            lateral,
+        }))
+    }
+
+    /// Makes the table of a parenthesized join group in a FROM clause from the
+    /// result of the parsing of the group. Then parses the closing parenthesis
+    /// and the alias that follow the group. This function is not inlined, so
+    /// that its values are not in the frame of [Self::parse_select_table]
+    /// while a nested query is parsed.
+    #[inline(never)]
+    fn finish_join_group_table(
+        &mut self,
+        from_clause: Result<FromClause>,
+    ) -> Result<Box<SelectTable>> {
+        let from_clause = from_clause?;
+        eat_expect!(self, TK_RP);
+        let alias = self.parse_as()?;
+        Ok(Box::new(SelectTable::Sub(from_clause, alias)))
+    }
+
+    /// Parses a query or a parenthesized FROM term that is nested in another
+    /// one, bounding the nesting depth by [`MAX_QUERY_DEPTH`].
+    fn parse_nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.query_nesting_depth as usize >= MAX_QUERY_DEPTH {
+            return Err(query_nested_too_deeply_error());
+        }
+        self.query_nesting_depth += 1;
+        let result = parse(self);
+        self.query_nesting_depth -= 1;
+        result
+    }
+
+    /// Parses a FROM clause if the next token is FROM.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in FROM clauses. The keyword check and the work after the first table
+    /// are in functions that are not inlined, so that their values are not in
+    /// this frame while a nested query is parsed.
+    fn parse_from_clause_opt(&mut self) -> Result<Option<FromClause>> {
+        if !self.eat_from_keyword()? {
+            return Ok(None);
+        }
+        let select = self.parse_select_table();
+        self.finish_from_clause_opt(select)
+    }
+
+    /// Eats the FROM keyword if it is the next token. Returns whether it did.
+    #[inline(never)]
+    fn eat_from_keyword(&mut self) -> Result<bool> {
+        match self.peek()? {
             Some(tok) if tok.token_type == TK_FROM => {
                 eat_assert!(self, TK_FROM);
+                Ok(true)
             }
-            _ => return Ok(None),
+            _ => Ok(false),
         }
+    }
 
-        Ok(Some(self.parse_from_clause()?))
+    /// Like [Self::finish_from_clause], for a FROM clause that is optional.
+    #[inline(never)]
+    fn finish_from_clause_opt(
+        &mut self,
+        select: Result<Box<SelectTable>>,
+    ) -> Result<Option<FromClause>> {
+        self.finish_from_clause(select).map(Some)
     }
 
     fn parse_select_column(&mut self) -> Result<ResultColumn> {
@@ -3130,7 +3347,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_columns(&mut self) -> Result<Vec<ResultColumn>> {
-        let mut result = vec![self.parse_select_column()?];
+        let mut result = list_with_first(self.parse_select_column()?);
 
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
@@ -3150,7 +3367,7 @@ impl<'a> Parser<'a> {
         let first = self.parse_expr(0)?;
         // Tallest element, reported via `last_expr_height` for the caller.
         let mut max_h = self.last_expr_height;
-        let mut result = vec![first];
+        let mut result = list_with_first(first);
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
                 eat_assert!(self, TK_COMMA);
@@ -3166,56 +3383,108 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
 
+    /// Parses one SELECT or VALUES term of a query.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in FROM clauses. The work after the FROM clause, and the parsing of
+    /// VALUES, are in functions that are not inlined, so that their values are
+    /// not in this frame while a nested query is parsed.
     fn parse_one_select(&mut self) -> Result<OneSelect> {
         let tok = eat_expect!(self, TK_SELECT, TK_VALUES);
         match tok.token_type {
             TK_SELECT => {
-                let distinct = self.parse_distinct()?;
-                let collist = self.parse_select_columns()?;
-                let from = self.parse_from_clause_opt()?;
-                let where_clause = self.parse_where()?;
-                let group_by = self.parse_group_by()?;
-                let window_clause = self.parse_window_clause()?;
-                Ok(OneSelect::Select {
-                    distinctness: distinct,
-                    columns: collist,
-                    from,
-                    where_clause,
-                    group_by,
-                    window_clause,
-                })
+                let (distinct, collist) = self.parse_select_head()?;
+                let from = self.parse_from_clause_opt();
+                self.finish_one_select(distinct, collist, from)
             }
-            TK_VALUES => {
-                eat_expect!(self, TK_LP);
-                let mut values = vec![self.parse_nexpr_list()?];
-                eat_expect!(self, TK_RP);
-
-                while let Some(tok) = self.peek()? {
-                    if tok.token_type == TK_COMMA {
-                        eat_assert!(self, TK_COMMA);
-                    } else {
-                        break;
-                    }
-
-                    eat_expect!(self, TK_LP);
-                    values.push(self.parse_nexpr_list()?);
-                    if values.last().unwrap().len() != values[0].len() {
-                        return Err(Error::Custom(
-                            "all VALUES must have the same number of terms".to_owned(),
-                        ));
-                    }
-
-                    eat_expect!(self, TK_RP);
-                }
-
-                Ok(OneSelect::Values(values))
-            }
+            TK_VALUES => self.parse_values(),
             _ => unreachable!(),
         }
     }
 
-    fn parse_select_body(&mut self) -> Result<SelectBody> {
-        let select = self.parse_one_select()?;
+    /// Parses the DISTINCT clause and the result columns of a SELECT term.
+    /// This function is not inlined, so that its values are not in the frame
+    /// of [Self::parse_one_select] while a nested query is parsed.
+    #[inline(never)]
+    fn parse_select_head(&mut self) -> Result<(Option<SelectDistinctness>, Vec<ResultColumn>)> {
+        let distinct = self.parse_select_distinct()?;
+        let collist = self.parse_select_columns()?;
+        Ok((distinct, collist))
+    }
+
+    /// Parses the clauses of a SELECT term that follow its FROM clause, and
+    /// makes the term.
+    #[inline(never)]
+    fn finish_one_select(
+        &mut self,
+        distinctness: Option<SelectDistinctness>,
+        columns: Vec<ResultColumn>,
+        from: Result<Option<FromClause>>,
+    ) -> Result<OneSelect> {
+        let from = from?;
+        let where_clause = self.parse_where()?;
+        let group_by = self.parse_group_by()?;
+        let window_clause = self.parse_window_clause()?;
+        Ok(OneSelect::Select {
+            distinctness,
+            columns,
+            from,
+            where_clause,
+            group_by,
+            window_clause,
+        })
+    }
+
+    /// Parses the rows of a VALUES term, after the VALUES keyword.
+    #[inline(never)]
+    fn parse_values(&mut self) -> Result<OneSelect> {
+        eat_expect!(self, TK_LP);
+        let mut values = list_with_first(self.parse_nexpr_list()?);
+        eat_expect!(self, TK_RP);
+
+        while let Some(tok) = self.peek()? {
+            if tok.token_type == TK_COMMA {
+                eat_assert!(self, TK_COMMA);
+            } else {
+                break;
+            }
+
+            eat_expect!(self, TK_LP);
+            values.push(self.parse_nexpr_list()?);
+            if values.last().unwrap().len() != values[0].len() {
+                return Err(Error::Custom(
+                    "all VALUES must have the same number of terms".to_owned(),
+                ));
+            }
+
+            eat_expect!(self, TK_RP);
+        }
+
+        Ok(OneSelect::Values(values))
+    }
+
+    fn parse_select_distinct(&mut self) -> Result<Option<SelectDistinctness>> {
+        match self.parse_distinct()? {
+            None => Ok(None),
+            Some(Distinctness::All) => Ok(Some(SelectDistinctness::All)),
+            Some(Distinctness::Distinct) => {
+                if !matches!(self.peek()?, Some(tok) if tok.token_type == TK_ON) {
+                    return Ok(Some(SelectDistinctness::Distinct));
+                }
+                eat_assert!(self, TK_ON);
+                eat_expect!(self, TK_LP);
+                let exprs = self.parse_nexpr_list()?;
+                eat_expect!(self, TK_RP);
+                Ok(Some(SelectDistinctness::DistinctOn(exprs)))
+            }
+        }
+    }
+
+    /// Parses the compound terms that follow the first term of a query. This
+    /// function is not inlined, so that its values are not in the frame of
+    /// [Self::parse_select_without_cte] while the first term is parsed.
+    #[inline(never)]
+    fn parse_compound_selects(&mut self) -> Result<Vec<CompoundSelect>> {
         let mut compounds = vec![];
         while let Some(tok) = self.peek()? {
             let op = match tok.token_type {
@@ -3239,13 +3508,19 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
 
+            // The first term and the terms in `compounds`, plus the one to parse.
+            // SQLite does not count a compound whose last term is VALUES. Turso
+            // counts it, because the code generator recurses for its terms too.
+            if compounds.len() + 2 > MAX_COMPOUND_SELECT {
+                return Err(too_many_compound_terms_error());
+            }
             compounds.push(CompoundSelect {
                 operator: op,
                 select: self.parse_one_select()?,
             });
         }
 
-        Ok(SelectBody { select, compounds })
+        Ok(compounds)
     }
 
     fn parse_sorted_column(&mut self) -> Result<SortedColumn> {
@@ -3273,7 +3548,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sort_list(&mut self) -> Result<Vec<SortedColumn>> {
-        let mut columns = vec![self.parse_sorted_column()?];
+        let mut columns = list_with_first(self.parse_sorted_column()?);
         // Tallest sort expression, reported via `last_expr_height` so callers that
         // fold these clauses into their own height (function calls) see them.
         let mut max_h = self.last_expr_height;
@@ -3347,8 +3622,38 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// Parses a query after its WITH clause.
+    ///
+    /// This function is on the stack one time for each level of nested
+    /// queries. The work after the first term is in
+    /// [Self::finish_select], which is not inlined, so that its values are not
+    /// in this frame while a nested query is parsed.
     fn parse_select_without_cte(&mut self, with: Option<With>) -> Result<Select> {
-        let body = self.parse_select_body()?;
+        self.parse_query_terms(with, Self::finish_select)
+    }
+
+    /// Parses the first term of a query, then calls `finish` to parse the rest
+    /// and make the query. [Self::parse_select_without_cte] and
+    /// [Self::parse_boxed_select] differ only in `finish`.
+    fn parse_query_terms<T>(
+        &mut self,
+        with: Option<With>,
+        finish: fn(&mut Self, Option<With>, Result<OneSelect>) -> Result<T>,
+    ) -> Result<T> {
+        // The first term goes to finish before it is unwrapped, so that this
+        // frame holds one copy of it.
+        let first = self.parse_one_select();
+        finish(self, with, first)
+    }
+
+    /// Makes a query from the result of the parsing of its first term. Then
+    /// parses the compound terms, and the ORDER BY and LIMIT clauses that
+    /// follow the first term.
+    #[inline(never)]
+    fn finish_select(&mut self, with: Option<With>, first: Result<OneSelect>) -> Result<Select> {
+        let select = first?;
+        let compounds = self.parse_compound_selects()?;
+        let body = SelectBody { select, compounds };
         let order_by = self.parse_order_by()?;
         let limit = self.parse_limit()?;
         if !order_by.is_empty() || limit.is_some() {
@@ -3388,6 +3693,24 @@ impl<'a> Parser<'a> {
     fn parse_select(&mut self) -> Result<Select> {
         let with = self.parse_with()?;
         self.parse_select_without_cte(with)
+    }
+
+    /// Parses the query of a FROM subquery into a Box. This function is on the
+    /// stack one time for each level of nested queries. The Box is made in
+    /// [Self::finish_boxed_select], which is not inlined, so that the
+    /// [Select] is not in this frame while a nested query is parsed.
+    fn parse_boxed_select(&mut self) -> Result<Box<Select>> {
+        let with = self.parse_with()?;
+        self.parse_query_terms(with, Self::finish_boxed_select)
+    }
+
+    #[inline(never)]
+    fn finish_boxed_select(
+        &mut self,
+        with: Option<With>,
+        first: Result<OneSelect>,
+    ) -> Result<Box<Select>> {
+        self.finish_select(with, first).map(Box::new)
     }
 
     fn parse_primary_table_constraint(&mut self) -> Result<TableConstraint> {
@@ -3560,6 +3883,8 @@ impl<'a> Parser<'a> {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
                     eat_assert!(self, TK_COMMA);
+                    // Only the first option may be missing; a comma always needs an option after it.
+                    peek_expect!(self, TK_WITHOUT, TK_ID);
                     self.parse_table_option(&mut result)?;
                 }
                 _ => break,
@@ -3575,7 +3900,7 @@ impl<'a> Parser<'a> {
         match tok.token_type {
             TK_AS => Ok(CreateTableBody::AsSelect(self.parse_select()?)),
             TK_LP => {
-                let mut columns = vec![self.parse_column_definition(false)?];
+                let mut columns = list_with_first(self.parse_column_definition(false)?);
                 let mut generated_count = 0;
                 let mut has_primary_key = false;
                 for cs in &columns[0].constraints {
@@ -3669,7 +3994,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.parse_if_not_exists()?;
         let tbl_name = self.parse_fullname(false)?;
         if temporary {
-            if let Some(ref db_name) = tbl_name.db_name {
+            if let Some(ref db_name) = tbl_name.namespace {
                 if !db_name.as_str().eq_ignore_ascii_case("TEMP") {
                     return Err(Error::Custom(
                         "temporary table name must be unqualified".to_owned(),
@@ -3746,6 +4071,16 @@ impl<'a> Parser<'a> {
             }
             TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
                 Ok(Box::new(Expr::Name(self.parse_nm()?)))
+            }
+            // SQLite's pragma value grammar does not accept NULL
+            TK_NULL => {
+                let offset = self.offset();
+                let token = self.peek_no_eof()?;
+                Err(unexpected_token_error(
+                    token,
+                    offset,
+                    &[TK_ID, TK_STRING, TK_INTEGER, TK_FLOAT],
+                ))
             }
             tt if tt
                 .as_str()
@@ -4299,8 +4634,59 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses `ALTER TYPE name ADD VALUE ...` or `ALTER TYPE name RENAME VALUE
+    /// ...`, after ALTER.
+    fn parse_alter_type(&mut self) -> Result<Stmt> {
+        eat_assert!(self, TK_TYPE);
+        let name_tok = eat_expect!(self, TK_ID);
+        let type_name = from_bytes(name_tok.as_bytes());
+        let tok = eat_expect!(self, TK_ADD, TK_RENAME);
+        let value = eat_expect!(self, TK_ID);
+        if !from_bytes_as_str(value.as_bytes()).eq_ignore_ascii_case("VALUE") {
+            return Err(Error::ParseError("expected VALUE".to_owned()));
+        }
+        let label = |parser: &mut Self| -> Result<String> {
+            let tok = eat_expect!(parser, TK_STRING);
+            Ok(Name::from_bytes(tok.as_bytes()).as_str().to_owned())
+        };
+        let body = match tok.token_type {
+            TK_ADD => {
+                let if_not_exists = self.parse_if_not_exists()?;
+                let new_label = label(self)?;
+                let position = match self.peek()? {
+                    Some(tok) if tok.token_type == TK_BEFORE => {
+                        eat_assert!(self, TK_BEFORE);
+                        Some(EnumPosition::Before(label(self)?))
+                    }
+                    Some(tok) if tok.token_type == TK_AFTER => {
+                        eat_assert!(self, TK_AFTER);
+                        Some(EnumPosition::After(label(self)?))
+                    }
+                    _ => None,
+                };
+                AlterTypeBody::AddValue {
+                    label: new_label,
+                    if_not_exists,
+                    position,
+                }
+            }
+            _ => {
+                let from = label(self)?;
+                eat_expect!(self, TK_TO);
+                AlterTypeBody::RenameValue {
+                    from,
+                    to: label(self)?,
+                }
+            }
+        };
+        Ok(Stmt::AlterType { type_name, body })
+    }
+
     fn parse_alter(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_ALTER);
+        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_TYPE) {
+            return self.parse_alter_type();
+        }
         eat_expect!(self, TK_TABLE);
         let tbl_name = self.parse_fullname(false)?;
         let tok = eat_expect!(self, TK_ADD, TK_DROP, TK_RENAME, TK_ALTER);
@@ -4502,6 +4888,7 @@ impl<'a> Parser<'a> {
                                 filter_clause: None,
                                 over_clause: None,
                             },
+                            schema_expr: Default::default(),
                         }),
                     })
                 } else {
@@ -4516,7 +4903,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_list(&mut self) -> Result<Vec<Set>> {
-        let mut results = vec![self.parse_set()?];
+        let mut results = list_with_first(self.parse_set()?);
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
@@ -4792,6 +5179,7 @@ impl<'a> Parser<'a> {
             indexed,
             where_clause,
             returning,
+            truncate: false,
         })
     }
 
@@ -4811,8 +5199,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse `CREATE TYPE [IF NOT EXISTS] name AS STRUCT(...) | UNION(...)`
-    /// or `CREATE TYPE [IF NOT EXISTS] name[(param, ...)] BASE base_type ...`
+    /// Parse `CREATE TYPE [IF NOT EXISTS] name AS STRUCT(...) | UNION(...) | ENUM(...)`
     fn parse_create_type(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_TYPE);
         let if_not_exists = self.parse_if_not_exists()?;
@@ -4834,12 +5221,20 @@ impl<'a> Parser<'a> {
                         let kw = from_bytes_as_str(t.as_bytes());
                         let is_struct = kw.eq_ignore_ascii_case("STRUCT");
                         let is_union = kw.eq_ignore_ascii_case("UNION");
-                        if !is_struct && !is_union {
+                        let is_enum = kw.eq_ignore_ascii_case("ENUM");
+                        if !is_struct && !is_union && !is_enum {
                             return Err(Error::ParseError(format!(
-                                "expected STRUCT or UNION after AS, got {kw}"
+                                "expected STRUCT, UNION or ENUM after AS, got {kw}"
                             )));
                         }
                         eat_assert!(self, TK_ID);
+                        if is_enum {
+                            return Ok(Stmt::CreateType {
+                                if_not_exists,
+                                type_name,
+                                body: self.parse_enum_body()?,
+                            });
+                        }
                         let fields = self.parse_type_field_list()?;
                         let body = if is_struct {
                             CreateTypeBody::Struct(fields)
@@ -4854,184 +5249,16 @@ impl<'a> Parser<'a> {
                     }
                     _ => {
                         return Err(Error::ParseError(
-                            "expected STRUCT or UNION after AS".to_owned(),
+                            "expected STRUCT, UNION or ENUM after AS".to_owned(),
                         ))
                     }
                 }
             }
         }
 
-        // Parse optional parameter list: (name [type], name [type], ...)
-        let mut params = Vec::new();
-        if let Some(tok) = self.peek()? {
-            if tok.token_type == TK_LP {
-                eat_assert!(self, TK_LP);
-                loop {
-                    let param_tok = self.eat()?;
-                    let param_name = match param_tok {
-                        Some(t) if t.token_type == TK_ID => from_bytes(t.as_bytes()),
-                        _ => return Err(Error::ParseError("expected parameter name".to_owned())),
-                    };
-                    // Check for optional type annotation (next token is ID, not comma/RP)
-                    let param_ty = match self.peek()? {
-                        Some(t) if t.token_type == TK_ID => {
-                            let ty_tok = self.eat()?;
-                            Some(from_bytes(ty_tok.unwrap().as_bytes()).to_lowercase())
-                        }
-                        _ => None,
-                    };
-                    params.push(TypeParam {
-                        name: param_name,
-                        ty: param_ty,
-                    });
-                    match self.peek()? {
-                        Some(tok) if tok.token_type == TK_COMMA => {
-                            eat_assert!(self, TK_COMMA);
-                        }
-                        _ => break,
-                    }
-                }
-                eat_expect!(self, TK_RP);
-            }
-        }
-
-        // Parse BASE keyword + base type
-        let base_tok = self.eat()?;
-        match base_tok {
-            Some(tok) if tok.token_type == TK_ID => {
-                let kw = from_bytes_as_str(tok.as_bytes());
-                if !kw.eq_ignore_ascii_case("BASE") {
-                    return Err(Error::ParseError(format!("expected BASE, got {kw}")));
-                }
-            }
-            _ => return Err(Error::ParseError("expected BASE keyword".to_owned())),
-        }
-
-        let base_type_tok = self.eat()?;
-        let base = match base_type_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()).to_lowercase(),
-            _ => return Err(Error::ParseError("expected base type name".to_owned())),
-        };
-
-        // Validate base type
-        match base.as_str() {
-            "text" | "integer" | "real" | "blob" => {}
-            _ => {
-                return Err(Error::ParseError(format!(
-                    "invalid base type '{base}', must be one of: text, integer, real, blob"
-                )));
-            }
-        }
-
-        let mut encode = None;
-        let mut decode = None;
-        let mut default = None;
-        let mut operators = Vec::new();
-
-        // Parse optional clauses: ENCODE, DECODE, OPERATOR
-        loop {
-            match self.peek()? {
-                Some(tok) if tok.token_type == TK_ID => {
-                    let kw = from_bytes_as_str(tok.as_bytes()).to_ascii_uppercase();
-                    match kw.as_str() {
-                        "ENCODE" => {
-                            eat_assert!(self, TK_ID);
-                            let expr = self.parse_expr(0)?;
-                            encode = Some(expr);
-                        }
-                        "DECODE" => {
-                            eat_assert!(self, TK_ID);
-                            let expr = self.parse_expr(0)?;
-                            decode = Some(expr);
-                        }
-                        "OPERATOR" => {
-                            eat_assert!(self, TK_ID);
-                            // Parse operator symbol as a string literal: '+'
-                            let op_tok = eat_expect!(self, TK_STRING);
-                            let op_raw = from_bytes(op_tok.as_bytes());
-                            // Strip quotes from string literal
-                            let op = op_raw
-                                .strip_prefix('\'')
-                                .and_then(|s| s.strip_suffix('\''))
-                                .unwrap_or(&op_raw)
-                                .to_owned();
-                            // Three syntaxes:
-                            // 1. OPERATOR 'op' func_name          (named)
-                            // 2. OPERATOR 'op' (type) -> func_name (old named)
-                            // 3. OPERATOR 'op'                     (naked: use base type)
-                            let func_name = if matches!(self.peek()?, Some(t) if t.token_type == TK_LP)
-                            {
-                                // Old syntax: skip (type) ->
-                                eat_assert!(self, TK_LP);
-                                self.eat()?; // consume type name
-                                eat_expect!(self, TK_RP);
-                                eat_expect!(self, TK_PTR);
-                                let func_tok = self.eat()?;
-                                match func_tok {
-                                    Some(t) if t.token_type == TK_ID => {
-                                        Some(from_bytes(t.as_bytes()))
-                                    }
-                                    _ => {
-                                        return Err(Error::ParseError(
-                                            "expected function name in OPERATOR clause".to_owned(),
-                                        ))
-                                    }
-                                }
-                            } else if matches!(self.peek()?, Some(t) if t.token_type == TK_ID) {
-                                // Check if the next ID is a clause keyword (not a function name)
-                                let next_kw = from_bytes_as_str(self.peek()?.unwrap().as_bytes())
-                                    .to_ascii_uppercase();
-                                match next_kw.as_str() {
-                                    "ENCODE" | "DECODE" | "OPERATOR" | "DEFAULT" => {
-                                        // Naked operator: no function name
-                                        None
-                                    }
-                                    _ => {
-                                        // Named operator: consume function name
-                                        let func_tok = self.eat()?;
-                                        match func_tok {
-                                            Some(t) if t.token_type == TK_ID => {
-                                                Some(from_bytes(t.as_bytes()))
-                                            }
-                                            _ => {
-                                                return Err(Error::ParseError(
-                                                    "expected function name in OPERATOR clause"
-                                                        .to_owned(),
-                                                ))
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                // End of statement or semicolon: naked operator
-                                None
-                            };
-                            operators.push(TypeOperator { op, func_name });
-                        }
-                        _ => break,
-                    }
-                }
-                Some(tok) if tok.token_type == TK_DEFAULT => {
-                    eat_assert!(self, TK_DEFAULT);
-                    let expr = self.parse_expr(0)?;
-                    default = Some(expr);
-                }
-                _ => break,
-            }
-        }
-
-        Ok(Stmt::CreateType {
-            if_not_exists,
-            type_name,
-            body: CreateTypeBody::CustomType {
-                params,
-                base,
-                encode,
-                decode,
-                operators,
-                default,
-            },
-        })
+        Err(Error::ParseError(
+            "expected AS STRUCT, UNION or ENUM after the type name".to_owned(),
+        ))
     }
 
     /// Parse `CREATE DOMAIN [IF NOT EXISTS] name AS base_type
@@ -5076,8 +5303,10 @@ impl<'a> Parser<'a> {
                             "multiple DEFAULT clauses in domain definition".to_owned(),
                         ));
                     }
-                    let expr = self.parse_expr(0)?;
-                    default = Some(expr);
+                    self.domain_default_ends_at_not_null = true;
+                    let expr = self.parse_expr(0);
+                    self.domain_default_ends_at_not_null = false;
+                    default = Some(expr?);
                     has_default = true;
                 }
                 Some(tok) if tok.token_type == TK_NOT => {
@@ -5166,7 +5395,7 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek()?, Some(t) if t.token_type == TK_WITH) {
                                 eat_assert!(self, TK_WITH);
                             }
-                            start = Some(self.parse_sequence_i64()?);
+                            start = Some(self.parse_signed_i64()?);
                         }
                         "INCREMENT" => {
                             eat_assert!(self, TK_ID);
@@ -5174,15 +5403,15 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek()?, Some(t) if t.token_type == TK_BY) {
                                 eat_assert!(self, TK_BY);
                             }
-                            increment = Some(self.parse_sequence_i64()?);
+                            increment = Some(self.parse_signed_i64()?);
                         }
                         "MINVALUE" => {
                             eat_assert!(self, TK_ID);
-                            min_value = Some(self.parse_sequence_i64()?);
+                            min_value = Some(self.parse_signed_i64()?);
                         }
                         "MAXVALUE" => {
                             eat_assert!(self, TK_ID);
-                            max_value = Some(self.parse_sequence_i64()?);
+                            max_value = Some(self.parse_signed_i64()?);
                         }
                         "CYCLE" => {
                             eat_assert!(self, TK_ID);
@@ -5220,23 +5449,29 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_sequence_i64(&mut self) -> Result<i64> {
+    fn parse_signed_i64(&mut self) -> Result<i64> {
         let tok = self.peek_no_eof()?;
-        let sign: i64 = if tok.token_type == TK_MINUS {
-            eat_assert!(self, TK_MINUS);
-            -1
-        } else if tok.token_type == TK_PLUS {
-            eat_assert!(self, TK_PLUS);
-            1
-        } else {
-            1
+        let negative = match tok.token_type {
+            TK_MINUS => {
+                eat_assert!(self, TK_MINUS);
+                true
+            }
+            TK_PLUS => {
+                eat_assert!(self, TK_PLUS);
+                false
+            }
+            _ => false,
         };
         let num_tok = eat_expect!(self, TK_INTEGER);
-        let s = from_bytes(num_tok.as_bytes());
-        let val: i64 = s.parse().map_err(|e| {
-            Error::ParseError(format!("invalid integer in sequence definition: {e}"))
-        })?;
-        Ok(sign * val)
+        let digits = from_bytes(num_tok.as_bytes());
+        let signed = if negative {
+            format!("-{digits}")
+        } else {
+            digits
+        };
+        signed
+            .parse()
+            .map_err(|e| Error::ParseError(format!("invalid integer {signed}: {e}")))
     }
 
     fn parse_drop_stmt(&mut self) -> Result<Stmt> {
@@ -5366,6 +5601,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(Stmt::Insert {
+            overriding_system_value: false,
             with,
             or_conflict: resolve_type,
             tbl_name,
@@ -5442,6 +5678,15 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Starts a comma-separated list with its first item, with room for four
+/// items. A list from `vec![first]` has room for one item, and the push of
+/// the second item moves it to a new allocation for four items.
+fn list_with_first<T>(first: T) -> Vec<T> {
+    let mut list = Vec::with_capacity(4);
+    list.push(first);
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5496,7 +5741,101 @@ mod tests {
     }
 
     #[test]
-    fn test_variable_index_bounds() {
+    fn test_lateral_subquery() {
+        for sql in [
+            "SELECT * FROM t1, LATERAL (SELECT t1.a) AS s",
+            "SELECT * FROM t1 LEFT OUTER JOIN LATERAL (VALUES (t1.a)) AS s ON TRUE",
+            "SELECT * FROM LATERAL (WITH c AS (SELECT 1) SELECT * FROM c)",
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next_cmd().unwrap().unwrap();
+            assert_eq!(cmd.to_string(), format!("{sql};"));
+        }
+    }
+
+    #[test]
+    fn test_lateral_subquery_in_extra_parentheses() {
+        for (sql, expected) in [
+            (
+                "SELECT * FROM t1, LATERAL ((SELECT t1.a)) AS s",
+                "SELECT * FROM t1, LATERAL (SELECT t1.a) AS s;",
+            ),
+            (
+                "SELECT * FROM t1 JOIN LATERAL (((VALUES (t1.a)))) AS s ON TRUE",
+                "SELECT * FROM t1 JOIN LATERAL (VALUES (t1.a)) AS s ON TRUE;",
+            ),
+            (
+                "SELECT * FROM LATERAL ((WITH c AS (SELECT 1) SELECT * FROM c))",
+                "SELECT * FROM LATERAL (WITH c AS (SELECT 1) SELECT * FROM c);",
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next_cmd().unwrap().unwrap();
+            assert_eq!(cmd.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn test_lateral_is_a_name_when_no_subquery_follows() {
+        for sql in [
+            "SELECT lateral FROM lateral",
+            "SELECT * FROM t1, lateral",
+            "SELECT * FROM t1 AS lateral",
+            "SELECT * FROM lateral (1)",
+            "SELECT * FROM t1, lateral (1, (SELECT 1))",
+            "CREATE TABLE lateral (lateral)",
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next_cmd().unwrap().unwrap();
+            assert_eq!(cmd.to_string(), format!("{sql};"));
+        }
+    }
+
+    #[test]
+    fn test_distinct_on() {
+        for sql in [
+            "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC",
+            "SELECT DISTINCT ON (a, b + 1) * FROM t",
+            "SELECT DISTINCT ON (1) a FROM t UNION ALL SELECT DISTINCT ON (c COLLATE NOCASE) c FROM u",
+            "CREATE VIEW v AS SELECT DISTINCT ON (t.a) t.a, t.b FROM t ORDER BY t.a",
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next_cmd().unwrap().unwrap();
+            assert_eq!(cmd.to_string(), format!("{sql};"));
+        }
+    }
+
+    #[test]
+    fn test_distinct_on_keeps_its_expressions() {
+        let cmd = Parser::new(b"SELECT DISTINCT ON (a, b) c FROM t")
+            .next_cmd()
+            .unwrap()
+            .unwrap();
+        let Cmd::Stmt(Stmt::Select(select)) = cmd else {
+            panic!("expected a SELECT");
+        };
+        let OneSelect::Select { distinctness, .. } = select.body.select else {
+            panic!("expected a SELECT core");
+        };
+        let Some(SelectDistinctness::DistinctOn(exprs)) = distinctness else {
+            panic!("expected DISTINCT ON, got {distinctness:?}");
+        };
+        assert_eq!(exprs.len(), 2);
+    }
+
+    #[test]
+    fn test_distinct_on_needs_a_parenthesized_expression_list() {
+        for sql in [
+            "SELECT DISTINCT ON a a FROM t",
+            "SELECT DISTINCT ON () a FROM t",
+            "SELECT ALL ON (a) a FROM t",
+            "SELECT count(DISTINCT ON (a) a) FROM t",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next_cmd().is_err(),
+                "parsed: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parameter_index_bounds() {
         for sql in ["SELECT ?0", "SELECT ?250001"] {
             let mut p = Parser::new(sql.as_bytes());
             let err = p.next_cmd().unwrap_err().to_string();
@@ -5518,12 +5857,12 @@ mod tests {
         let mut p = Parser::new(sql.as_bytes());
         let cmd = p.next_cmd().unwrap().unwrap();
         assert_eq!(cmd.to_string(), format!("{sql};"));
-        let index = |name: &str| p.named_variables[name.as_bytes()].get();
+        let index = |name: &str| p.named_parameters[name.as_bytes()].get();
         assert_eq!(index("$ns::var"), 1);
         assert_eq!(index("$::g"), 2);
         assert_eq!(index(":::g"), 3);
         assert_eq!(index("@a::b::"), 4);
-        assert_eq!(p.named_variables.len(), 4);
+        assert_eq!(p.named_parameters.len(), 4);
     }
 
     #[test]
@@ -5535,9 +5874,9 @@ mod tests {
         let mut p = Parser::new(sql.as_bytes());
         let cmd = p.next_cmd().unwrap().unwrap();
         assert_eq!(cmd.to_string(), format!("{sql};"));
-        assert_eq!(p.named_variables[b"$arr(elem)".as_slice()].get(), 1);
-        assert_eq!(p.named_variables[b"$ns::arr(k)".as_slice()].get(), 2);
-        assert_eq!(p.named_variables.len(), 2);
+        assert_eq!(p.named_parameters[b"$arr(elem)".as_slice()].get(), 1);
+        assert_eq!(p.named_parameters[b"$ns::arr(k)".as_slice()].get(), 2);
+        assert_eq!(p.named_parameters.len(), 2);
 
         let mut p = Parser::new(b"SELECT $a(b)(c)");
         assert!(p.next_cmd().is_err());
@@ -5643,6 +5982,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: None,
                     name: None,
+                    access_mode: None,
                 })],
             ),
             (
@@ -5650,6 +5990,7 @@ mod tests {
                 vec![Cmd::Explain(Stmt::Begin {
                     typ: None,
                     name: None,
+                    access_mode: None,
                 })],
             ),
             (
@@ -5658,6 +5999,7 @@ mod tests {
                     stmt: Stmt::Begin {
                         typ: None,
                         name: None,
+                        access_mode: None,
                     },
                     format: EqpFormat::Text,
                 }],
@@ -5668,6 +6010,7 @@ mod tests {
                     stmt: Stmt::Begin {
                         typ: None,
                         name: None,
+                        access_mode: None,
                     },
                     format: EqpFormat::Json,
                 }],
@@ -5678,6 +6021,7 @@ mod tests {
                     stmt: Stmt::Begin {
                         typ: None,
                         name: None,
+                        access_mode: None,
                     },
                     format: EqpFormat::Json,
                 }],
@@ -5688,6 +6032,7 @@ mod tests {
                     stmt: Stmt::Begin {
                         typ: None,
                         name: None,
+                        access_mode: None,
                     },
                     format: EqpFormat::Text,
                 }],
@@ -5697,6 +6042,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: None,
                     name: None,
+                    access_mode: None,
                 })],
             ),
             (
@@ -5704,6 +6050,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Deferred),
                     name: None,
+                    access_mode: None,
                 })],
             ),
             (
@@ -5711,6 +6058,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Immediate),
                     name: None,
+                    access_mode: None,
                 })],
             ),
             (
@@ -5718,6 +6066,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Exclusive),
                     name: None,
+                    access_mode: None,
                 })],
             ),
             (
@@ -5725,6 +6074,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Deferred),
                     name: Some(Name::from_string("my_transaction")),
+                    access_mode: None,
                 })],
             ),
             (
@@ -5732,6 +6082,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Immediate),
                     name: Some(Name::from_string("my_transaction")),
+                    access_mode: None,
                 })],
             ),
             (
@@ -5739,6 +6090,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Exclusive),
                     name: Some(Name::from_string("my_transaction")),
+                    access_mode: None,
                 })],
             ),
             (
@@ -5746,6 +6098,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Exclusive),
                     name: Some(Name::from_string("'my_transaction'")),
+                    access_mode: None,
                 })],
             ),
             (
@@ -5753,6 +6106,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Concurrent),
                     name: None,
+                    access_mode: None,
                 })],
             ),
             (
@@ -5760,6 +6114,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Concurrent),
                     name: Some(Name::from_string("my_transaction")),
+                    access_mode: None,
                 })],
             ),
             (
@@ -5767,6 +6122,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Concurrent),
                     name: Some(Name::from_string("'my_transaction'")),
+                    access_mode: None,
                 })],
             ),
             (
@@ -5775,14 +6131,17 @@ mod tests {
                     Cmd::Stmt(Stmt::Begin {
                         typ: None,
                         name: None,
+                        access_mode: None,
                     }),
                     Cmd::Stmt(Stmt::Begin {
                         typ: None,
                         name: None,
+                        access_mode: None,
                     }),
                     Cmd::Stmt(Stmt::Begin {
                         typ: None,
                         name: None,
+                        access_mode: None,
                     }),
                 ],
             ),
@@ -6010,7 +6369,7 @@ mod tests {
                         select: OneSelect::Select {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
-                                Box::new(Expr::Variable(Variable::indexed(1u32.try_into().unwrap()))),
+                                Box::new(Expr::Parameter(Parameter::indexed(1u32.try_into().unwrap()))),
                                 None,
                             )],
                             from: None,
@@ -6033,18 +6392,18 @@ mod tests {
                             distinctness: None,
                             columns: vec![
                                 ResultColumn::Expr(
-                                    Box::new(Expr::Variable(Variable::indexed(1u32.try_into().unwrap()))),
+                                    Box::new(Expr::Parameter(Parameter::indexed(1u32.try_into().unwrap()))),
                                     None,
                                 ),
                                 ResultColumn::Expr(
-                                    Box::new(Expr::Variable(Variable::named(
+                                    Box::new(Expr::Parameter(Parameter::named(
                                         ":named".to_owned(),
                                         2u32.try_into().unwrap(),
                                     ))),
                                     None,
                                 ),
                                 ResultColumn::Expr(
-                                    Box::new(Expr::Variable(Variable::indexed(3u32.try_into().unwrap()))),
+                                    Box::new(Expr::Parameter(Parameter::indexed(3u32.try_into().unwrap()))),
                                     None,
                                 ),
                             ],
@@ -6067,7 +6426,7 @@ mod tests {
                         select: OneSelect::Select {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
-                                Box::new(Expr::Variable(Variable::indexed(1u32.try_into().unwrap()))),
+                                Box::new(Expr::Parameter(Parameter::indexed(1u32.try_into().unwrap()))),
                                 None,
                             )],
                             from: None,
@@ -6392,7 +6751,7 @@ mod tests {
                         select: OneSelect::Select {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
-                                Box::new(Expr::Exists(Select {
+                                Box::new(Expr::Exists(Box::new(Select {
                                     with: None,
                                     body: SelectBody {
                                         select: OneSelect::Select {
@@ -6412,7 +6771,7 @@ mod tests {
                                     },
                                     order_by: vec![],
                                     limit: None,
-                                })),
+                                }))),
                                 None,
                             )],
                             from: None,
@@ -6529,7 +6888,7 @@ mod tests {
                         select: OneSelect::Select {
                             distinctness: None,
                             columns: vec![ResultColumn::Expr(
-                                Box::new(Expr::Subquery(Select {
+                                Box::new(Expr::Subquery(Box::new(Select {
                                     with: None,
                                     body: SelectBody {
                                         select: OneSelect::Select {
@@ -6549,7 +6908,7 @@ mod tests {
                                     },
                                     order_by: vec![],
                                     limit: None,
-                                })),
+                                }))),
                                 None,
                             )],
                             from: None,
@@ -6833,6 +7192,7 @@ mod tests {
                                         filter_clause: None,
                                         over_clause: None,
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -6868,10 +7228,11 @@ mod tests {
                                         filter_clause: Some(Box::new(Expr::Id(Name::exact(
                                             "x".to_owned(),
                                         )))),
-                                        over_clause: Some(Over::Name(Name::exact(
+                                        over_clause: boxed_over(Over::Name(Name::exact(
                                             "window_name".to_owned(),
                                         ))),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -6905,7 +7266,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: None,
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -6914,6 +7275,7 @@ mod tests {
                                             frame_clause: None,
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -6947,7 +7309,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -6956,6 +7318,7 @@ mod tests {
                                             frame_clause: None,
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -6989,7 +7352,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7004,6 +7367,7 @@ mod tests {
                                             frame_clause: None,
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7037,7 +7401,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7051,6 +7415,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7084,7 +7449,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7098,6 +7463,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7131,7 +7497,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7145,6 +7511,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7178,7 +7545,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7192,6 +7559,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7225,7 +7593,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7239,6 +7607,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7272,7 +7641,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7286,6 +7655,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7319,7 +7689,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7333,6 +7703,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7366,7 +7737,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7382,6 +7753,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7415,7 +7787,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7431,6 +7803,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7464,7 +7837,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7478,6 +7851,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7511,7 +7885,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7525,6 +7899,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7558,7 +7933,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7572,6 +7947,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7605,7 +7981,7 @@ mod tests {
                                     within_group: vec![],
                                     filter_over: FunctionTail {
                                         filter_clause: None,
-                                        over_clause: Some(Over::Window(Window {
+                                        over_clause: boxed_over(Over::Window(Window {
                                             base: Some(Name::exact("test".to_owned())),
                                             partition_by: vec![Box::new(Expr::Id(Name::exact(
                                                 "product".to_owned(),
@@ -7619,6 +7995,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7976,7 +8353,7 @@ mod tests {
                                     Box::new(Expr::InSelect {
                                         lhs: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                         not: false,
-                                        rhs: Select {
+                                        rhs: Box::new(Select {
                                             with: None,
                                             body: SelectBody {
                                                 select: OneSelect::Select {
@@ -7994,7 +8371,7 @@ mod tests {
                                             },
                                             order_by: vec![],
                                             limit: None
-                                        },
+                                        }),
                                     }),
                                     Operator::And,
                                     Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -8024,7 +8401,7 @@ mod tests {
                                     Box::new(Expr::InSelect {
                                         lhs: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                         not: true,
-                                        rhs: Select {
+                                        rhs: Box::new(Select {
                                             with: None,
                                             body: SelectBody {
                                                 select: OneSelect::Select {
@@ -8042,7 +8419,7 @@ mod tests {
                                             },
                                             order_by: vec![],
                                             limit: None
-                                        },
+                                        }),
                                     }),
                                     Operator::And,
                                     Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
@@ -8106,11 +8483,11 @@ mod tests {
                                     Box::new(Expr::InTable {
                                         lhs: Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                         not: false,
-                                        rhs: QualifiedName {
-                                            db_name: None,
+                                        rhs: Box::new(QualifiedName {
+                                            namespace: None,
                                             name: Name::exact("test".to_owned()),
                                             alias: None,
-                                        },
+                                        }),
                                         args: vec![
                                             Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                             Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
@@ -9466,7 +9843,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9495,7 +9872,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::TableCall(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     vec![
                                         Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                         Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
@@ -9526,8 +9903,8 @@ mod tests {
                                 None,
                             )],
                             from: Some(FromClause {
-                                select: Box::new(SelectTable::Select(
-                                    Select {
+                                select: Box::new(SelectTable::Select {
+                                    select: Select {
                                         with: None,
                                         body: SelectBody {
                                             select: OneSelect::Select {
@@ -9546,8 +9923,9 @@ mod tests {
                                         order_by: vec![],
                                         limit: None,
                                     },
-                                    None,
-                                )),
+                                    alias: None,
+                                    lateral: false,
+                                }),
                                 joins: vec![]
                             }),
                             where_clause: None,
@@ -9575,7 +9953,7 @@ mod tests {
                                 select: Box::new(SelectTable::Sub(
                                     FromClause {
                                         select: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("tbl_name".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("tbl_name".to_owned()), alias: None },
                                             None,
                                             None
                                         )),
@@ -9608,7 +9986,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     Some(Indexed::IndexedBy(Name::exact("bar".to_owned()))),
                                 )),
@@ -9637,7 +10015,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     Some(Indexed::NotIndexed),
                                 )),
@@ -9666,7 +10044,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9674,7 +10052,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::Comma,
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -9705,7 +10083,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9713,7 +10091,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::Comma,
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -9744,7 +10122,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9752,7 +10130,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(None),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -9783,7 +10161,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9791,7 +10169,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(Some(JoinType::NATURAL)),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -9822,7 +10200,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9830,7 +10208,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(Some(JoinType::INNER|JoinType::CROSS)),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -9861,7 +10239,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9869,7 +10247,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(Some(JoinType::LEFT|JoinType::OUTER)),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -9900,7 +10278,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9908,7 +10286,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(Some(JoinType::RIGHT|JoinType::OUTER)),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -9939,7 +10317,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9947,7 +10325,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(Some(JoinType::LEFT | JoinType::RIGHT | JoinType::OUTER)),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -9978,7 +10356,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -9986,7 +10364,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(Some(JoinType::INNER)),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -10017,7 +10395,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10025,7 +10403,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(Some(JoinType::NATURAL | JoinType::INNER)),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -10056,7 +10434,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10064,7 +10442,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(Some(JoinType::NATURAL | JoinType::LEFT | JoinType::OUTER)),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -10095,7 +10473,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10103,7 +10481,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(None),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -10138,7 +10516,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10146,7 +10524,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(None),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -10179,7 +10557,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10187,7 +10565,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(None),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             Some(As::Elided(Name::exact("bar_alias".to_owned()))),
                                             None,
                                         )),
@@ -10220,7 +10598,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10228,7 +10606,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(None),
                                         table: Box::new(SelectTable::TableCall(
-                                            QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                             vec![
                                                 Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))),
                                                 Box::new(Expr::Literal(Literal::Numeric("2".to_owned()))),
@@ -10262,15 +10640,15 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
                                 joins: vec![
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(None),
-                                        table: Box::new(SelectTable::Select(
-                                            Select {
+                                        table: Box::new(SelectTable::Select {
+                                            select: Select {
                                                 with: None,
                                                 body: SelectBody {
                                                     select: OneSelect::Values(vec![
@@ -10288,8 +10666,9 @@ mod tests {
                                                 order_by: vec![],
                                                 limit: None,
                                             },
-                                            None,
-                                        )),
+                                            alias: None,
+                                            lateral: false,
+                                        }),
                                         constraint: None,
                                     }
                                 ]
@@ -10317,7 +10696,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10327,7 +10706,7 @@ mod tests {
                                         table: Box::new(SelectTable::Sub(
                                             FromClause {
                                                 select: Box::new(SelectTable::Table(
-                                                    QualifiedName { db_name: None, name: Name::exact("bar".to_owned()), alias: None },
+                                                    QualifiedName { namespace: None, name: Name::exact("bar".to_owned()), alias: None },
                                                     None,
                                                     None,
                                                 )),
@@ -10362,7 +10741,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10395,7 +10774,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10433,7 +10812,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10475,7 +10854,7 @@ mod tests {
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10522,12 +10901,13 @@ mod tests {
                                         filter_clause: None,
                                         over_clause: None,
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 Some(As::Elided(Name::exact("s".to_owned()))),
                             )],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("t".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("t".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10560,7 +10940,7 @@ mod tests {
                             columns: vec![ResultColumn::Star],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("t0".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("t0".to_owned()), alias: None },
                                     Some(As::Elided(Name::exact("WINDOW".to_owned()))),
                                     None,
                                 )),
@@ -10568,7 +10948,7 @@ mod tests {
                                     JoinedSelectTable {
                                         operator: JoinOperator::TypedJoin(None),
                                         table: Box::new(SelectTable::Table(
-                                            QualifiedName { db_name: None, name: Name::exact("t0".to_owned()), alias: None },
+                                            QualifiedName { namespace: None, name: Name::exact("t0".to_owned()), alias: None },
                                             None,
                                             None,
                                         )),
@@ -10596,7 +10976,7 @@ mod tests {
                             columns: vec![ResultColumn::Star],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("t0".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("t0".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10634,7 +11014,7 @@ mod tests {
                             columns: vec![ResultColumn::Star],
                             from: Some(FromClause {
                                 select: Box::new(SelectTable::Table(
-                                    QualifiedName { db_name: None, name: Name::exact("t0".to_owned()), alias: None },
+                                    QualifiedName { namespace: None, name: Name::exact("t0".to_owned()), alias: None },
                                     None,
                                     None,
                                 )),
@@ -10683,7 +11063,7 @@ mod tests {
             (
                 b"ANALYZE foo".as_slice(),
                 vec![Cmd::Stmt(Stmt::Analyze {
-                    name: Some(QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None }),
+                    name: Some(QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None }),
                 })],
             ),
             // parse attach
@@ -10728,49 +11108,49 @@ mod tests {
             (
                 b"PRAGMA foreign_keys = ON".as_slice(),
                 vec![Cmd::Stmt(Stmt::Pragma {
-                    name: QualifiedName { db_name: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
                     body: Some(PragmaBody::Equals(Box::new(Expr::Literal(Literal::Keyword("ON".to_owned()))))),
                 })],
             ),
             (
                 b"PRAGMA foreign_keys = DELETE".as_slice(),
                 vec![Cmd::Stmt(Stmt::Pragma {
-                    name: QualifiedName { db_name: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
                     body: Some(PragmaBody::Equals(Box::new(Expr::Literal(Literal::Keyword("DELETE".to_owned()))))),
                 })],
             ),
             (
                 b"PRAGMA foreign_keys = DEFAULT".as_slice(),
                 vec![Cmd::Stmt(Stmt::Pragma {
-                    name: QualifiedName { db_name: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
                     body: Some(PragmaBody::Equals(Box::new(Expr::Literal(Literal::Keyword("DEFAULT".to_owned()))))),
                 })],
             ),
             (
                 b"PRAGMA foreign_keys".as_slice(),
                 vec![Cmd::Stmt(Stmt::Pragma {
-                    name: QualifiedName { db_name: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
                     body: None,
                 })],
             ),
             (
                 b"PRAGMA foreign_keys = 1".as_slice(),
                 vec![Cmd::Stmt(Stmt::Pragma {
-                    name: QualifiedName { db_name: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
                     body: Some(PragmaBody::Equals(Box::new(Expr::Literal(Literal::Numeric("1".to_owned()))))),
                 })],
             ),
             (
                 b"PRAGMA foreign_keys = test".as_slice(),
                 vec![Cmd::Stmt(Stmt::Pragma {
-                    name: QualifiedName { db_name: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
                     body: Some(PragmaBody::Equals(Box::new(Expr::Name(Name::exact("test".to_owned()))))),
                 })],
             ),
             (
                 b"PRAGMA foreign_keys".as_slice(),
                 vec![Cmd::Stmt(Stmt::Pragma {
-                    name: QualifiedName { db_name: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foreign_keys".to_owned()),  alias: None },
                     body: None,
                 })],
             ),
@@ -10814,14 +11194,14 @@ mod tests {
             (
                 b"ALTER TABLE foo RENAME TO bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::RenameTo(Name::exact("bar".to_owned())),
                 }))],
             ),
             (
                 b"ALTER TABLE foo RENAME baz TO bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::RenameColumn {
                         old: Name::exact("baz".to_owned()),
                         new: Name::exact("bar".to_owned())
@@ -10831,7 +11211,7 @@ mod tests {
             (
                 b"ALTER TABLE foo RENAME COLUMN baz TO bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::RenameColumn {
                         old: Name::exact("baz".to_owned()),
                         new: Name::exact("bar".to_owned())
@@ -10841,21 +11221,21 @@ mod tests {
             (
                 b"ALTER TABLE foo DROP baz".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::DropColumn(Name::exact("baz".to_owned())),
                 }))],
             ),
             (
                 b"ALTER TABLE foo DROP COLUMN baz".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::DropColumn(Name::exact("baz".to_owned())),
                 }))],
             ),
             (
                 b"ALTER TABLE foo ADD baz".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: None,
@@ -10866,7 +11246,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -10881,7 +11261,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER DEFAULT 1".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -10903,7 +11283,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER DEFAULT (1)".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -10927,7 +11307,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER DEFAULT +1".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -10952,7 +11332,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER DEFAULT -1".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -10977,7 +11357,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER DEFAULT hello".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -10999,7 +11379,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER NULL".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11022,7 +11402,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER NOT NULL ON CONFLICT IGNORE".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11045,7 +11425,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER NOT NULL ON CONFLICT REPLACE".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11068,7 +11448,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER NOT NULL ON CONFLICT ROLLBACK".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11091,7 +11471,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER NOT NULL ON CONFLICT ROLLBACK".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11114,7 +11494,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER CHECK (1)".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable(AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11137,7 +11517,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER CHECK (1)".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11160,7 +11540,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11187,7 +11567,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar(test, test_2) MATCH test_3 ON INSERT SET NULL".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11228,7 +11608,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar(test, test_2) MATCH test_3 ON UPDATE SET NULL".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11269,7 +11649,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar(test, test_2) MATCH test_3 ON DELETE SET NULL".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11310,7 +11690,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar(test, test_2) MATCH test_3 ON DELETE SET DEFAULT".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11351,7 +11731,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar(test, test_2) MATCH test_3 ON DELETE CASCADE".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11392,7 +11772,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar(test, test_2) MATCH test_3 ON DELETE RESTRICT".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11433,7 +11813,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar(test, test_2) MATCH test_3 ON DELETE NO ACTION".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11474,7 +11854,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar DEFERRABLE".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11504,7 +11884,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar NOT DEFERRABLE INITIALLY IMMEDIATE".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11534,7 +11914,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar NOT DEFERRABLE INITIALLY DEFERRED".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11564,7 +11944,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER REFERENCES bar NOT DEFERRABLE INITIALLY DEFERRED".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11594,7 +11974,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER COLLATE bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11616,7 +11996,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER GENERATED ALWAYS AS (1)".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11640,7 +12020,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER AS (1)".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11664,7 +12044,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ADD COLUMN baz INTEGER AS (1) STORED".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AddColumn(ColumnDefinition {
                         col_name: Name::exact("baz".to_owned()),
                         col_type: Some(Type {
@@ -11688,7 +12068,7 @@ mod tests {
             (
                 b"ALTER TABLE foo ALTER COLUMN bar TO baz INTEGER".as_slice(),
                 vec![Cmd::Stmt(Stmt::AlterTable (AlterTable {
-                    name: QualifiedName { db_name: None, name: Name::exact("foo".to_owned()), alias: None },
+                    name: QualifiedName { namespace: None, name: Name::exact("foo".to_owned()), alias: None },
                     body: AlterTableBody::AlterColumn {
                         old: Name::exact("bar".to_owned()),
                         new: ColumnDefinition {
@@ -11711,7 +12091,7 @@ mod tests {
                     unique: false,
                     if_not_exists: false,
                     idx_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("idx_foo".to_owned()),
                         alias: None,
                     },
@@ -11732,7 +12112,7 @@ mod tests {
                     unique: true,
                     if_not_exists: true,
                     idx_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("idx_foo".to_owned()),
                         alias: None,
                     },
@@ -11756,7 +12136,7 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -11779,7 +12159,7 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -11821,7 +12201,7 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -11851,7 +12231,7 @@ mod tests {
                     temporary: true,
                     if_not_exists: true,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -11893,7 +12273,7 @@ mod tests {
                     temporary: true,
                     if_not_exists: true,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -11952,7 +12332,7 @@ mod tests {
                     temporary: true,
                     if_not_exists: true,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -11992,7 +12372,7 @@ mod tests {
                     temporary: true,
                     if_not_exists: true,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12057,14 +12437,14 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: None,
                     event: TriggerEvent::Insert,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12099,14 +12479,14 @@ mod tests {
                     temporary: true,
                     if_not_exists: true,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: Some(TriggerTime::After),
                     event: TriggerEvent::Update,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12141,14 +12521,14 @@ mod tests {
                     temporary: true,
                     if_not_exists: true,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: Some(TriggerTime::Before),
                     event: TriggerEvent::Delete,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12183,7 +12563,7 @@ mod tests {
                     temporary: true,
                     if_not_exists: true,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12193,7 +12573,7 @@ mod tests {
                         Name::exact("bar".to_owned()),
                     ]),
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12228,14 +12608,14 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: None,
                     event: TriggerEvent::Insert,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12272,14 +12652,14 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: None,
                     event: TriggerEvent::Insert,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12319,14 +12699,14 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: None,
                     event: TriggerEvent::Insert,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12385,14 +12765,14 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: None,
                     event: TriggerEvent::Insert,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12421,14 +12801,14 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: None,
                     event: TriggerEvent::Insert,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12448,14 +12828,14 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: None,
                     event: TriggerEvent::Insert,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12475,14 +12855,14 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
                     time: None,
                     event: TriggerEvent::Insert,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("bar".to_owned()),
                         alias: None,
                     },
@@ -12537,7 +12917,7 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     view_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12575,7 +12955,7 @@ mod tests {
                     temporary: true,
                     if_not_exists: true,
                     view_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12613,7 +12993,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::CreateVirtualTable(CreateVirtualTable {
                     if_not_exists: false,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12626,7 +13006,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::CreateVirtualTable(CreateVirtualTable{
                     if_not_exists: false,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12639,7 +13019,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::CreateVirtualTable(CreateVirtualTable{
                     if_not_exists: true,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12656,7 +13036,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::CreateVirtualTable(CreateVirtualTable {
                     if_not_exists: false,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("ft".to_owned()),
                         alias: None,
                     },
@@ -12667,19 +13047,60 @@ mod tests {
                     ],
                 }))],
             ),
+            (
+                b"CREATE VIRTUAL TABLE foo USING bar(, a,, ,b,)".as_slice(),
+                vec![Cmd::Stmt(Stmt::CreateVirtualTable(CreateVirtualTable {
+                    if_not_exists: false,
+                    tbl_name: QualifiedName {
+                        namespace: None,
+                        name: Name::exact("foo".to_owned()),
+                        alias: None,
+                    },
+                    module_name: Name::exact("bar".to_owned()),
+                    args: vec!["a".to_owned(), "b".to_owned()],
+                }))],
+            ),
+            (
+                b"CREATE VIRTUAL TABLE foo USING bar( alpha , 73 /* c */, f( x ) -- c\n)"
+                    .as_slice(),
+                vec![Cmd::Stmt(Stmt::CreateVirtualTable(CreateVirtualTable {
+                    if_not_exists: false,
+                    tbl_name: QualifiedName {
+                        namespace: None,
+                        name: Name::exact("foo".to_owned()),
+                        alias: None,
+                    },
+                    module_name: Name::exact("bar".to_owned()),
+                    args: vec!["alpha".to_owned(), "73".to_owned(), "f( x )".to_owned()],
+                }))],
+            ),
+            (
+                b"CREATE VIRTUAL TABLE foo USING bar(,)".as_slice(),
+                vec![Cmd::Stmt(Stmt::CreateVirtualTable(CreateVirtualTable {
+                    if_not_exists: false,
+                    tbl_name: QualifiedName {
+                        namespace: None,
+                        name: Name::exact("foo".to_owned()),
+                        alias: None,
+                    },
+                    module_name: Name::exact("bar".to_owned()),
+                    args: vec![],
+                }))],
+            ),
             // parse delete
             (
                 b"DELETE FROM foo".as_slice(),
                 vec![Cmd::Stmt(Stmt::Delete {
                     with: None,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None
                     },
                     indexed: None,
                     where_clause: None,
                     returning: vec![],
+                    truncate: false,
                 })],
             ),
             (
@@ -12715,7 +13136,7 @@ mod tests {
                         ],
                     }),
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None
                     },
@@ -12727,6 +13148,7 @@ mod tests {
                             None,
                         ),
                     ],
+                    truncate: false,
                 })],
             ),
             // parse drop index
@@ -12735,7 +13157,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::DropIndex {
                     if_exists: false,
                     idx_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12746,7 +13168,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::DropIndex {
                     if_exists: true,
                     idx_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12758,7 +13180,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::DropTable {
                     if_exists: false,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12769,7 +13191,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::DropTable {
                     if_exists: true,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12781,7 +13203,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::DropTrigger {
                     if_exists: false,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12792,7 +13214,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::DropTrigger {
                     if_exists: true,
                     trigger_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12804,7 +13226,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::DropView {
                     if_exists: false,
                     view_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12815,7 +13237,7 @@ mod tests {
                 vec![Cmd::Stmt(Stmt::DropView {
                     if_exists: true,
                     view_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12825,10 +13247,11 @@ mod tests {
             (
                 b"INSERT INTO foo VALUES (1, 2)".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
+                    overriding_system_value: false,
                     with: None,
                     or_conflict: None,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12853,10 +13276,11 @@ mod tests {
             (
                 b"REPLACE INTO foo VALUES (1, 2)".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
+                    overriding_system_value: false,
                     with: None,
                     or_conflict: Some(ResolveType::Replace),
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12881,6 +13305,7 @@ mod tests {
             (
                 b"WITH test AS (SELECT 1) INSERT INTO foo DEFAULT VALUES RETURNING bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
+                    overriding_system_value: false,
                     with: Some(With {
                         recursive: false,
                         ctes: vec![
@@ -12912,7 +13337,7 @@ mod tests {
                     }),
                     or_conflict: None,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12929,6 +13354,7 @@ mod tests {
             (
                 b"WITH test AS (SELECT 1) REPLACE INTO foo DEFAULT VALUES RETURNING bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
+                    overriding_system_value: false,
                     with: Some(With {
                         recursive: false,
                         ctes: vec![
@@ -12960,7 +13386,7 @@ mod tests {
                     }),
                     or_conflict: Some(ResolveType::Replace),
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -12981,7 +13407,7 @@ mod tests {
                     with: None,
                     or_conflict: None,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -13034,7 +13460,7 @@ mod tests {
                     }),
                     or_conflict: Some(ResolveType::Replace),
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None,
                     },
@@ -13051,7 +13477,7 @@ mod tests {
                     from: Some(FromClause {
                         select: Box::new(SelectTable::Table(
                             QualifiedName {
-                                db_name: None,
+                                namespace: None,
                                 name: Name::exact("foo_2".to_owned()),
                                 alias: None,
                             },
@@ -13080,7 +13506,7 @@ mod tests {
                 b"REINDEX foo".as_slice(),
                 vec![Cmd::Stmt(Stmt::Reindex {
                     name: Some(QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("foo".to_owned()),
                         alias: None
                     }),
@@ -13093,7 +13519,7 @@ mod tests {
                     temporary: false,
                     if_not_exists: false,
                     tbl_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::from_string("\"settings\""),
                         alias: None,
                     },
@@ -13129,7 +13555,7 @@ mod tests {
                     unique: false,
                     if_not_exists: false,
                     idx_name: QualifiedName {
-                        db_name: None,
+                        namespace: None,
                         name: Name::exact("t_idx".to_owned()),
                         alias: None,
                     },
@@ -13208,6 +13634,17 @@ mod tests {
     }
 
     #[test]
+    fn test_pragma_value_rejects_null() {
+        for sql in [
+            b"PRAGMA foreign_keys = NULL".as_slice(),
+            b"PRAGMA foreign_keys(NULL)".as_slice(),
+        ] {
+            let result = Parser::new(sql).next().unwrap();
+            assert!(result.is_err(), "expected parse error for {sql:?}");
+        }
+    }
+
+    #[test]
     fn test_create_type_as_struct() {
         let sql = b"CREATE TYPE point AS STRUCT(x INT, y INT)";
         let cmd = Parser::new(sql).next().unwrap().unwrap();
@@ -13248,6 +13685,270 @@ mod tests {
             }
         } else {
             panic!("expected CreateType");
+        }
+    }
+
+    #[test]
+    fn test_create_type_as_enum() {
+        let sql = b"CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType {
+            type_name, body, ..
+        }) = cmd
+        else {
+            panic!("expected CreateType");
+        };
+        assert_eq!(type_name, "mood");
+        assert_eq!(
+            body,
+            CreateTypeBody::Enum {
+                labels: vec![
+                    EnumLabel {
+                        label: "sad".to_string(),
+                        id: Some(3)
+                    },
+                    EnumLabel {
+                        label: "ok".to_string(),
+                        id: None
+                    },
+                    EnumLabel {
+                        label: "it's".to_string(),
+                        id: Some(-7)
+                    },
+                ],
+                identity: None
+            }
+        );
+    }
+
+    #[test]
+    fn test_create_type_as_enum_with_identity() {
+        let sql = "CREATE TYPE mood AS ENUM ('sad' = 1) IDENTITY 18446744073709551615";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
+            panic!("expected CreateType");
+        };
+        let CreateTypeBody::Enum { identity, .. } = body else {
+            panic!("expected Enum body");
+        };
+        assert_eq!(*identity, Some(u64::MAX));
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+        assert!(Parser::new(b"CREATE TYPE mood AS ENUM ('sad') IDENTITY -1")
+            .next()
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn test_alter_type_add_value_and_rename_value() {
+        for (sql, expected) in [
+            (
+                "ALTER TYPE mood ADD VALUE 'meh'",
+                AlterTypeBody::AddValue {
+                    label: "meh".to_string(),
+                    if_not_exists: false,
+                    position: None,
+                },
+            ),
+            (
+                "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'it''s' BEFORE 'ok'",
+                AlterTypeBody::AddValue {
+                    label: "it's".to_string(),
+                    if_not_exists: true,
+                    position: Some(EnumPosition::Before("ok".to_string())),
+                },
+            ),
+            (
+                "ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad'",
+                AlterTypeBody::AddValue {
+                    label: "meh".to_string(),
+                    if_not_exists: false,
+                    position: Some(EnumPosition::After("sad".to_string())),
+                },
+            ),
+            (
+                "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'",
+                AlterTypeBody::RenameValue {
+                    from: "sad".to_string(),
+                    to: "blue".to_string(),
+                },
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::AlterType { type_name, body }) = &cmd else {
+                panic!("expected AlterType for {sql}");
+            };
+            assert_eq!(type_name, "mood");
+            assert_eq!(*body, expected, "{sql}");
+            let again = Parser::new(cmd.to_string().as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd, again, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_alter_type_rejects_other_forms() {
+        for sql in [
+            "ALTER TYPE mood ADD 'meh'",
+            "ALTER TYPE mood ADD VALUE meh",
+            "ALTER TYPE mood ADD VALUE 'a' BEFORE",
+            "ALTER TYPE mood RENAME VALUE 'a'",
+            "ALTER TYPE mood RENAME TO other",
+            "ALTER TYPE mood DROP VALUE 'a'",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_type_as_enum_takes_the_smallest_and_the_largest_id() {
+        for (sql, id) in [
+            (
+                "CREATE TYPE e AS ENUM ('a' = -9223372036854775808)",
+                i64::MIN,
+            ),
+            (
+                "CREATE TYPE e AS ENUM ('a' = 9223372036854775807)",
+                i64::MAX,
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::CreateType {
+                body: CreateTypeBody::Enum { labels, .. },
+                ..
+            }) = cmd
+            else {
+                panic!("expected an enum");
+            };
+            assert_eq!(labels[0].id, Some(id));
+        }
+        for sql in [
+            "CREATE TYPE e AS ENUM ('a' = 9223372036854775808)",
+            "CREATE TYPE e AS ENUM ('a' = -9223372036854775809)",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_type_as_enum_without_labels() {
+        let sql = "CREATE TYPE empty_mood AS ENUM ()";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
+            panic!("expected CreateType");
+        };
+        assert_eq!(
+            *body,
+            CreateTypeBody::Enum {
+                labels: Vec::new(),
+                identity: None
+            }
+        );
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_create_type_as_enum_round_trips_through_sql() {
+        let sql = "CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let written = cmd.to_string();
+        let again = Parser::new(written.as_bytes()).next().unwrap().unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_create_type_as_enum_rejects_a_label_that_is_not_a_string() {
+        for sql in [
+            "CREATE TYPE mood AS ENUM (sad)",
+            "CREATE TYPE mood AS ENUM ('sad' = ok)",
+            "CREATE TYPE mood AS ENUM ('sad',)",
+            "CREATE TYPE mood AS ENUM ('sad'",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_domain_not_null_after_default_is_not_part_of_default() {
+        for (sql, expected_default, expected_not_null) in [
+            ("CREATE DOMAIN n AS int DEFAULT 3 NOT NULL", "3", true),
+            ("CREATE DOMAIN n AS int DEFAULT (3) NOT NULL", "(3)", true),
+            (
+                "CREATE DOMAIN n AS int DEFAULT 1 + 2 NOT NULL CHECK (value > 0)",
+                "1 + 2",
+                true,
+            ),
+            ("CREATE DOMAIN n AS text DEFAULT 'x' NOT NULL", "'x'", true),
+            (
+                "CREATE DOMAIN n AS int DEFAULT 1 OR 0 NOT NULL",
+                "1 OR 0",
+                true,
+            ),
+            (
+                "CREATE DOMAIN n AS int DEFAULT 1 AND 1 NOT NULL",
+                "1 AND 1",
+                true,
+            ),
+            (
+                "CREATE DOMAIN n AS int DEFAULT NOT 0 NOT NULL",
+                "NOT 0",
+                true,
+            ),
+            ("CREATE DOMAIN n AS int DEFAULT -x NOT NULL", "- x", true),
+            (
+                "CREATE DOMAIN n AS int DEFAULT coalesce(x NOT NULL, 1) NOT NULL",
+                "coalesce (x NOTNULL, 1)",
+                true,
+            ),
+            (
+                "CREATE DOMAIN n AS int DEFAULT CASE WHEN x NOT NULL THEN 1 END NOT NULL",
+                "CASE WHEN x NOTNULL THEN 1 END",
+                true,
+            ),
+            (
+                "CREATE DOMAIN n AS int DEFAULT 1 IN (x NOT NULL) NOT NULL",
+                "1 IN (x NOTNULL)",
+                true,
+            ),
+            (
+                "CREATE DOMAIN n AS int DEFAULT (3 NOT NULL)",
+                "(3 NOTNULL)",
+                false,
+            ),
+            (
+                "CREATE DOMAIN n AS int DEFAULT 3 NOTNULL",
+                "3 NOTNULL",
+                false,
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::CreateDomain {
+                default, not_null, ..
+            }) = cmd
+            else {
+                panic!("expected CreateDomain for {sql}");
+            };
+            assert_eq!(default.unwrap().to_string(), expected_default, "{sql}");
+            assert_eq!(not_null, expected_not_null, "{sql}");
         }
     }
 
@@ -13406,6 +14107,16 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_create_sequence_takes_the_smallest_minvalue() {
+        let sql = b"CREATE SEQUENCE foo MINVALUE -9223372036854775808";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateSequence { min_value, .. }) = cmd else {
+            panic!("expected CreateSequence");
+        };
+        assert_eq!(min_value, Some(i64::MIN));
+    }
+
+    #[test]
     fn test_parse_create_sequence_no_cycle() {
         let sql = b"CREATE SEQUENCE foo NO CYCLE";
         let cmd = Parser::new(sql).next().unwrap().unwrap();
@@ -13466,5 +14177,9 @@ mod tests {
         } else {
             panic!("expected Select");
         }
+    }
+
+    fn boxed_over(over: Over) -> Option<Box<Over>> {
+        Some(Box::new(over))
     }
 }

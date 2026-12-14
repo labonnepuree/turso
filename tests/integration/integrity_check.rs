@@ -9,13 +9,209 @@
 #[cfg(not(feature = "checksum"))]
 use asserting::prelude::*;
 
-use crate::common::{ExecRows, TempDatabase};
+#[cfg(not(feature = "checksum"))]
+use crate::common::ExecRows;
+use crate::common::TempDatabase;
 #[cfg(not(feature = "checksum"))]
 use std::fs::OpenOptions;
 #[cfg(not(feature = "checksum"))]
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use turso_core::{Numeric, Value};
+
+// SQLite treats every NaN encoding in a REAL field as NULL, including index keys.
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn indexed_real_nan_is_null_for_reads_integrity_and_delete() {
+    check_indexed_real_nan(false);
+}
+
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn indexed_real_nan_is_null_in_mvcc() {
+    check_indexed_real_nan(true);
+}
+
+#[cfg(not(feature = "checksum"))]
+fn check_indexed_real_nan(mvcc: bool) {
+    for bits in [
+        0x7ff8_0000_0000_0000u64,
+        0xfff8_0000_0000_0001,
+        0x7ff0_0000_0000_0001,
+    ] {
+        for padding in [0, 10000] {
+            for update in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("nan.db");
+                {
+                    let conn = rusqlite::Connection::open(&path).unwrap();
+                    conn.execute_batch("CREATE TABLE t(c TEXT, a REAL, b INTEGER); CREATE INDEX t_a ON t(a); CREATE INDEX t_ba ON t(b, a); CREATE INDEX t_ca ON t(c, a);").unwrap();
+                    conn.execute("INSERT INTO t VALUES (?1, 1.25, 1)", ["x".repeat(padding)])
+                        .unwrap();
+                }
+                let mut bytes = std::fs::read(&path).unwrap();
+                let positions: Vec<_> = bytes
+                    .windows(8)
+                    .enumerate()
+                    .filter_map(|(i, b)| (b == 1.25f64.to_be_bytes()).then_some(i))
+                    .collect();
+                assert_eq!(positions.len(), 4, "one table field and three index fields");
+                for position in positions {
+                    bytes[position..position + 8].copy_from_slice(&bits.to_be_bytes());
+                }
+                std::fs::write(&path, bytes).unwrap();
+                let mut db = TempDatabase::new_with_existent(&path);
+                let mut conn = db.connect_limbo();
+                if mvcc {
+                    conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+                }
+                assert_eq!(run_integrity_check(&conn), "ok");
+                for access in [
+                    "NOT INDEXED",
+                    "INDEXED BY t_a",
+                    "INDEXED BY t_ba",
+                    "INDEXED BY t_ca",
+                ] {
+                    let rows = crate::common::limbo_exec_rows(
+                        &conn,
+                        &format!("SELECT b FROM t {access} WHERE a IS NULL AND b = 1"),
+                    );
+                    assert_eq!(rows, vec![vec![rusqlite::types::Value::Integer(1)]]);
+                }
+                if update {
+                    conn.execute("UPDATE t SET b = 2 WHERE b = 1").unwrap();
+                    assert_indexed_nan_row(&conn, 2);
+                    // Reopen before checkpointing to exercise MVCC log replay.
+                    drop(conn);
+                    drop(db);
+                    db = TempDatabase::new_with_existent(&path);
+                    conn = db.connect_limbo();
+                    assert_indexed_nan_row(&conn, 2);
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                    drop(conn);
+                    drop(db);
+                    db = TempDatabase::new_with_existent(&path);
+                    conn = db.connect_limbo();
+                    assert_indexed_nan_row(&conn, 2);
+                }
+                conn.execute(if update {
+                    "DELETE FROM t WHERE b = 2"
+                } else {
+                    "DELETE FROM t WHERE b = 1"
+                })
+                .unwrap();
+                assert_eq!(run_integrity_check(&conn), "ok");
+                assert_eq!(
+                    crate::common::limbo_exec_rows(&conn, "SELECT count(*) FROM t"),
+                    vec![vec![rusqlite::types::Value::Integer(0)]]
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "checksum"))]
+fn assert_indexed_nan_row(conn: &Arc<turso_core::Connection>, b: i64) {
+    assert_eq!(run_integrity_check(conn), "ok");
+    for access in [
+        "NOT INDEXED",
+        "INDEXED BY t_a",
+        "INDEXED BY t_ba",
+        "INDEXED BY t_ca",
+    ] {
+        assert_eq!(
+            crate::common::limbo_exec_rows(
+                conn,
+                &format!("SELECT b FROM t {access} WHERE a IS NULL AND b = {b}")
+            ),
+            vec![vec![rusqlite::types::Value::Integer(b)]]
+        );
+    }
+}
+
+// A NaN REAL reads as NULL, but its serial type is still REAL, so SQLite
+// reports it in a STRICT column of another type.
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn strict_non_real_column_with_nan_fails_integrity_check() {
+    check_strict_nan(false);
+}
+
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn strict_non_real_column_with_nan_fails_integrity_check_in_mvcc() {
+    check_strict_nan(true);
+}
+
+#[cfg(not(feature = "checksum"))]
+fn check_strict_nan(mvcc: bool) {
+    // A NOT NULL column reports only the NULL, not also the REAL serial type.
+    let expected = "non-INT value in t.i\nnon-TEXT value in t.t\nnon-BLOB value in t.b\n\
+                    NULL value in t.ni\nNULL value in t.nt\nNULL value in t.nb\n\
+                    NULL value in t.nr";
+    for bits in [
+        0x7ff8_0000_0000_0000u64,
+        0xfff8_0000_0000_0001,
+        0x7ff8_0054_5552_534f,
+    ] {
+        for padding in [0, 10000] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nan.db");
+            {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE t(i REAL, t REAL, b REAL, r REAL, ni REAL NOT NULL,
+                     nt REAL NOT NULL, nb REAL NOT NULL, nr REAL NOT NULL, pad TEXT) STRICT;",
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO t VALUES (1.25, 1.25, 1.25, 1.25, 1.25, 1.25, 1.25, 1.25, ?1)",
+                    ["x".repeat(padding)],
+                )
+                .unwrap();
+                conn.execute_batch(
+                    "PRAGMA writable_schema = ON;
+                     UPDATE sqlite_schema
+                     SET sql = 'CREATE TABLE t(i INT, t TEXT, b BLOB, r REAL, ni INT NOT NULL,
+                     nt TEXT NOT NULL, nb BLOB NOT NULL, nr REAL NOT NULL, pad TEXT) STRICT'
+                     WHERE name = 't';",
+                )
+                .unwrap();
+            }
+            let mut bytes = std::fs::read(&path).unwrap();
+            let positions: Vec<_> = bytes
+                .windows(8)
+                .enumerate()
+                .filter_map(|(i, b)| (b == 1.25f64.to_be_bytes()).then_some(i))
+                .collect();
+            assert_eq!(positions.len(), 8);
+            for position in positions {
+                bytes[position..position + 8].copy_from_slice(&bits.to_be_bytes());
+            }
+            std::fs::write(&path, bytes).unwrap();
+
+            let sqlite_conn = rusqlite::Connection::open(&path).unwrap();
+            for pragma in ["integrity_check", "quick_check"] {
+                let mut stmt = sqlite_conn.prepare(&format!("PRAGMA {pragma}")).unwrap();
+                let rows: Vec<String> = stmt
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                assert_eq!(rows.join("\n"), expected, "sqlite3 {pragma}");
+            }
+            drop(sqlite_conn);
+
+            let db = TempDatabase::new_with_existent(&path);
+            let conn = db.connect_limbo();
+            if mvcc {
+                conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+            }
+            assert_eq!(run_integrity_check(&conn), expected);
+            assert_eq!(run_quick_check(&conn), expected);
+        }
+    }
+}
 
 #[test]
 fn test_integrity_check_strict_stored_types() {
@@ -55,9 +251,7 @@ fn test_integrity_check_strict_generated_types() {
 
 #[test]
 fn test_integrity_check_healthy_strict_table() {
-    let db = TempDatabase::builder()
-        .with_opts(turso_core::DatabaseOpts::new().with_generated_columns(true))
-        .build();
+    let db = TempDatabase::new_empty();
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a ANY, b INT AS(a) NOT NULL, c REAL, d TEXT, e BLOB) STRICT").unwrap();
     conn.execute(
@@ -68,73 +262,46 @@ fn test_integrity_check_healthy_strict_table() {
 }
 
 #[test]
-fn test_integrity_check_strict_custom_types() {
-    for custom_types in [false, true] {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("strict_custom_types.db");
-        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-        {
-            let db = TempDatabase::new_with_existent_with_opts(&path, opts);
-            let conn = db.connect_limbo();
-            conn.execute(
-                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100 DEFAULT 0",
-            )
-            .unwrap();
-            conn.execute("CREATE TABLE t(amount cents) STRICT").unwrap();
-            conn.execute("INSERT INTO t VALUES (5)").unwrap();
-            let rows: Vec<(i64,)> = conn.exec_rows("SELECT amount FROM t");
-            assert_eq!(rows, vec![(5,)]);
-            assert_eq!(run_integrity_check(&conn), "ok");
-            assert_eq!(run_quick_check(&conn), "ok");
-            conn.close().unwrap();
-        }
-        {
-            let db =
-                TempDatabase::new_with_existent_with_opts(&path, opts.with_custom_types(false));
-            let conn = db.connect_limbo();
-            let rows: Vec<(i64,)> = conn.exec_rows("SELECT amount FROM t");
-            assert_eq!(rows, vec![(500,)]);
-            conn.execute("UPDATE t SET amount = 'abc'").unwrap();
-            let rows: Vec<(String,)> = conn.exec_rows("SELECT amount FROM t");
-            assert_eq!(rows, vec![("abc".to_string(),)]);
-            conn.close().unwrap();
-        }
-        let db =
-            TempDatabase::new_with_existent_with_opts(&path, opts.with_custom_types(custom_types));
-        let conn = db.connect_limbo();
-        let expected = if custom_types {
-            "non-INTEGER value in t.amount"
-        } else {
-            "ok"
-        };
-        assert_eq!(run_integrity_check(&conn), expected);
-        assert_eq!(run_quick_check(&conn), expected);
-        conn.close().unwrap();
-    }
-}
+fn test_delete_reports_missing_partial_index_entry() {
+    // SQLite builds p without row 1 (c0 = 1). Changing p's WHERE afterwards
+    // means row 1 should be in p but is not, like a corrupt index. DELETE must
+    // report that, as SQLite does, instead of skipping the missing entry.
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("missing_partial_index_entry.db");
+    let sqlite_conn = rusqlite::Connection::open(&path).unwrap();
+    sqlite_conn
+        .execute_batch(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, c0 INT);
+             CREATE INDEX p ON t(c0) WHERE c0 > 5;
+             INSERT INTO t VALUES (1, 1);
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX p ON t(c0) WHERE c0 > 0' WHERE name = 'p';",
+        )
+        .unwrap();
+    sqlite_conn.close().unwrap();
 
-#[test]
-fn test_integrity_check_strict_custom_type_arrays() {
-    let db = TempDatabase::builder()
-        .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
-        .build();
+    let sqlite_conn = rusqlite::Connection::open(&path).unwrap();
+    let sqlite_result = sqlite_conn.execute("DELETE FROM t WHERE id = 1", []);
+    assert!(
+        matches!(
+            sqlite_result,
+            Err(rusqlite::Error::SqliteFailure(ref e, _)) if e.code == rusqlite::ErrorCode::DatabaseCorrupt
+        ),
+        "{sqlite_result:?}"
+    );
+    drop(sqlite_conn);
+
+    let db = TempDatabase::new_with_existent(&path);
     let conn = db.connect_limbo();
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100 DEFAULT 0")
-        .unwrap();
-    conn.execute("CREATE TABLE t(amounts cents[], numbers INTEGER[]) STRICT")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES (ARRAY[5, 7], ARRAY[1, 2])")
-        .unwrap();
-    let rows: Vec<(String, String)> =
-        conn.exec_rows("SELECT typeof(amounts), typeof(numbers) FROM t");
-    assert_eq!(rows, vec![("blob".to_string(), "blob".to_string())]);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(run_quick_check(&conn), "ok");
+    let result = conn.execute("DELETE FROM t WHERE id = 1");
+    assert!(
+        matches!(result, Err(turso_core::LimboError::Corrupt(_))),
+        "{result:?}"
+    );
 }
 
 fn check_strict_column(schema: &str, ty: &str, value: &str, generated: bool, expected: &str) {
-    let opts = turso_core::DatabaseOpts::new().with_generated_columns(true);
-    let db = TempDatabase::builder().with_opts(opts).build();
+    let db = TempDatabase::new_empty();
     let conn = db.connect_limbo();
     conn.execute(schema).unwrap();
     let insert = if generated {
@@ -158,7 +325,7 @@ fn check_strict_column(schema: &str, ty: &str, value: &str, generated: bool, exp
     drop(conn);
     drop(db);
 
-    let reopened = TempDatabase::new_with_existent_with_opts(&path, opts);
+    let reopened = TempDatabase::new_with_existent(&path);
     let conn = reopened.connect_limbo();
     assert_eq!(run_integrity_check(&conn), expected, "{ty}, {value}");
     assert_eq!(run_quick_check(&conn), expected, "{ty}, {value}");
@@ -1506,6 +1673,54 @@ fn test_integrity_check_freeblock_out_of_range(db: TempDatabase) {
         .is_not_equal_to("ok");
 }
 
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_integrity_check_freeblock_loop(db: TempDatabase) {
+    let conn = db.connect_limbo();
+
+    conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, data TEXT);")
+        .unwrap();
+    for i in 0..10 {
+        conn.execute(format!("INSERT INTO t1 VALUES ({i}, 'data{i}');"))
+            .unwrap();
+    }
+
+    checkpoint_database(&conn);
+
+    let result = run_integrity_check(&conn);
+    assert_eq!(result, "ok", "Database should be valid before corruption");
+
+    drop(conn);
+
+    {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db.path)
+            .unwrap();
+
+        let mut page2 = [0u8; PAGE_SIZE];
+        file.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
+        file.read_exact(&mut page2).unwrap();
+
+        let freeblock_offset = 0x800;
+        write_u16_be(&mut page2, 1, freeblock_offset as u16);
+        write_u16_be(&mut page2, freeblock_offset, freeblock_offset as u16);
+        write_u16_be(&mut page2, freeblock_offset + 2, 4);
+
+        file.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
+        file.write_all(&page2).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&db.path);
+    let conn = db.connect_limbo();
+
+    assert_that!(run_integrity_check_catching_panic(&conn))
+        .ok()
+        .contains("freeblock list not in ascending order");
+}
+
 // =============================================================================
 // ERROR CASE TESTS: RowMissingFromIndex
 // =============================================================================
@@ -1928,6 +2143,108 @@ fn test_blob_read_corrupt_overflow_chain_no_panic(db: TempDatabase) {
     assert_that!(blob.read(9000, &mut buf)).is_err();
 }
 
+/// A record header that is corrupt before the requested column must fail the
+/// read, as in SQLite, even when the record spills into overflow pages and the
+/// column is read on its own. Here `a` claims 8185 bytes instead of 100, which
+/// pushes the end of `big` past the end of the record.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_overflow_column_after_corrupt_header_entry_errors(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a TEXT, big BLOB, c INTEGER);")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (printf('%0100d', 0), zeroblob(12000), 7);")
+        .unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+
+    // Page 2 is the table's leaf page. Its only cell's record header holds
+    // `a`'s serial type 213 (TEXT of 100 bytes) as the varint 0x81 0x55;
+    // 0xFF 0x7F is serial type 16383, TEXT of 8185 bytes.
+    {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db.path)
+            .unwrap();
+        let mut page2 = [0u8; PAGE_SIZE];
+        file.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
+        file.read_exact(&mut page2).unwrap();
+        let positions: Vec<usize> = page2
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| *w == [0x81, 0x55])
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(positions.len(), 1, "expected one serial type 213 on page 2");
+        page2[positions[0]..positions[0] + 2].copy_from_slice(&[0xFF, 0x7F]);
+        file.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
+        file.write_all(&page2).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&db.path);
+    let conn = db.connect_limbo();
+    let read_column_after_corruption = conn
+        .prepare("SELECT c FROM t")
+        .and_then(|mut stmt| stmt.run_ignore_rows());
+    assert_that!(read_column_after_corruption).is_err();
+}
+
+/// Like SQLite's OP_Column and accessPayload, a column read follows the
+/// overflow chain only as far as the page that holds the value. With the
+/// chain cut after its first page, the columns stored on the leaf page and
+/// a column stored on that first overflow page read back, and only reading
+/// the value that reaches past the cut fails.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_columns_before_cut_in_overflow_chain_are_readable(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, mid BLOB, tail TEXT, data BLOB);",
+    )
+    .unwrap();
+    // The record keeps its first 2743 bytes on the leaf page, so `tail`, at
+    // byte 3015, is on the first overflow page and `data` needs the pages after it.
+    conn.execute("INSERT INTO t VALUES (1, 7, 'small', zeroblob(3000), 'tail', zeroblob(12000));")
+        .unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+
+    // Same layout as above: page 3 is the first overflow page. Zeroing its
+    // next-pointer cuts the chain after it.
+    {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db.path)
+            .unwrap();
+        let mut page3 = [0u8; PAGE_SIZE];
+        file.seek(SeekFrom::Start(2 * PAGE_SIZE as u64)).unwrap();
+        file.read_exact(&mut page3).unwrap();
+        let next = u32::from_be_bytes([page3[0], page3[1], page3[2], page3[3]]);
+        assert!(
+            next != 0,
+            "expected page 3 to be an intermediate overflow page"
+        );
+        page3[0..4].copy_from_slice(&[0, 0, 0, 0]);
+        file.seek(SeekFrom::Start(2 * PAGE_SIZE as u64)).unwrap();
+        file.write_all(&page3).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let db = TempDatabase::new_with_existent(&db.path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64, String)> = conn.exec_rows("SELECT a, b FROM t");
+    assert_eq!(rows, vec![(7, "small".to_string())]);
+    let rows: Vec<(i64, i64, String)> = conn.exec_rows("SELECT id, a, tail FROM t");
+    assert_eq!(rows, vec![(1, 7, "tail".to_string())]);
+    let read_value_past_cut = conn
+        .prepare("SELECT data FROM t")
+        .and_then(|mut stmt| stmt.run_ignore_rows());
+    assert_that!(read_value_past_cut).is_err();
+}
+
 /// Companion to the test above for the *record header's* overflow chain. When a row
 /// has enough columns that its header (one serial-type byte per column) spills into
 /// overflow, locating a column streams header bytes across that chain. Truncating the
@@ -1998,4 +2315,131 @@ fn test_blob_read_corrupt_spilled_header_overflow_no_panic(db: TempDatabase) {
         blob.read(0, &mut buf)
     });
     assert_that!(read_result).is_err();
+}
+
+/// A freelist trunk that lists the same leaf page twice hands the page out
+/// on two allocations, so the second allocation zeroes a page that is
+/// already part of a b-tree. The pager used to assert on the page's state;
+/// the statement must fail with a corruption error instead (corrupt9.test).
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_duplicate_freelist_leaf_returns_error(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t1(x);").unwrap();
+    conn.execute(
+        "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<5000) \
+         INSERT INTO t1(x) SELECT i FROM c;",
+    )
+    .unwrap();
+    conn.execute("CREATE TABLE t2(a, b);").unwrap();
+    conn.execute("INSERT INTO t2 SELECT x, x*x FROM t1;")
+        .unwrap();
+    conn.execute("CREATE INDEX i1 ON t1(x);").unwrap();
+    conn.execute("CREATE INDEX i2 ON t2(b, a);").unwrap();
+    conn.execute("DROP INDEX i2;").unwrap();
+    checkpoint_database(&conn);
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+
+    // The header holds the first freelist trunk page at offset 32. On the
+    // trunk, offset 4 is the leaf count and the leaf page numbers follow
+    // from offset 8. Overwrite the second leaf with a copy of the first.
+    let header = read_page(&path, 1);
+    let trunk_no = u32::from_be_bytes(header[32..36].try_into().unwrap()) as u64;
+    assert!(trunk_no >= 2, "expected a freelist after DROP INDEX");
+    let mut trunk = read_page(&path, trunk_no);
+    let leaf_count = u32::from_be_bytes(trunk[4..8].try_into().unwrap());
+    assert!(leaf_count >= 2, "expected at least two freelist leaves");
+    let first_leaf: [u8; 4] = trunk[8..12].try_into().unwrap();
+    trunk[12..16].copy_from_slice(&first_leaf);
+    write_page(&path, trunk_no, &trunk);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        conn.execute("CREATE INDEX i2 ON t2(b, a);")
+            .and_then(|_| conn.execute("REINDEX;"))
+            .and_then(|_| {
+                run_integrity_check_or_error(&conn).map_err(turso_core::LimboError::Corrupt)
+            })
+    }));
+    match outcome {
+        Ok(Ok(result)) => assert_ne!(
+            result, "ok",
+            "a duplicate freelist leaf must not go unnoticed"
+        ),
+        Ok(Err(_)) => {}
+        Err(_) => panic!("rebuilding an index panicked on a duplicate freelist leaf"),
+    }
+}
+
+/// Reads the page at `page_no` (1-based) from the database file.
+#[cfg(not(feature = "checksum"))]
+fn read_page(path: &std::path::Path, page_no: u64) -> [u8; PAGE_SIZE] {
+    let mut file = OpenOptions::new().read(true).open(path).unwrap();
+    let mut page = [0u8; PAGE_SIZE];
+    file.seek(SeekFrom::Start((page_no - 1) * PAGE_SIZE as u64))
+        .unwrap();
+    file.read_exact(&mut page).unwrap();
+    page
+}
+
+/// Writes `page` back to the database file at `page_no` (1-based).
+#[cfg(not(feature = "checksum"))]
+fn write_page(path: &std::path::Path, page_no: u64, page: &[u8; PAGE_SIZE]) {
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start((page_no - 1) * PAGE_SIZE as u64))
+        .unwrap();
+    file.write_all(page).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// A child pointer that points back at the root page makes the tree a loop.
+/// Reading the table and dropping it must both report corruption; the page
+/// stack used to assert when the same page was pushed twice, which aborts
+/// any process using the C API on a merely corrupt file (corruptJ.test
+/// and corrupt4.test).
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_child_pointer_back_to_root_returns_error(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t1(a, b);").unwrap();
+    conn.execute(
+        "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<100) \
+         INSERT INTO t1(a, b) SELECT i, zeroblob(700) FROM c;",
+    )
+    .unwrap();
+    checkpoint_database(&conn);
+    let path = db.path.clone();
+    drop(conn);
+    drop(db);
+
+    // Page 2 is the t1 root, an interior table page. Its first cell starts
+    // with the left child page number; point it back at the root.
+    let mut page = read_page(&path, 2);
+    assert_eq!(page[0], 0x05, "expected an interior table page");
+    let first_cell = read_u16_be(&page, 12) as usize;
+    page[first_cell..first_cell + 4].copy_from_slice(&2u32.to_be_bytes());
+    write_page(&path, 2, &page);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    for sql in ["SELECT count(*) FROM t1;", "DROP TABLE t1;"] {
+        assert_statement_fails_without_panic(&conn, sql, "a tree whose child points at its root");
+    }
+}
+
+#[cfg(not(feature = "checksum"))]
+fn assert_statement_fails_without_panic(conn: &Arc<turso_core::Connection>, sql: &str, what: &str) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut stmt = conn.prepare(sql)?;
+        stmt.run_with_row_callback(|_| Ok(()))?;
+        Ok::<(), turso_core::LimboError>(())
+    }));
+    match result {
+        Ok(Ok(())) => panic!("{sql} succeeded on {what}"),
+        Ok(Err(_)) => {}
+        Err(_) => panic!("{sql} panicked instead of returning an error on {what}"),
+    }
 }

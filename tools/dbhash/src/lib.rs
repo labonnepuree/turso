@@ -7,15 +7,17 @@
 mod encoder;
 
 use std::sync::Arc;
-use turso_core::SqliteDialect;
+use turso_sqlite::SqliteDialect;
 
 use sha1::{Digest, Sha1};
 use std::num::NonZero;
 use turso_core::{
-    Database, DatabaseOpts, LimboError, OpenFlags, PlatformIO, StepResult, Value, IO,
+    ConnectOpts, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, LimboError, OpenFlags,
+    PlatformIO, StepResult, Value, IO,
 };
 
 pub use encoder::encode_value;
+use turso_core::SessionRole;
 
 #[derive(Debug, Clone, Default)]
 pub struct DbHashOptions {
@@ -27,6 +29,8 @@ pub struct DbHashOptions {
     pub without_schema: bool,
     /// If true, print each value to stderr as it's hashed.
     pub debug_trace: bool,
+    /// Cipher and key of an encrypted database.
+    pub encryption: Option<EncryptionOpts>,
 }
 
 #[derive(Debug)]
@@ -60,16 +64,27 @@ pub fn hash_database_with_database_opts(
         !(options.schema_only && options.without_schema),
         "`schema_only` and `without_schema` cannot both be true"
     );
+    let database_opts = if options.encryption.is_some() {
+        database_opts.with_encryption(true)
+    } else {
+        database_opts
+    };
     let io: Arc<dyn IO> = Arc::new(PlatformIO::new()?);
     let db = Database::open_file_with_flags(
         io.clone(),
         path,
         OpenFlags::default(),
         database_opts,
-        None,
+        options.encryption.clone(),
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect()?;
+    let encryption_key = options
+        .encryption
+        .as_ref()
+        .map(|encryption| EncryptionKey::from_hex_string(&encryption.hexkey))
+        .transpose()?;
+    let conn =
+        db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(encryption_key))?;
 
     let mut hasher = Sha1::new();
     let mut tables_hashed = 0;

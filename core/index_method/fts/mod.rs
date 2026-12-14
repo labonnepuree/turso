@@ -17,7 +17,10 @@
 //! the same FTS index concurrently. In WAL mode the same format runs with
 //! degenerate concurrency: the pager write lock serializes writers.
 
-use crate::alloc::DynAllocator;
+#[cfg(not(nightly))]
+use crate::alloc::TursoVecInExt;
+use crate::alloc::{DynAllocator, DynVec, TursoFromIterator};
+use crate::ast::{self, Select, SortOrder};
 use crate::sync::{Arc, Weak};
 use crate::types::IOResultOr;
 use crate::{
@@ -30,7 +33,7 @@ use crate::{
     schema::IndexColumn,
     storage::btree::CursorTrait,
     translate::collate::CollationSeq,
-    turso_assert,
+    turso_assert, turso_debug_assert,
     types::{IOResult, KeyInfo, SeekKey, SeekOp, SeekResult},
     vdbe::Register,
     Connection, LimboError, Result, Value,
@@ -51,7 +54,10 @@ use tantivy::{
     query::{
         Bm25StatisticsProvider, BooleanQuery, EnableScoring, Occur, Query, QueryParser, Scorer,
     },
-    schema::{Field, IndexRecordOption, Schema},
+    schema::{
+        Field, FieldType, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema,
+        TextFieldIndexing, TextOptions,
+    },
     tokenizer::{
         NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer, TokenStream, TokenizerManager,
         WhitespaceTokenizer,
@@ -59,7 +65,6 @@ use tantivy::{
     DocAddress, DocSet, Index, IndexSettings, Searcher, SegmentReader, TantivyDocument, Term,
     TERMINATED,
 };
-use turso_parser::ast::{Select, SortOrder};
 use uncased::UncasedStr;
 
 mod conjunction;
@@ -76,14 +81,14 @@ mod unicode61_tables;
 #[cfg(feature = "test_helper")]
 pub use unicode61::unicode61_tokens_for_test;
 
-use directory::{BuildDirectory, SnapshotDirectory};
+use directory::{BuildDirectory, FileBytes, SnapshotDirectory};
 use format::{
     alive_bitset_bytes, document_tombstone_path, parse_document_identity, parse_segment_id,
     segment_chunk_path, segment_chunk_prefix, segment_gc_path, segment_registry_path,
     synthesize_meta_json, tombstone_del_file_name, with_tantivy_footer, ControlRecord,
-    DocumentIdentity, FtsControl, LoadedSegment, SegmentData, SegmentDescriptor, SegmentFileEntry,
-    SegmentIdentities, SegmentMetaSpec, FTS2_CONTROL_PATH, FTS2_GC_PREFIX, FTS2_PATH_PREFIX,
-    FTS2_SEGMENT_PREFIX, FTS2_TOMB_PREFIX, FTS_STORAGE_FORMAT_VERSION,
+    DocumentIdentity, FtsControl, LoadedSegment, ResidentFiles, SegmentData, SegmentDescriptor,
+    SegmentFileEntry, SegmentIdentities, SegmentMetaSpec, FTS2_CONTROL_PATH, FTS2_GC_PREFIX,
+    FTS2_PATH_PREFIX, FTS2_SEGMENT_PREFIX, FTS2_TOMB_PREFIX, FTS_STORAGE_FORMAT_VERSION,
 };
 use rows::{
     chunk_rows, row_fields, seek_key_for_path, PathTarget, PendingRow, RowDeleter, RowInserter,
@@ -135,7 +140,7 @@ impl FtsStore {
 
 fn key_info() -> KeyInfo {
     KeyInfo {
-        collation: CollationSeq::Binary,
+        collation: CollationSeq::BINARY,
         sort_order: SortOrder::Asc,
         nulls_order: None,
     }
@@ -143,6 +148,16 @@ fn key_info() -> KeyInfo {
 
 /// Memory budget for Tantivy's per-segment writer arena.
 pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Memory budget of the segment writer for each buffered document. A batch of
+/// `BATCH_COMMIT_SIZE` documents gets an initial term table of 2^15 entries,
+/// which holds 16,384 terms before it grows.
+const SEGMENT_MEMORY_BUDGET_BYTES_PER_DOC: usize = 1024;
+
+/// The smallest memory budget of the segment writer. It gives Tantivy's
+/// smallest initial term table (2^10 entries). Tantivy refuses a budget of
+/// 24 KiB or less.
+const MIN_SEGMENT_MEMORY_BUDGET_BYTES: usize = 32 * 1024;
 
 /// Chunk size (512 KiB) for splitting segment files into backing rows.
 pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
@@ -184,9 +199,6 @@ const FTS_MAX_QUERY_BYTES: usize = 16 * 1024;
 /// recursive parser against stack overflow.
 const FTS_MAX_QUERY_NESTING: usize = 64;
 
-/// Maximum assembled searchers retained per FTS attachment. Entries are
-/// keyed by the visible segment set (plus per-segment tombstone state), so
-/// any snapshot seeing the same set shares one entry.
 /// Opened segments kept for reuse beyond the current view's own: room for
 /// another snapshot's set and the segments a merge just replaced.
 const FTS_SPARE_OPEN_SEGMENTS: usize = 16;
@@ -200,22 +212,22 @@ const FTS_SPARE_OPEN_SEGMENTS: usize = 16;
 /// storage I/O.
 const FTS_MAX_RETAINED_CACHE_BYTES: usize = 192 * 1024 * 1024;
 
-#[cfg(feature = "test_helper")]
+#[cfg(any(feature = "test_helper", feature = "simulator"))]
 crate::thread::thread_local! {
     static FTS_RETAINED_CACHE_BYTES_OVERRIDE: core::cell::Cell<Option<usize>> =
         const { core::cell::Cell::new(None) };
 }
 
-/// Override the retained-cache budget for tests on the current thread, so
-/// budget eviction is reachable without multi-hundred-MiB indexes.
+/// Set the byte limit for cache data kept between statements on the current thread.
+/// Tests can reach the limit without indexes that use hundreds of MiB.
 /// Pass `None` to restore the default.
-#[cfg(feature = "test_helper")]
+#[cfg(any(feature = "test_helper", feature = "simulator"))]
 pub fn set_fts_retained_cache_bytes_for_test(bytes: Option<usize>) {
     FTS_RETAINED_CACHE_BYTES_OVERRIDE.with(|cell| cell.set(bytes));
 }
 
 fn fts_max_retained_cache_bytes() -> usize {
-    #[cfg(feature = "test_helper")]
+    #[cfg(any(feature = "test_helper", feature = "simulator"))]
     if let Some(bytes) = FTS_RETAINED_CACHE_BYTES_OVERRIDE.with(|cell| cell.get()) {
         return bytes;
     }
@@ -328,43 +340,6 @@ pub fn fts_highlight(text: &str, query: &str, before_tag: &str, after_tag: &str)
     })
 }
 
-/// Check if text matches a query by testing for any common terms.
-///
-/// Standalone function that can be used without an FTS index.
-/// It tokenizes both the query and text using Tantivy's default tokenizer,
-/// and returns true if any query terms appear in the text.
-pub fn fts_match(text: &str, query: &str) -> bool {
-    if text.is_empty() || query.is_empty() {
-        return false;
-    }
-
-    FTS_TOKENIZER.with(|tokenizer| {
-        let mut tokenizer = tokenizer.borrow_mut();
-
-        // Extract query terms (lowercased)
-        let query_terms: HashSet<String> = {
-            let mut terms = HashSet::default();
-            let mut query_stream = tokenizer.token_stream(query);
-            while let Some(token) = query_stream.next() {
-                terms.insert(token.text.to_string());
-            }
-            terms
-        };
-        if query_terms.is_empty() {
-            return false;
-        }
-
-        // Tokenize the text and check if any query terms appear
-        let mut text_stream = tokenizer.token_stream(text);
-        while let Some(token) = text_stream.next() {
-            if query_terms.contains(&token.text) {
-                return true;
-            }
-        }
-        false
-    })
-}
-
 /// Parse field weights from a string like "body=2.0,title=1.0"
 /// Returns a HashMap mapping column names to tantivy 'boost factors'
 fn parse_field_weights(
@@ -382,20 +357,8 @@ fn parse_field_weights(
     let valid_columns: HashSet<&str> = columns.iter().map(|c| c.name.as_str()).collect();
 
     // Parse format: "col1=1.5,col2=2.0"
-    for part in weights_str.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-
-        let (col_name, weight_str) = part.split_once('=').ok_or_else(|| {
-            LimboError::ParseError(format!(
-                "invalid weight format '{part}'. Expected 'column=weight' (e.g., 'title=2.0')",
-            ))
-        })?;
-
-        let col_name = col_name.trim();
-        let weight_str = weight_str.trim();
+    for entry in split_weights(weights_str) {
+        let (col_name, weight_str) = entry?;
 
         // Validate column exists in index
         if !valid_columns.contains(col_name) {
@@ -457,10 +420,93 @@ fn check_field_names<'a>(names: impl Iterator<Item = &'a str>, fts5: bool) -> Re
 pub struct FtsIndexMethod;
 
 impl IndexMethod for FtsIndexMethod {
-    fn attach(&self, cfg: &IndexMethodConfiguration) -> Result<Arc<dyn IndexMethodAttachment>> {
-        let attachment = FtsIndexAttachment::new(cfg.clone())?;
+    fn attach(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+        cfg: &IndexMethodConfiguration,
+    ) -> Result<Arc<dyn IndexMethodAttachment>> {
+        let attachment = FtsIndexAttachment::new(dialect, cfg.clone())?;
         Ok(Arc::new(attachment))
     }
+
+    fn rename_column_in_with_clause(
+        &self,
+        with_clause: &mut [(ast::Name, Box<ast::Expr>)],
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        let Some((_, value)) = with_clause
+            .iter_mut()
+            .find(|(key, _)| key.as_str().eq_ignore_ascii_case("weights"))
+        else {
+            return Ok(());
+        };
+        let ast::Expr::Literal(ast::Literal::String(weights)) = value.as_mut() else {
+            return Ok(());
+        };
+        if let Some(renamed_weights) = rename_column_in_weights(weights, from, to)? {
+            *weights = renamed_weights;
+        }
+        Ok(())
+    }
+}
+
+/// Renames column `from` to `to` in a weights value like 'title=2.0,body=1.0'
+/// Returns None if the weights do not name the column
+fn rename_column_in_weights(weights: &str, from: &str, to: &str) -> Result<Option<String>> {
+    let entries = split_weights(weights).collect::<Result<Vec<_>>>()?;
+    if !entries
+        .iter()
+        .any(|(column, _)| column.eq_ignore_ascii_case(from))
+    {
+        return Ok(None);
+    }
+    let renamed: Vec<(&str, &str)> = entries
+        .into_iter()
+        .map(|(column, weight)| {
+            if column.eq_ignore_ascii_case(from) {
+                (to, weight)
+            } else {
+                (column, weight)
+            }
+        })
+        .collect();
+    let renamed_weights = format!(
+        "'{}'",
+        crate::util::escape_sql_string_literal(
+            &renamed
+                .iter()
+                .map(|(column, weight)| format!("{column}={weight}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    );
+    if !split_weights(&renamed_weights)
+        .collect::<Result<Vec<_>>>()
+        .is_ok_and(|read_back| read_back == renamed)
+    {
+        return Err(LimboError::ParseError(format!(
+            "cannot rename column {from} to \"{to}\": the name cannot be written in FTS weights"
+        )));
+    }
+    Ok(Some(renamed_weights))
+}
+
+/// Splits a weights value like 'title=2.0, body=1.0' into (column, weight) pairs
+fn split_weights(weights: &str) -> impl Iterator<Item = Result<(&str, &str)>> + '_ {
+    weights
+        .trim_matches(|c| c == '\'' || c == '"')
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (column, weight) = part.split_once('=').ok_or_else(|| {
+                LimboError::ParseError(format!(
+                    "invalid weight format '{part}'. Expected 'column=weight' (e.g., 'title=2.0')",
+                ))
+            })?;
+            Ok((column.trim(), weight.trim()))
+        })
 }
 
 /// The single cursor allowed to flush this FTS index for a given connection.
@@ -511,8 +557,11 @@ struct FtsRuntimeStats {
 /// look them up; rollback purges them.
 #[derive(Debug, Default)]
 struct SegmentByteCache {
-    /// Least recently used first.
-    entries: Vec<(SegmentId, Arc<SegmentData>)>,
+    /// Least recently used first. When a query looks up its segments in
+    /// the same order as the previous query, each hit is at the front.
+    /// `VecDeque::remove` then moves no other entry, but `Vec::remove`
+    /// moves all of them.
+    entries: VecDeque<(SegmentId, Arc<SegmentData>)>,
 }
 
 impl SegmentByteCache {
@@ -523,19 +572,30 @@ impl SegmentByteCache {
     }
 
     fn get(&mut self, id: &SegmentId) -> Option<Arc<SegmentData>> {
+        if fts_max_retained_cache_bytes() == 0 {
+            self.entries.clear();
+            return None;
+        }
         let position = self.entries.iter().position(|(entry, _)| entry == id)?;
-        let entry = self.entries.remove(position);
+        let entry = self
+            .entries
+            .remove(position)
+            .expect("position() returned an index in the cache");
         let data = Arc::clone(&entry.1);
-        self.entries.push(entry);
+        self.entries.push_back(entry);
         Some(data)
     }
 
     fn put(&mut self, id: SegmentId, data: Arc<SegmentData>, budget: usize) {
+        if budget == 0 {
+            self.entries.clear();
+            return;
+        }
         self.entries.retain(|(entry, _)| *entry != id);
-        self.entries.push((id, data));
+        self.entries.push_back((id, data));
         // Always keep the newest entry; evict older ones to fit the budget.
         while self.entries.len() > 1 && self.total_bytes() > budget {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
@@ -577,6 +637,10 @@ struct OpenSegmentCache {
 
 impl OpenSegmentCache {
     fn get(&mut self, key: &OpenSegmentKey) -> Option<Arc<OpenSegment>> {
+        if fts_max_retained_cache_bytes() == 0 {
+            self.entries.clear();
+            return None;
+        }
         self.tick += 1;
         let tick = self.tick;
         self.entries.get_mut(key).map(|(open, used)| {
@@ -589,6 +653,10 @@ impl OpenSegmentCache {
     /// segments, so twice a view's size keeps it and one other snapshot's,
     /// and drops what merges replaced, whose bytes it would hold.
     fn put(&mut self, key: OpenSegmentKey, open: Arc<OpenSegment>, keep: usize) {
+        if fts_max_retained_cache_bytes() == 0 {
+            self.entries.clear();
+            return;
+        }
         self.tick += 1;
         self.entries.insert(key, (open, self.tick));
         if self.entries.len() > keep {
@@ -945,8 +1013,8 @@ pub struct FtsIndexAttachment {
     /// Tantivy fields for the document identity
     identity_hi_field: Field,
     identity_lo_field: Field,
-    /// Schema fields for each indexed text column
-    text_fields: Vec<(IndexColumn, Field)>,
+    /// Schema fields for each indexed column
+    indexed_fields: Vec<(IndexColumn, Field)>,
     /// Parsed query patterns for FTS queries
     patterns: Vec<Select>,
     /// Weights for each field in FTS scoring, from the WITH clause.
@@ -970,6 +1038,7 @@ pub struct FtsIndexAttachment {
 /// Supported tokenizer names for FTS indexes
 pub const SUPPORTED_TOKENIZERS: &[&str] = &[
     "default",    // Tantivy default: lowercase + punctuation split + 40 char limit
+    "en_stem",    // Like default, plus English stemming ("running" matches "runs")
     "raw",        // No tokenization - exact match only
     "simple",     // Basic whitespace/punctuation split
     "whitespace", // Split on whitespace only
@@ -981,6 +1050,8 @@ pub const SUPPORTED_TOKENIZERS: &[&str] = &[
 pub const SUPPORTED_WITH_KEYS: &[&str] = &[
     "tokenizer",
     "weights",
+    "json_fields",
+    "json_tokenizer",
     "min_gram",
     "max_gram",
     "scoring",
@@ -1007,7 +1078,21 @@ impl FtsIndexAttachment {
         verify = "neural",
         id = "fts_with_keys_all_validated_and_consumed"
     )]
-    pub fn new(cfg: IndexMethodConfiguration) -> Result<Self> {
+    pub fn new(
+        dialect: &dyn crate::dialect::Dialect,
+        cfg: IndexMethodConfiguration,
+    ) -> Result<Self> {
+        let pattern_sql = query_pattern_sql(&cfg);
+        let patterns = parse_patterns(dialect, &pattern_sql.each_ref().map(String::as_str))?;
+        Self::with_patterns(cfg, patterns)
+    }
+
+    /// Build the attachment with already parsed query patterns, in the
+    /// order of [`query_pattern_sql`].
+    pub(crate) fn with_patterns(
+        cfg: IndexMethodConfiguration,
+        patterns: Vec<Select>,
+    ) -> Result<Self> {
         // Validate WITH clause keys the same way bad values are validated:
         // a typo like `tokenzier` must be an error, not a silently different
         // index. Keys are matched case-insensitively.
@@ -1055,6 +1140,32 @@ impl FtsIndexAttachment {
             )));
         }
 
+        let json_columns = parse_json_fields(
+            parameters.get(UncasedStr::new("json_fields")).copied(),
+            &cfg.columns,
+        )?;
+        let json_tokenizer = match parameters.get(UncasedStr::new("json_tokenizer")) {
+            None => tokenizer_name.as_str(),
+            Some(Value::Text(value)) => {
+                if json_columns.is_empty() {
+                    return Err(LimboError::ParseError(
+                        "FTS json_tokenizer requires json_fields".into(),
+                    ));
+                }
+                value.as_str().trim_matches(|c| c == '\'' || c == '"')
+            }
+            Some(_) => {
+                return Err(LimboError::ParseError(
+                    "FTS json_tokenizer must be text".into(),
+                ))
+            }
+        };
+        if !SUPPORTED_TOKENIZERS.contains(&json_tokenizer) {
+            return Err(LimboError::ParseError(format!(
+                "unsupported FTS json_tokenizer '{json_tokenizer}'"
+            )));
+        }
+
         // Parse the ngram window: WITH (tokenizer = 'ngram', min_gram = 1, max_gram = 3)
         let parse_gram = |key: &str| -> Result<Option<usize>> {
             let Some(value) = parameters.get(UncasedStr::new(key)) else {
@@ -1071,10 +1182,14 @@ impl FtsIndexAttachment {
         };
         let min_gram = parse_gram("min_gram")?;
         let max_gram = parse_gram("max_gram")?;
-        if (min_gram.is_some() || max_gram.is_some()) && tokenizer_name != "ngram" {
-            return Err(LimboError::ParseError(format!(
-                "FTS WITH parameters 'min_gram' and 'max_gram' require tokenizer = 'ngram', got tokenizer = '{tokenizer_name}'"
-            )));
+        if (min_gram.is_some() || max_gram.is_some())
+            && tokenizer_name != "ngram"
+            && json_tokenizer != "ngram"
+        {
+            return Err(LimboError::ParseError(
+                "FTS min_gram and max_gram require tokenizer = 'ngram' or json_tokenizer = 'ngram'"
+                    .into(),
+            ));
         }
         let ngram_window = (
             min_gram.unwrap_or(DEFAULT_NGRAM_WINDOW.0),
@@ -1105,6 +1220,11 @@ impl FtsIndexAttachment {
                 )))
             }
         };
+        if fts5_scoring && !json_columns.is_empty() {
+            return Err(LimboError::ParseError(
+                "FTS scoring = 'fts5' requires text fields and does not support json_fields".into(),
+            ));
+        }
         // The terms a one-token prefix expands to under the default scoring:
         // WITH (max_expansions = 10) (prefix.rs). The fts5 path expands every
         // term, as FTS5 does.
@@ -1173,16 +1293,25 @@ impl FtsIndexAttachment {
         let field_weights = if let Some(weights_value) = parameters.get(UncasedStr::new("weights"))
         {
             let weights_str = match weights_value {
-                Value::Text(t) => {
-                    let s = t.to_string();
-                    s.trim_matches(|c| c == '\'' || c == '"').to_string()
-                }
-                _ => String::new(),
+                Value::Text(t) => t.as_str(),
+                _ => "",
             };
-            parse_field_weights(&weights_str, &cfg.columns[..text_count], fts5_scoring)?
+            parse_field_weights(weights_str, &cfg.columns[..text_count], fts5_scoring)?
         } else {
             HashMap::default()
         };
+
+        // Tantivy panics on these names, so refuse them here
+        for col in &cfg.columns {
+            if !tantivy::schema::is_valid_field_name(&col.name)
+                || [ROWID_FIELD, IDENTITY_HI_FIELD, IDENTITY_LO_FIELD].contains(&col.name.as_str())
+            {
+                return Err(LimboError::ParseError(format!(
+                    "FTS cannot index a column named \"{}\": the name must not be empty, start with '-', or be one of {ROWID_FIELD}, {IDENTITY_HI_FIELD}, {IDENTITY_LO_FIELD}",
+                    col.name
+                )));
+            }
+        }
 
         // FTS5's weights, read again as f64, as FTS5's bm25() reads them;
         // `parse_field_weights` validated them above.
@@ -1232,18 +1361,32 @@ impl FtsIndexAttachment {
         let identity_lo_field =
             schema_builder.add_u64_field(IDENTITY_LO_FIELD, tantivy::schema::FAST);
 
-        let mut text_fields = Vec::with_capacity(text_count);
+        let mut indexed_fields = Vec::with_capacity(text_count);
         for col in &cfg.columns[..text_count] {
-            let opts = tantivy::schema::TextOptions::default().set_indexing_options(
-                tantivy::schema::TextFieldIndexing::default()
-                    .set_tokenizer(&tokenizer_name)
-                    .set_index_option(tantivy::schema::IndexRecordOption::WithFreqsAndPositions),
-            );
-            let field = schema_builder.add_text_field(&col.name, opts);
-            text_fields.push((col.clone(), field));
+            let is_json = json_columns.contains(&col.name);
+            let tokenizer = if is_json {
+                json_tokenizer
+            } else {
+                &tokenizer_name
+            };
+            let indexing = TextFieldIndexing::default()
+                .set_tokenizer(tokenizer)
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+            let field = if is_json {
+                let options = JsonObjectOptions::default()
+                    .set_indexing_options(indexing)
+                    .set_fast(None);
+                schema_builder.add_json_field(&col.name, options)
+            } else {
+                schema_builder.add_text_field(
+                    &col.name,
+                    TextOptions::default().set_indexing_options(indexing),
+                )
+            };
+            indexed_fields.push((col.clone(), field));
         }
         let fts5 = fts5_scoring.then(|| fts5_bm25::Fts5Scoring {
-            fields: text_fields
+            fields: indexed_fields
                 .iter()
                 .map(|(col, field)| (*field, fts5_weights.get(&col.name).copied().unwrap_or(1.0)))
                 .collect(),
@@ -1254,67 +1397,13 @@ impl FtsIndexAttachment {
 
         let schema = schema_builder.build();
 
-        // Build query patterns for FTS
-        // Order matters: more specific patterns should come first
-        // The query names the text columns only: an `extra_tokens` column is
-        // counted, never searched.
-        let cols = cfg.columns[..text_count]
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        // Pattern 0: score with ORDER BY DESC LIMIT
-        let score_pattern = format!(
-            "SELECT fts_score({}, ?) as score FROM {} ORDER BY score DESC LIMIT ?",
-            cols, cfg.table_name
-        );
-        // Pattern 1: combined + ORDER BY DESC + LIMIT (most specific)
-        let combined_ordered_limit = format!(
-            "SELECT fts_score({}, ?1) as score FROM {} WHERE fts_match({}, ?1) ORDER BY score DESC LIMIT ?",
-            cols, cfg.table_name, cols
-        );
-        // Pattern 2: combined + ORDER BY DESC (no LIMIT)
-        let combined_ordered = format!(
-            "SELECT fts_score({}, ?1) as score FROM {} WHERE fts_match({}, ?1) ORDER BY score DESC",
-            cols, cfg.table_name, cols
-        );
-        // Pattern 3: combined + LIMIT (no ORDER BY)
-        let combined_limit = format!(
-            "SELECT fts_score({}, ?1) as score FROM {} WHERE fts_match({}, ?1) LIMIT ?",
-            cols, cfg.table_name, cols
-        );
-        // Pattern 4: combined (no ORDER BY, no LIMIT)
-        let combined = format!(
-            "SELECT fts_score({}, ?1) as score FROM {} WHERE fts_match({}, ?1)",
-            cols, cfg.table_name, cols
-        );
-        // Pattern 5: match + LIMIT
-        let match_limit = format!(
-            "SELECT * FROM {} WHERE fts_match({}, ?) LIMIT ?",
-            cfg.table_name, cols
-        );
-        // Pattern 6: match (no LIMIT)
-        let match_pattern = format!(
-            "SELECT * FROM {} WHERE fts_match({}, ?)",
-            cfg.table_name, cols
-        );
-        let patterns = parse_patterns(&[
-            &score_pattern,          // 0
-            &combined_ordered_limit, // 1
-            &combined_ordered,       // 2
-            &combined_limit,         // 3
-            &combined,               // 4
-            &match_limit,            // 5
-            &match_pattern,          // 6
-        ])?;
         Ok(Self {
             cfg,
             schema,
             rowid_field,
             identity_hi_field,
             identity_lo_field,
-            text_fields,
+            indexed_fields,
             patterns,
             field_weights,
             ngram_window,
@@ -1325,6 +1414,70 @@ impl FtsIndexAttachment {
             shared: Arc::new(FtsShared::default()),
         })
     }
+}
+
+/// The SQL of the query patterns of an FTS index on `cfg`, more specific
+/// patterns first.
+fn query_pattern_sql(cfg: &IndexMethodConfiguration) -> [String; 7] {
+    let extra_tokens = cfg
+        .parameters
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case("extra_tokens"));
+    let text_count = cfg.columns.len().saturating_sub(usize::from(extra_tokens));
+    let cols = cfg.columns[..text_count]
+        .iter()
+        .map(|c| crate::util::quote_identifier(&c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = crate::util::quote_identifier(&cfg.table_name);
+    let score = format!("fts_score({cols}, ?1) as score FROM {table}");
+    let fts_match = format!("WHERE fts_match({cols}, ?1)");
+    [
+        // 0: score with ORDER BY DESC LIMIT
+        format!("SELECT fts_score({cols}, ?) as score FROM {table} ORDER BY score DESC LIMIT ?"),
+        // 1: combined + ORDER BY DESC + LIMIT (most specific)
+        format!("SELECT {score} {fts_match} ORDER BY score DESC LIMIT ?"),
+        // 2: combined + ORDER BY DESC (no LIMIT)
+        format!("SELECT {score} {fts_match} ORDER BY score DESC"),
+        // 3: combined + LIMIT (no ORDER BY)
+        format!("SELECT {score} {fts_match} LIMIT ?"),
+        // 4: combined (no ORDER BY, no LIMIT)
+        format!("SELECT {score} {fts_match}"),
+        // 5: match + LIMIT
+        format!("SELECT * FROM {table} WHERE fts_match({cols}, ?) LIMIT ?"),
+        // 6: match (no LIMIT)
+        format!("SELECT * FROM {table} WHERE fts_match({cols}, ?)"),
+    ]
+}
+
+fn parse_json_fields(value: Option<&Value>, columns: &[IndexColumn]) -> Result<HashSet<String>> {
+    let mut names = HashSet::default();
+    let Some(value) = value else {
+        return Ok(names);
+    };
+    let Value::Text(value) = value else {
+        return Err(LimboError::ParseError(
+            "FTS json_fields must be a comma-separated list of indexed columns".into(),
+        ));
+    };
+    let value = value.as_str().trim_matches(|c| c == '\'' || c == '"');
+    for name in value.split(',').map(str::trim) {
+        if name.is_empty() {
+            return Err(LimboError::ParseError(
+                "empty column name in FTS json_fields".into(),
+            ));
+        }
+        let column = columns
+            .iter()
+            .find(|col| col.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| LimboError::ParseError(format!("unknown FTS JSON column '{name}'")))?;
+        if !names.insert(column.name.clone()) {
+            return Err(LimboError::ParseError(format!(
+                "duplicate FTS JSON column '{name}'"
+            )));
+        }
+    }
+    Ok(names)
 }
 
 impl IndexMethodAttachment for FtsIndexAttachment {
@@ -1346,32 +1499,66 @@ impl IndexMethodAttachment for FtsIndexAttachment {
         Ok(Box::new(FtsCursor::new(self)))
     }
 
-    fn check_column_rename(&self, old: &str, _new: &str) -> Result<()> {
-        // The index names its columns in its definition and in its WITH
-        // clause (`weights`, `extra_tokens`), and names its Tantivy fields
-        // after them. A rename would leave an index the next open cannot
-        // attach, or one whose fields clash with those it keeps.
-        if self
+    fn backing_schema(&self) -> BackingSchema {
+        FtsStore::new(&self.cfg.index_name).schema
+    }
+
+    fn result_column(
+        &self,
+        pattern: &ast::Expr,
+        parameters: &HashMap<i32, ast::Expr>,
+    ) -> Option<Box<ast::Expr>> {
+        let mut result = crate::util::try_substitute_parameters(pattern, parameters)?;
+        let ast::Expr::FunctionCall { name, args, .. } = result.as_mut() else {
+            return Some(result);
+        };
+        if !name.as_str().eq_ignore_ascii_case("fts_score") {
+            return Some(result);
+        }
+        let ast::Expr::Literal(ast::Literal::String(fields)) =
+            parameters.get(&crate::util::FTS_FIELD_PARAMETER)?
+        else {
+            return None;
+        };
+        let mut selected = Vec::new();
+        for field in fields.trim_matches('\'').split(',') {
+            selected.push(args.get(field.parse::<usize>().ok()?)?.clone());
+        }
+        selected.push(args.last()?.clone());
+        *args = selected;
+        Some(result)
+    }
+
+    fn rename_column(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
+        if !self
             .cfg
             .columns
             .iter()
-            .any(|column| column.name.eq_ignore_ascii_case(old))
+            .any(|column| column.name.eq_ignore_ascii_case(from))
         {
-            return Err(LimboError::ParseError(format!(
-                "cannot rename column {old}: FTS index {} names it. Drop the index, rename the column, then create the index again",
-                self.cfg.index_name
-            )));
+            return Ok(None);
         }
-        Ok(())
-    }
-
-    fn scalar_match_error(&self) -> Option<String> {
-        self.fts5.as_ref().map(|_| {
-            format!(
-                "fts_match on the columns of FTS index {} is answered only by that index, which reads FTS5's query syntax: this statement's shape does not use the index",
-                self.cfg.index_name
-            )
-        })
+        let mut cfg = self.cfg.clone();
+        for column in &mut cfg.columns {
+            if column.name.eq_ignore_ascii_case(from) {
+                column.name = to.to_string();
+            }
+        }
+        if let Some((_, Value::Text(weights))) = cfg
+            .parameters
+            .iter_mut()
+            .find(|(key, _)| key.eq_ignore_ascii_case("weights"))
+        {
+            if let Some(renamed_weights) = rename_column_in_weights(weights.as_str(), from, to)? {
+                *weights = crate::types::Text::new(renamed_weights);
+            }
+        }
+        Ok(Some(Arc::new(FtsIndexAttachment::new(dialect, cfg)?)))
     }
 }
 
@@ -1381,8 +1568,8 @@ const FTS_PATTERN_COMBINED_ORDERED_LIMIT: i64 = 1;
 const FTS_PATTERN_COMBINED_ORDERED: i64 = 2;
 const FTS_PATTERN_COMBINED_LIMIT: i64 = 3;
 const FTS_PATTERN_COMBINED: i64 = 4;
-const FTS_PATTERN_MATCH_LIMIT: i64 = 5;
-const FTS_PATTERN_MATCH: i64 = 6;
+pub(crate) const FTS_PATTERN_MATCH_LIMIT: i64 = 5;
+pub(crate) const FTS_PATTERN_MATCH: i64 = 6;
 
 fn bounded_query_limit(limit: Option<i64>, live_docs: u64) -> usize {
     let live_docs = usize::try_from(live_docs).unwrap_or(usize::MAX);
@@ -1438,8 +1625,14 @@ enum FtsState {
     /// No control row: rewinding to tell an empty store from one written
     /// by the pre-registry FTS implementation (which is refused).
     ProbeFormat { rewound: bool },
-    /// Range-scanning the visible `(SEGMENT, *)` registry rows.
-    ScanSegments { seeked: bool, advance_pending: bool },
+    /// Range-scanning the visible `(SEGMENT, *)` registry rows. `seen`
+    /// holds the ids that this scan put in `scan_descriptors`, so that a
+    /// duplicate row is found without a search through all of them.
+    ScanSegments {
+        seeked: bool,
+        advance_pending: bool,
+        seen: HashSet<SegmentId>,
+    },
     /// Range-scanning the visible tombstone rows.
     ScanTombs { seeked: bool, advance_pending: bool },
     /// Loading chunk rows for visible segments absent from the byte cache.
@@ -1605,7 +1798,7 @@ pub struct FtsCursor {
     mapped_files: bool,
     /// The terms a one-token prefix expands to (prefix.rs).
     max_expansions: usize,
-    text_fields: Vec<(IndexColumn, Field)>,
+    indexed_fields: Vec<(IndexColumn, Field)>,
     /// The user-visible index name, for error messages.
     index_name: String,
     store: FtsStore,
@@ -1688,9 +1881,9 @@ impl FtsCursor {
     /// Creates a new FTS cursor with the given configuration.
     fn new(attachment: &FtsIndexAttachment) -> Self {
         let store = FtsStore::new(&attachment.cfg.index_name);
-        let text_fields = attachment.text_fields.clone();
-        let default_fields: Vec<Field> = text_fields.iter().map(|(_, f)| *f).collect();
-        let field_boosts: Vec<(Field, f32)> = text_fields
+        let indexed_fields = attachment.indexed_fields.clone();
+        let default_fields: Vec<Field> = indexed_fields.iter().map(|(_, f)| *f).collect();
+        let field_boosts: Vec<(Field, f32)> = indexed_fields
             .iter()
             .filter_map(|(col, field)| {
                 attachment
@@ -1709,7 +1902,7 @@ impl FtsCursor {
             remove_diacritics: attachment.remove_diacritics,
             mapped_files: attachment.mapped_files,
             max_expansions: attachment.max_expansions,
-            text_fields,
+            indexed_fields,
             index_name: attachment.cfg.index_name.clone(),
             store,
             default_fields,
@@ -1793,11 +1986,13 @@ impl FtsCursor {
                     // and its base rows must not commit without their index
                     // entries.
                     return Err(LimboError::Raise(
-                        turso_parser::ast::ResolveType::Abort,
-                        "statement already has an open writer on this FTS index; \
-                         a trigger cannot write the FTS-indexed table its firing \
-                         statement is writing"
-                            .to_string(),
+                        crate::ast::ResolveType::Abort,
+                        Box::new(LimboError::Constraint(
+                            "statement already has an open writer on this FTS index; \
+                             a trigger cannot write the FTS-indexed table its firing \
+                             statement is writing"
+                                .to_string(),
+                        )),
                     ));
                 }
                 // A claim from another (or dead) connection: cross-connection
@@ -1858,16 +2053,20 @@ impl FtsCursor {
         if let Some(parsers) = parsers.as_ref() {
             return parsers.clone();
         }
+        let built = self.parsers_for(self.default_fields.clone());
+        *parsers = Some(built.clone());
+        built
+    }
+
+    fn parsers_for(&self, fields: Vec<Field>) -> (Arc<QueryParser>, Arc<QueryParser>) {
         let tokenizers = TokenizerManager::default();
         register_tokenizers_into(&tokenizers, self.ngram_window, self.remove_diacritics);
-        let plain = QueryParser::new(self.schema.clone(), self.default_fields.clone(), tokenizers);
+        let plain = QueryParser::new(self.schema.clone(), fields, tokenizers);
         let mut boosted = plain.clone();
         for &(field, boost) in &self.field_boosts {
             boosted.set_field_boost(field, boost);
         }
-        let built = (Arc::new(boosted), Arc::new(plain));
-        *parsers = Some(built.clone());
-        built
+        (Arc::new(boosted), Arc::new(plain))
     }
 
     /// The query's grammar tree with each one-token prefix replaced by the
@@ -1876,6 +2075,7 @@ impl FtsCursor {
     fn expand_prefixes(
         &self,
         query_str: &str,
+        fields: &[Field],
         readers: &[SegmentReader],
     ) -> Result<Option<tantivy::query_grammar::UserInputAst>> {
         let (ast, errors) = tantivy::query_grammar::parse_query_lenient(query_str);
@@ -1883,7 +2083,7 @@ impl FtsCursor {
             return Ok(None);
         }
         let analyzers = self
-            .text_fields
+            .indexed_fields
             .iter()
             .map(|(_, field)| {
                 let analyzer = index_analyzer(
@@ -1897,7 +2097,7 @@ impl FtsCursor {
             .collect();
         prefix::Expander {
             schema: &self.schema,
-            default_fields: &self.default_fields,
+            default_fields: fields,
             analyzers,
             readers,
             max_expansions: self.max_expansions,
@@ -1939,14 +2139,20 @@ impl FtsCursor {
         if !segment.deleted.is_empty() {
             files.insert(
                 PathBuf::from(tombstone_del_file_name(&segment.id())),
-                OwnedBytes::new(with_tantivy_footer(alive_bitset_bytes(
+                directory::owned_bytes(Arc::new(with_tantivy_footer(alive_bitset_bytes(
                     segment.descriptor.max_doc,
                     &segment.deleted,
-                ))?),
+                    &self.allocator,
+                )?)?)),
             );
         }
         let scratch = self.shared.scratch_index(&self.schema)?;
-        let meta_json = synthesize_meta_json(&scratch, &self.schema, &[segment.meta_spec()])?;
+        let meta_json = synthesize_meta_json(
+            &scratch,
+            &self.schema,
+            &[segment.meta_spec()],
+            &self.allocator,
+        )?;
         let index = Index::open(SnapshotDirectory::new(files, meta_json))
             .map_err(|e| LimboError::InternalError(format!("FTS snapshot open: {e}")))?;
         let meta = index
@@ -2130,6 +2336,7 @@ impl FtsCursor {
                     self.state = FtsState::ScanSegments {
                         seeked: false,
                         advance_pending: false,
+                        seen: HashSet::default(),
                     };
                 }
                 FtsState::ProbeFormat { rewound } => {
@@ -2192,12 +2399,16 @@ impl FtsCursor {
                 FtsState::ScanSegments {
                     seeked,
                     advance_pending,
+                    seen,
                 } => {
                     let cursor = self.fts_dir_cursor.as_mut().ok_or_else(|| {
                         LimboError::InternalError("cursor not initialized".into())
                     })?;
                     if !*seeked {
-                        // The `fts2/gc/` rows sort right before the registry.
+                        turso_debug_assert!(
+                            self.scan_descriptors.is_empty() && seen.is_empty(),
+                            "FTS registry scan started with descriptors of another scan"
+                        );
                         let seek_key = seek_key_for_path(FTS2_GC_PREFIX)?;
                         let seek_result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(seek_key.as_record_ref()),
@@ -2264,11 +2475,7 @@ impl FtsCursor {
                     // Duplicate segment ids in one searcher trip a
                     // SearcherGeneration assert inside Tantivy; dedupe the
                     // registry scan defensively.
-                    if self
-                        .scan_descriptors
-                        .iter()
-                        .all(|existing| existing.segment_id != segment_id)
-                    {
+                    if seen.insert(segment_id) {
                         self.scan_descriptors.push(descriptor);
                     } else {
                         let existing = self
@@ -2397,13 +2604,18 @@ impl FtsCursor {
                     }
                     if segment_done {
                         let descriptor = &self.scan_descriptors[descriptor_idx];
-                        let files = assemble_segment_files(descriptor, std::mem::take(chunks))?;
+                        let files = assemble_segment_files(
+                            descriptor,
+                            std::mem::take(chunks),
+                            &self.allocator,
+                        )?;
                         let identities = decode_identities(
                             &self.shared,
                             &self.schema,
                             descriptor.segment_id,
                             descriptor.max_doc,
-                            &files,
+                            &files.files,
+                            &self.allocator,
                         )?;
                         // A committed segment's files are written once and
                         // mapped; this transaction's own segments are not.
@@ -2416,7 +2628,7 @@ impl FtsCursor {
                                 self.database_id,
                                 &self.index_name,
                             ) {
-                                match mapped.write(descriptor, &files, &identities) {
+                                match mapped.write(descriptor, &files.files, &identities) {
                                     Ok((files, identities)) => {
                                         written = Some(SegmentData::mapped(files, identities));
                                     }
@@ -2572,6 +2784,7 @@ impl FtsCursor {
                             descriptor.segment_id,
                             descriptor.max_doc,
                             &files,
+                            &self.allocator,
                         )
                         .map_err(|error| tracing::warn!(%error, "FTS mapped segment unreadable"))
                         .ok()?;
@@ -2639,6 +2852,7 @@ impl FtsCursor {
             self.state = FtsState::ScanSegments {
                 seeked: false,
                 advance_pending: false,
+                seen: HashSet::default(),
             };
         }
         self.probe_only = false;
@@ -2773,7 +2987,8 @@ impl FtsCursor {
         self.register_tokenizers(&index);
         let segment_id = self.mint_segment_id();
         let segment = index.segment(index.new_segment_meta(segment_id, 0));
-        let mut writer = SegmentWriter::for_segment(DEFAULT_MEMORY_BUDGET_BYTES, segment)
+        let memory_budget = Self::segment_memory_budget(self.doc_buffer.len());
+        let mut writer = SegmentWriter::for_segment(memory_budget, segment)
             .map_err(|e| build_dir.write_error(e, "FTS segment writer"))?;
         let identity_base = self.mint_identity_base();
         let mut added = 0u32;
@@ -2816,6 +3031,22 @@ impl FtsCursor {
         );
         let captured = build_dir.captured_files();
         segment_rows_from_files(segment_id, max_doc, captured, identities)
+    }
+
+    /// The memory budget of the segment writer for `doc_count` buffered
+    /// documents.
+    ///
+    /// Tantivy uses the budget only to size the initial hash table of terms:
+    /// the largest power of two from 2^10 to 2^19 entries of 8 bytes that
+    /// is less than a third of the budget. The table grows when it is half
+    /// full, and the writer sorts the terms before it writes them, so the
+    /// size does not change the segment files. Each build fills the table
+    /// and `finalize` reads all of it, so a table that is too large for the
+    /// batch makes the build slow.
+    fn segment_memory_budget(doc_count: usize) -> usize {
+        doc_count
+            .saturating_mul(SEGMENT_MEMORY_BUDGET_BYTES_PER_DOC)
+            .clamp(MIN_SEGMENT_MEMORY_BUDGET_BYTES, DEFAULT_MEMORY_BUDGET_BYTES)
     }
 
     /// Drive the in-flight publication (row deletions, then row inserts,
@@ -3087,9 +3318,9 @@ impl FtsCursor {
     /// The segments one step of `OPTIMIZE INDEX name LIMIT bytes` rewrites.
     /// Segments that hold tombstones come first, smallest first while their
     /// bytes stay within `limit`; the smallest is taken even when it alone
-    /// passes the limit, so a purge always makes progress. With none, the
-    /// small segments the write path's merge would choose
-    /// (`small_candidates`).
+    /// passes the limit, so a purge always makes progress. With no tombstones,
+    /// merge clean segments only when the smaller inputs together cover at
+    /// least half the largest input (`small_candidates`).
     fn step_candidates(&self, limit: u64) -> HashSet<SegmentId> {
         let mut tombstoned: Vec<&LoadedSegment> = self
             .segments
@@ -3677,12 +3908,19 @@ impl FtsCursor {
             let inverted = segment_reader
                 .inverted_index(self.rowid_field)
                 .map_err(|e| LimboError::InternalError(format!("FTS rowid lookup: {e}")))?;
-            let Some(mut postings) = inverted
-                .read_postings(&term, IndexRecordOption::Basic)
+            // This is what `read_postings` does. But `read_postings` returns
+            // `Option<SegmentPostings>`, which is about 2 KB and is moved
+            // also when the segment does not have the rowid. Usually only one
+            // segment has it.
+            let Some(term_info) = inverted
+                .get_term_info(&term)
                 .map_err(|e| LimboError::InternalError(format!("FTS rowid postings: {e}")))?
             else {
                 continue;
             };
+            let mut postings = inverted
+                .read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)
+                .map_err(|e| LimboError::InternalError(format!("FTS rowid postings: {e}")))?;
             loop {
                 let doc_id = postings.doc();
                 if doc_id == TERMINATED {
@@ -3699,9 +3937,9 @@ impl FtsCursor {
         Ok(hits)
     }
 
-    fn constant_integer_expression(expr: &turso_parser::ast::Expr) -> Option<i64> {
+    fn constant_integer_expression(expr: &crate::ast::Expr) -> Option<i64> {
         match expr {
-            turso_parser::ast::Expr::Parenthesized(expressions) if expressions.len() == 1 => {
+            crate::ast::Expr::Parenthesized(expressions) if expressions.len() == 1 => {
                 Self::constant_integer_expression(&expressions[0])
             }
             _ => match crate::util::parse_signed_number(expr).ok()? {
@@ -3851,6 +4089,7 @@ fn decode_identities(
     segment_id: SegmentId,
     max_doc: u32,
     files: &HashMap<String, OwnedBytes>,
+    allocator: &DynAllocator,
 ) -> Result<SegmentIdentities> {
     let by_path = files
         .iter()
@@ -3862,6 +4101,7 @@ fn decode_identities(
         segment_id,
         max_doc,
         by_path,
+        allocator,
     )
 }
 
@@ -3875,10 +4115,12 @@ fn read_segment_identities(
     segment_id: SegmentId,
     max_doc: u32,
     files: HashMap<PathBuf, OwnedBytes>,
+    allocator: &DynAllocator,
 ) -> Result<SegmentIdentities> {
     let spec = SegmentMetaSpec::new(segment_id, max_doc, 0);
-    let meta_json = synthesize_meta_json(scratch, schema, &[spec])?;
-    let index = Index::open(SnapshotDirectory::new(files, meta_json))
+    let meta_json = synthesize_meta_json(scratch, schema, &[spec], allocator)?;
+    let directory = SnapshotDirectory::new(files, meta_json);
+    let index = Index::open(directory)
         .map_err(|e| LimboError::InternalError(format!("FTS segment open: {e}")))?;
     let meta = index
         .searchable_segment_metas()
@@ -3921,8 +4163,9 @@ fn read_segment_identities(
 fn assemble_segment_files(
     descriptor: &SegmentDescriptor,
     mut chunks: HashMap<u32, HashMap<i64, Vec<u8>>>,
-) -> Result<HashMap<String, OwnedBytes>> {
-    let mut files: HashMap<String, OwnedBytes> = HashMap::default();
+    allocator: &DynAllocator,
+) -> Result<ResidentFiles> {
+    let mut files = ResidentFiles::default();
     for (file_ord, entry) in descriptor.files.iter().enumerate() {
         let file_ord = file_ord as u32;
         let chunk_map = chunks.remove(&file_ord).ok_or_else(|| {
@@ -3940,7 +4183,7 @@ fn assemble_segment_files(
                 entry.num_chunks
             )));
         }
-        let assembled = assemble_chunks(std::path::Path::new(&entry.name), chunk_map)?;
+        let assembled = assemble_chunks(std::path::Path::new(&entry.name), chunk_map, allocator)?;
         if assembled.len() as u64 != entry.size {
             return Err(LimboError::Corrupt(format!(
                 "FTS segment file {} has {} bytes but the descriptor records {}",
@@ -3949,7 +4192,7 @@ fn assemble_segment_files(
                 entry.size
             )));
         }
-        files.insert(entry.name.clone(), OwnedBytes::new(assembled));
+        files.insert(entry.name.clone(), assembled);
     }
     if !chunks.is_empty() {
         return Err(LimboError::Corrupt(format!(
@@ -3961,12 +4204,12 @@ fn assemble_segment_files(
 }
 
 /// Concatenate one file's chunk rows (`chunk_no` → bytes) into whole bytes.
-///
-/// The chunks are written straight into the shared allocation: building a
-/// `Vec` first and converting it with `Arc::from` would copy every byte a
-/// second time and hold both copies at once. Each chunk is dropped as soon
-/// as it has been copied, so peak memory is the file plus one chunk.
-fn assemble_chunks(path: &std::path::Path, mut chunks: HashMap<i64, Vec<u8>>) -> Result<Arc<[u8]>> {
+#[turso_macros::allocation_site(crate::alloc::FtsAllocationSite::AssembleBuffer)]
+fn assemble_chunks(
+    path: &std::path::Path,
+    mut chunks: HashMap<i64, Vec<u8>>,
+    allocator: &DynAllocator,
+) -> Result<FileBytes> {
     let max_chunk =
         chunks.keys().max().copied().ok_or_else(|| {
             LimboError::Corrupt(format!("FTS file {} has no chunks", path.display()))
@@ -3977,10 +4220,12 @@ fn assemble_chunks(path: &std::path::Path, mut chunks: HashMap<i64, Vec<u8>>) ->
             path.display()
         )));
     }
-    let total: usize = chunks.values().map(Vec::len).sum();
-    let mut assembled = Arc::<[u8]>::new_uninit_slice(total);
-    let buffer = Arc::get_mut(&mut assembled).expect("a freshly allocated Arc is unique");
-    let mut offset = 0;
+    let total = chunks.values().try_fold(0usize, |total, chunk| {
+        total
+            .checked_add(chunk.len())
+            .ok_or(LimboError::OutOfMemory)
+    })?;
+    let mut assembled = DynVec::try_with_capacity_in(total, allocator.clone())?;
     for chunk_no in 0..=max_chunk {
         let data = chunks.remove(&chunk_no).ok_or_else(|| {
             LimboError::Corrupt(format!(
@@ -3989,10 +4234,7 @@ fn assemble_chunks(path: &std::path::Path, mut chunks: HashMap<i64, Vec<u8>>) ->
                 chunk_no
             ))
         })?;
-        for (slot, byte) in buffer[offset..offset + data.len()].iter_mut().zip(&data) {
-            slot.write(*byte);
-        }
-        offset += data.len();
+        assembled.try_extend(data)?;
     }
     if !chunks.is_empty() {
         // Keys outside `0..=max_chunk` (a negative chunk number next to
@@ -4004,14 +4246,10 @@ fn assemble_chunks(path: &std::path::Path, mut chunks: HashMap<i64, Vec<u8>>) ->
         )));
     }
     turso_assert!(
-        offset == total,
+        assembled.len() == total,
         "FTS chunk assembly must write exactly the bytes it counted"
     );
-    // SAFETY: `total` is the sum of every chunk's length and every chunk was
-    // consumed by the loop above exactly once, writing `total` bytes
-    // contiguously from offset 0 (asserted), so every byte of the slice is
-    // initialized.
-    Ok(unsafe { assembled.assume_init() })
+    Ok(Arc::new(assembled))
 }
 
 /// Turn a built segment's captured files into a `LoadedSegment` plus its
@@ -4020,10 +4258,10 @@ fn assemble_chunks(path: &std::path::Path, mut chunks: HashMap<i64, Vec<u8>>) ->
 /// names every component `<segment uuid>.<ext>`; the bytes never carry the
 /// id, so a rename is all a merged segment needs to take a minted id.
 fn rename_segment_files(
-    files: HashMap<PathBuf, Arc<[u8]>>,
+    files: HashMap<PathBuf, FileBytes>,
     from: &SegmentId,
     to: &SegmentId,
-) -> Result<HashMap<PathBuf, Arc<[u8]>>> {
+) -> Result<HashMap<PathBuf, FileBytes>> {
     let from = from.uuid_string();
     let to = to.uuid_string();
     files
@@ -4053,7 +4291,7 @@ fn merge_into_segment(
     schema: &Schema,
     segment_id: SegmentId,
 ) -> Result<MergeOutcome> {
-    let build_dir = BuildDirectory::new(allocator);
+    let build_dir = BuildDirectory::new(allocator.clone());
     let merged_index = tantivy::indexer::merge_filtered_segments(
         inputs,
         IndexSettings::default(),
@@ -4082,8 +4320,9 @@ fn merge_into_segment(
         merged_meta.max_doc(),
         captured
             .iter()
-            .map(|(path, bytes)| (path.clone(), OwnedBytes::new(Arc::clone(bytes))))
+            .map(|(path, bytes)| (path.clone(), directory::owned_bytes(Arc::clone(bytes))))
             .collect(),
+        &allocator,
     )?;
     let (segment, rows) =
         segment_rows_from_files(segment_id, merged_meta.max_doc(), captured, identities)?;
@@ -4155,7 +4394,7 @@ fn run_off_the_writer(work: impl FnOnce() + Send + 'static) {
 fn segment_rows_from_files(
     segment_id: SegmentId,
     max_doc: u32,
-    captured: HashMap<PathBuf, Arc<[u8]>>,
+    captured: HashMap<PathBuf, FileBytes>,
     identities: SegmentIdentities,
 ) -> Result<(Option<LoadedSegment>, Vec<PendingRow>)> {
     let mut file_names: Vec<String> = captured
@@ -4166,7 +4405,7 @@ fn segment_rows_from_files(
     file_names.sort();
     let mut inserts = Vec::new();
     let mut entries = Vec::new();
-    let mut data_files: HashMap<String, OwnedBytes> = HashMap::default();
+    let mut data_files = ResidentFiles::default();
     for (file_ord, name) in file_names.into_iter().enumerate() {
         let bytes = captured
             .get(std::path::Path::new(&name))
@@ -4181,7 +4420,7 @@ fn segment_rows_from_files(
             num_chunks: rows.len() as u32,
         });
         inserts.extend(rows);
-        data_files.insert(name, OwnedBytes::new(Arc::clone(bytes)));
+        data_files.insert(name, Arc::clone(bytes));
     }
     let descriptor = SegmentDescriptor {
         segment_id,
@@ -4434,7 +4673,7 @@ impl IndexMethodCursor for FtsCursor {
         result
     }
 
-    /// Buffers a document for the next segment build. Values are text
+    /// Buffers a document for the next segment build. Values are indexed
     /// columns followed by rowid.
     fn insert(&mut self, values: &[Register]) -> IOResultOr<()> {
         self.claim_writer_slot()?;
@@ -4454,7 +4693,14 @@ impl IndexMethodCursor for FtsCursor {
         let mut doc = TantivyDocument::default();
         doc.add_i64(self.rowid_field, rowid);
 
-        for ((_col, field), reg) in self.text_fields.iter().zip(&values[..values.len() - 1]) {
+        for ((col, field), reg) in self.indexed_fields.iter().zip(&values[..values.len() - 1]) {
+            if matches!(
+                self.schema.get_field_entry(*field).field_type(),
+                FieldType::JsonObject(_)
+            ) {
+                add_json_value(&mut doc, *field, &col.name, reg)?;
+                continue;
+            }
             match reg {
                 Register::Value(Value::Text(t)) => {
                     doc.add_text(*field, t.as_str());
@@ -4618,8 +4864,7 @@ impl IndexMethodCursor for FtsCursor {
                     }
                     _ => None,
                 };
-                coerced
-                    .ok_or_else(|| LimboError::Constraint("datatype mismatch (19)".to_string()))?
+                coerced.ok_or(LimboError::DatatypeMismatch)?
             } else {
                 return Err(LimboError::InternalError(
                     "FTS query_start: LIMIT pattern selected but no limit value captured"
@@ -4643,6 +4888,28 @@ impl IndexMethodCursor for FtsCursor {
             query => query.to_string(),
         };
 
+        let fields = match values.last().map(Register::get_value) {
+            Some(Value::Text(fields)) => fields.as_str(),
+            _ => {
+                return Err(LimboError::InternalError(
+                    "FTS query_start: missing indexed fields".into(),
+                )
+                .into())
+            }
+        };
+        let selected_fields = fields
+            .split(',')
+            .map(|field| {
+                field
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| self.default_fields.get(i).copied())
+                    .ok_or_else(|| {
+                        LimboError::InternalError("FTS query_start: invalid field".into())
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         if let (Some(fts5), Some(analyzer)) = (&self.fts5, &self.fts5_analyzer) {
             if query_str.len() > FTS_MAX_QUERY_BYTES {
                 return Err(LimboError::InternalError(format!(
@@ -4658,9 +4925,16 @@ impl IndexMethodCursor for FtsCursor {
                 .iter()
                 .map(|segment| (segment.id(), &segment.deleted))
                 .collect();
+            let mut scoring = std::borrow::Cow::Borrowed(fts5.as_ref());
+            if selected_fields.len() != fts5.fields.len() {
+                scoring
+                    .to_mut()
+                    .fields
+                    .retain(|(field, _)| selected_fields.contains(field));
+            }
             let mut hits = fts5_bm25::search(
                 searcher.segment_readers(),
-                fts5,
+                &scoring,
                 &clauses,
                 &self.rowid_readers,
                 &deleted,
@@ -4680,10 +4954,11 @@ impl IndexMethodCursor for FtsCursor {
             return Ok(IOResult::Done(!self.current_hits.is_empty()));
         }
 
-        let parser = self
-            .cached_parser
-            .as_deref()
-            .expect("parser built with the searcher");
+        let (parser, plain_parser) = if selected_fields.len() == self.default_fields.len() {
+            self.query_parsers()
+        } else {
+            self.parsers_for(selected_fields.clone())
+        };
 
         // Bound the query string before it reaches Tantivy's recursive
         // parser: a few KiB of nested parentheses would otherwise burn
@@ -4714,12 +4989,13 @@ impl IndexMethodCursor for FtsCursor {
             }
         }
         // A one-token prefix, `"w"*` or `w*`, as the union of its terms (prefix.rs).
-        let expanded = self.expand_prefixes(&query_str, searcher.segment_readers())?;
+        let expanded =
+            self.expand_prefixes(&query_str, &selected_fields, searcher.segment_readers())?;
         let parse = |parser: &QueryParser| match &expanded {
             Some(ast) => parser.build_query_from_user_input_ast_lenient(ast.clone()),
             None => parser.parse_query_lenient(&query_str),
         };
-        let (query, parse_errors) = parse(parser);
+        let (query, parse_errors) = parse(&parser);
         if let Some(error) = parse_errors.first() {
             return Err(LimboError::InternalError(format!("FTS parse error: {error:?}")).into());
         }
@@ -4727,7 +5003,7 @@ impl IndexMethodCursor for FtsCursor {
         // The query parsed again without field boosts shows which parts are bare terms.
         let plain = (sum_union::has_candidate(query.as_ref())
             || conjunction::has_candidate(query.as_ref()))
-        .then(|| unwrap_single_clause(parse(&self.query_parsers().1).0));
+        .then(|| unwrap_single_clause(parse(&plain_parser).0));
         // `+(a:w b:w)` inside an AND seeks each field instead of buffering a window (sum_union.rs).
         let query = match &plain {
             Some(plain) if sum_union::has_candidate(query.as_ref()) => {
@@ -4872,9 +5148,16 @@ impl IndexMethodCursor for FtsCursor {
 
     /// Returns the column value for the current result (score or match indicator).
     fn query_column(&mut self, idx: usize) -> IOResultOr<Value> {
-        // Column 0 = score for fts_score, or 1 (true) for fts_match
-        if idx != 0 {
-            return Err(LimboError::InternalError("FTS: only column 0 supported".into()).into());
+        // Column 0 is the score for score queries, or 1 (true) for match queries.
+        // Column 1 is the score for match queries.
+        if idx != 0
+            && !(idx == 1
+                && matches!(
+                    self.current_pattern,
+                    FTS_PATTERN_MATCH | FTS_PATTERN_MATCH_LIMIT
+                ))
+        {
+            return Err(LimboError::InternalError("FTS: column out of bounds".into()).into());
         }
 
         match self.current_pattern {
@@ -4890,8 +5173,15 @@ impl IndexMethodCursor for FtsCursor {
                     )
                     .into());
                 }
-                // For fts_match patterns, return 1 (true) - indicates this row matches
-                Ok(IOResult::Done(Value::from_i64(1)))
+                if idx == 0 {
+                    return Ok(IOResult::Done(Value::from_i64(1)));
+                }
+                let score = if let Some(stream) = &self.streaming_hits {
+                    f64::from(stream.current.unwrap().0)
+                } else {
+                    self.current_hits[self.hit_pos].0
+                };
+                Ok(IOResult::Done(Value::from_f64(score)))
             }
             FTS_PATTERN_SCORE
             | FTS_PATTERN_COMBINED
@@ -5250,6 +5540,33 @@ impl IndexMethodCursor for FtsCursor {
             merge_segments_skipped: Some(stats.merge_segments_skipped.load(Ordering::Relaxed)),
         }))
     }
+}
+
+fn add_json_value(
+    doc: &mut TantivyDocument,
+    field: Field,
+    column: &str,
+    value: &Register,
+) -> Result<()> {
+    let text = match value {
+        Register::Value(Value::Null) => return Ok(()),
+        Register::Value(Value::Text(text)) => text.as_str(),
+        _ => {
+            return Err(LimboError::InvalidArgument(format!(
+                "FTS JSON column '{column}' requires JSON text or NULL"
+            )))
+        }
+    };
+    let object: Option<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(text)
+        .map_err(|error| {
+            LimboError::InvalidArgument(format!(
+                "invalid JSON object in FTS column '{column}': {error}"
+            ))
+        })?;
+    if let Some(object) = object {
+        doc.add_field_value(field, &OwnedValue::from(object));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

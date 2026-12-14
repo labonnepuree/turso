@@ -1,5 +1,5 @@
+use crate::ast::{Expr, Operator, TableInternalId, UnaryOperator};
 use crate::{turso_assert, turso_assert_greater_than};
-use turso_parser::ast::{Expr, Operator, TableInternalId, UnaryOperator};
 
 use crate::{
     translate::{
@@ -31,7 +31,7 @@ pub(crate) fn rewrite_or_terms(
             continue;
         }
         let or_expr = where_clause[term_index].expr.clone();
-        let outer_join_table = where_clause[term_index].from_outer_join;
+        let term_origin = where_clause[term_index].origin;
 
         let or_branches = flatten_or_expr_owned(or_expr)?;
 
@@ -45,20 +45,21 @@ pub(crate) fn rewrite_or_terms(
             branch_parentheses.push(parenthesis_count);
         }
 
-        if outer_join_table.is_none() {
-            // Keep outer-join conditions attached to their join. A separate
-            // filter can remove the NULL row that the join must produce.
-            for expr in in_filters_implied_by_or_branches(&branch_terms, available_indexes) {
-                if !where_clause
-                    .iter()
-                    .any(|term| exprs_are_equivalent(&term.expr, &expr))
-                {
-                    where_clause.push(WhereTerm {
-                        expr,
-                        from_outer_join: None,
-                        consumed: false,
-                    });
-                }
+        for expr in in_filters_implied_by_or_branches(&branch_terms, available_indexes) {
+            if !where_clause
+                .iter()
+                .any(|term| exprs_are_equivalent(&term.expr, &expr))
+            {
+                where_clause.push(WhereTerm {
+                    expr,
+                    // The IN term comes from the same clause as the OR term. As a
+                    // WHERE term, an IN term derived from an ON clause could
+                    // remove rows that a later RIGHT or FULL JOIN must keep.
+                    // SQLite copies the origin the same way (transferJoinMarkings
+                    // in exprAnalyzeOrTerm, whereexpr.c).
+                    origin: term_origin,
+                    consumed: false,
+                });
             }
         }
 
@@ -102,7 +103,7 @@ pub(crate) fn rewrite_or_terms(
         for common_term in common_terms {
             where_clause.push(WhereTerm {
                 expr: common_term,
-                from_outer_join: outer_join_table,
+                origin: term_origin,
                 consumed: false,
             });
         }
@@ -244,12 +245,24 @@ fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
     let lhs_expr = unwrap_parens(lhs).ok()?;
     let rhs_expr = unwrap_parens(rhs).ok()?;
     match (lhs_expr, rhs_expr) {
-        (column @ Expr::Column { .. }, value) if literal_expr_can_be_copied(value) => {
-            Some((column, rhs))
-        }
-        (value, column @ Expr::Column { .. }) if literal_expr_can_be_copied(value) => {
-            Some((column, lhs))
-        }
+        (
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+            value,
+        ) if literal_expr_can_be_copied(value) => Some((column, rhs)),
+        (
+            value,
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+        ) if literal_expr_can_be_copied(value) => Some((column, lhs)),
         _ => None,
     }
 }
@@ -260,7 +273,7 @@ fn literal_expr_can_be_copied(expr: &Expr) -> bool {
         Expr::Unary(UnaryOperator::Negative | UnaryOperator::Positive, value) => {
             matches!(
                 unwrap_parens(value),
-                Ok(Expr::Literal(turso_parser::ast::Literal::Numeric(_)))
+                Ok(Expr::Literal(crate::ast::Literal::Numeric(_)))
             )
         }
         _ => false,
@@ -270,8 +283,8 @@ fn literal_expr_can_be_copied(expr: &Expr) -> bool {
 /// Selects the literal types that the rewrite copies into a new `IN` filter.
 ///
 /// `NULL` cannot satisfy `=`. The rewrite leaves all other literal types in the original expression.
-fn literal_can_be_copied(literal: &turso_parser::ast::Literal) -> bool {
-    use turso_parser::ast::Literal;
+fn literal_can_be_copied(literal: &crate::ast::Literal) -> bool {
+    use crate::ast::Literal;
 
     matches!(
         literal,
@@ -346,8 +359,8 @@ fn rebuild_or_expr_from_list(mut branches: Vec<Expr>) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::translate::plan::WhereTerm;
-    use turso_parser::ast::{self, Expr, Literal, Operator, TableInternalId};
+    use crate::ast::{self, Expr, Literal, Operator, TableInternalId};
+    use crate::translate::plan::{JoinOrigin, WhereTerm, WhereTermOrigin};
 
     #[test]
     fn common_and_terms_move_out_of_two_or_branches() -> Result<()> {
@@ -415,7 +428,7 @@ mod tests {
 
         let mut where_clause = vec![WhereTerm {
             expr: or_expr,
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 
@@ -517,7 +530,7 @@ mod tests {
 
         let mut where_clause = vec![WhereTerm {
             expr: or_expr,
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 
@@ -584,7 +597,7 @@ mod tests {
 
         let mut where_clause = vec![WhereTerm {
             expr: or_expr.clone(),
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 
@@ -603,9 +616,6 @@ mod tests {
 
     #[test]
     fn moved_outer_join_terms_keep_their_source_join() -> Result<()> {
-        // Test case with from_outer_join flag set;
-        // it should be retained in the new WhereTerms, for outer join correctness.
-
         let a_expr = Expr::Binary(
             Box::new(Expr::Column {
                 database: None,
@@ -653,13 +663,12 @@ mod tests {
 
         let mut where_clause = vec![WhereTerm {
             expr: or_expr,
-            from_outer_join: Some(TableInternalId::default()), // Set from_outer_join
+            origin: WhereTermOrigin::Join(JoinOrigin::Outer(TableInternalId::default())),
             consumed: false,
         }];
 
         rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
 
-        // Should have 2 terms, both with from_outer_join set
         let nonconsumed_terms = where_clause
             .iter()
             .filter(|term| !term.consumed)
@@ -674,13 +683,13 @@ mod tests {
             )
         );
         assert_eq!(
-            nonconsumed_terms[0].from_outer_join,
-            Some(TableInternalId::default())
+            nonconsumed_terms[0].origin.join_origin(),
+            Some(JoinOrigin::Outer(TableInternalId::default()))
         );
         assert_eq!(nonconsumed_terms[1].expr, a_expr);
         assert_eq!(
-            nonconsumed_terms[1].from_outer_join,
-            Some(TableInternalId::default())
+            nonconsumed_terms[1].origin.join_origin(),
+            Some(JoinOrigin::Outer(TableInternalId::default()))
         );
 
         Ok(())
@@ -705,7 +714,7 @@ mod tests {
 
         let mut where_clause = vec![WhereTerm {
             expr: single_expr.clone(),
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 
@@ -754,7 +763,7 @@ mod tests {
 
         let mut where_clause = vec![WhereTerm {
             expr: or_expr,
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 
@@ -783,7 +792,7 @@ mod tests {
         );
         let mut where_clause = vec![WhereTerm {
             expr: or_expr.clone(),
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 
@@ -809,7 +818,7 @@ mod tests {
         );
         let mut where_clause = vec![WhereTerm {
             expr: or_expr.clone(),
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 
@@ -844,7 +853,7 @@ mod tests {
         );
         let mut where_clause = vec![WhereTerm {
             expr: or_expr,
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 
@@ -861,7 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn outer_join_term_does_not_add_separate_in_filter() -> Result<()> {
+    fn outer_join_in_filter_keeps_join_origin() -> Result<()> {
         let or_expr = Expr::Binary(
             Box::new(column_equals_literal(0, "1")),
             Operator::Or,
@@ -869,13 +878,34 @@ mod tests {
         );
         let mut where_clause = vec![WhereTerm {
             expr: or_expr,
-            from_outer_join: Some(TableInternalId::default()),
+            origin: WhereTermOrigin::Join(JoinOrigin::Outer(TableInternalId::default())),
             consumed: false,
         }];
 
         rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
 
-        assert_eq!(where_clause.len(), 1);
+        assert_eq!(where_clause.len(), 2);
+        assert_eq!(where_clause[1].origin, where_clause[0].origin);
+        Ok(())
+    }
+
+    #[test]
+    fn inner_join_in_filter_keeps_join_origin() -> Result<()> {
+        let or_expr = Expr::Binary(
+            Box::new(column_equals_literal(0, "1")),
+            Operator::Or,
+            Box::new(column_equals_literal(0, "2")),
+        );
+        let mut where_clause = vec![WhereTerm {
+            expr: or_expr,
+            origin: WhereTermOrigin::Join(JoinOrigin::Inner(TableInternalId::default())),
+            consumed: false,
+        }];
+
+        rewrite_or_terms(&mut where_clause, &AvailableIndexes::default())?;
+
+        assert_eq!(where_clause.len(), 2);
+        assert_eq!(where_clause[1].origin, where_clause[0].origin);
         Ok(())
     }
 
@@ -898,7 +928,7 @@ mod tests {
         );
         let mut where_clause = vec![WhereTerm {
             expr: or_expr,
-            from_outer_join: None,
+            origin: WhereTermOrigin::Where,
             consumed: false,
         }];
 

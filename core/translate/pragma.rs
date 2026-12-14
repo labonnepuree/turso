@@ -1,32 +1,37 @@
 //! VDBE bytecode generation for pragma statements.
-//! More info: https://www.sqlite.org/pragma.html.
+//! More info: <https://www.sqlite.org/pragma.html>.
 
 use crate::alloc::TursoIteratorExt;
+use crate::ast::PragmaName;
+use crate::ast::{self, Expr, Literal};
 use crate::sync::Arc;
 use crate::turso_soft_unreachable;
 use chrono::Datelike;
 use turso_macros::{match_ignore_ascii_case, turso_debug_assert};
-use turso_parser::ast::PragmaName;
-use turso_parser::ast::{self, Expr, Literal};
 
+use super::foreign_key_check::translate_foreign_key_check;
 use super::integrity_check::{
     translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
 };
 use crate::function::Func;
+use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
-use crate::schema::{Schema, Table};
-use crate::storage::encryption::{CipherMode, EncryptionKey};
+use crate::schema::{BTreeTable, Index, IndexColumn, Schema, Table, EXPR_INDEX_SENTINEL};
 use crate::storage::pager::AutoVacuumMode;
 use crate::storage::pager::Pager;
 use crate::storage::sqlite3_ondisk::CacheSize;
 use crate::storage::wal::CheckpointMode;
 use crate::translate::emitter::{Resolver, TransactionMode};
 use crate::translate::plan::BitSet;
-use crate::util::{normalize_ident, parse_signed_number, parse_string, IOExt as _};
+use crate::util::{
+    normalize_ident, parse_signed_number, parse_string, IOExt as _,
+    PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+};
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::{Cookie, Insn};
 use crate::{
-    bail_parse_error, CaptureDataChangesInfo, LimboError, Numeric, Value, CDC_VERSION_CURRENT,
+    bail_parse_error, CaptureDataChangesInfo, LimboError, Numeric, Result, Value,
+    CDC_VERSION_CURRENT,
 };
 use std::str::FromStr;
 use strum::IntoEnumIterator;
@@ -89,40 +94,48 @@ fn normalize_table_pragma_lookup_name(database_id: usize, name: &str) -> String 
     }
 }
 
-fn resolve_table_pragma_database_id(
+fn resolve_table_pragma_namespace(
     resolver: &Resolver,
-    default_database_id: usize,
+    default_namespace: NamespaceRef,
     schema_was_explicit: bool,
     table_name: &str,
-) -> crate::Result<usize> {
+) -> crate::Result<NamespaceRef> {
     if schema_was_explicit {
-        return Ok(default_database_id);
+        return Ok(default_namespace);
     }
 
     if table_name.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME)
         || table_name.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME_ALT)
     {
-        return Ok(crate::TEMP_DB_ID);
+        return Ok(NamespaceRef::root_of(crate::TEMP_DB_ID));
     }
-    resolver.resolve_existing_table_database_id(table_name)
+    resolver.resolve_existing_table_named(table_name)
 }
 
-fn resolve_index_pragma_database_id(
+fn resolve_index_pragma_namespace(
     resolver: &Resolver,
-    default_database_id: usize,
+    default_namespace: NamespaceRef,
     schema_was_explicit: bool,
     index_name: &str,
-) -> crate::Result<usize> {
+) -> crate::Result<NamespaceRef> {
     if schema_was_explicit {
-        return Ok(default_database_id);
+        return Ok(default_namespace);
     }
 
-    let qualified_name = ast::QualifiedName {
-        db_name: None,
-        name: ast::Name::exact(index_name.to_string()),
-        alias: None,
+    let has_index = |schema: &Schema, namespace: NamespaceId, name: &str| {
+        !matches!(find_index_by_name(schema, namespace, name), Ok(None))
     };
-    resolver.resolve_existing_index_database_id(&qualified_name)
+    let namespace = resolver.resolve_unqualified_existing(index_name, has_index)?;
+    if resolver.with_schema(namespace.database_id, |schema| {
+        has_index(schema, namespace.id, index_name)
+    }) {
+        return Ok(namespace);
+    }
+    resolver.resolve_unqualified_existing(index_name, |schema, namespace, name| {
+        schema
+            .get_btree_table(namespace, name)
+            .is_some_and(|table| !table.has_rowid)
+    })
 }
 
 fn foreign_key_action_name(action: ast::RefAct) -> &'static str {
@@ -138,6 +151,7 @@ fn foreign_key_action_name(action: ast::RefAct) -> &'static str {
 fn emit_table_list_rows_for_schema(
     program: &mut ProgramBuilder,
     schema: &Schema,
+    namespace: NamespaceId,
     database_id: usize,
     database_name: &str,
     base_reg: usize,
@@ -150,7 +164,10 @@ fn emit_table_list_rows_for_schema(
                           wr: bool,
                           strict: bool| {
         program.emit_string8(database_name.to_string(), base_reg);
-        program.emit_string8(display_table_list_name(database_id, name), base_reg + 1);
+        program.emit_string8(
+            display_table_list_name(database_id, &mangle_name(namespace, name)),
+            base_reg + 1,
+        );
         program.emit_string8(obj_type.to_string(), base_reg + 2);
         program.emit_int(ncol as i64, base_reg + 3);
         program.emit_int(wr as i64, base_reg + 4);
@@ -160,20 +177,20 @@ fn emit_table_list_rows_for_schema(
 
     if let Some(filter_name) = filter_name {
         let lookup_name = normalize_table_pragma_lookup_name(database_id, filter_name);
-        if let Some(table) = schema.get_table(&lookup_name) {
+        if let Some(table) = schema.get_table(namespace, &lookup_name) {
             let (wr, strict) = match table.btree() {
                 Some(bt) => (!bt.has_rowid, bt.is_strict),
                 None => (false, false),
             };
             emit_table_row(
                 program,
-                table.get_name(),
+                table.name(),
                 "table",
                 table.columns().len(),
                 wr,
                 strict,
             );
-        } else if let Some(view) = schema.get_view(&lookup_name) {
+        } else if let Some(view) = schema.get_view(namespace, &lookup_name) {
             emit_table_row(
                 program,
                 &view.name,
@@ -186,20 +203,20 @@ fn emit_table_list_rows_for_schema(
         return;
     }
 
-    for table in schema.tables.values() {
+    for table in schema.tables(namespace) {
         let Some(bt) = table.btree() else {
             continue;
         };
         emit_table_row(
             program,
-            &bt.name,
+            bt.name.as_str(),
             "table",
             bt.columns().len(),
             !bt.has_rowid,
             bt.is_strict,
         );
     }
-    for view in schema.views.values() {
+    for (_, view) in schema.views(namespace) {
         emit_table_row(
             program,
             &view.name,
@@ -238,13 +255,15 @@ pub fn translate_pragma(
         return Ok(());
     }
 
+    let namespace = resolver.resolve_namespace(name)?;
+    let database_id = namespace.database_id;
+
     let Some(pragma) = parse_pragma_name(name.name.as_str()) else {
         // SQLite silently ignores unknown PRAGMA names.
         return Ok(());
     };
 
-    let database_id = resolver.resolve_database_id(name)?;
-    let schema_was_explicit = name.db_name.is_some();
+    let schema_was_explicit = name.namespace.is_some();
     let query_only = connection.get_query_only();
 
     let mode = match body {
@@ -254,7 +273,7 @@ pub fn translate_pragma(
             None,
             pager,
             connection,
-            database_id,
+            namespace,
             schema_was_explicit,
             program,
         )?,
@@ -263,6 +282,7 @@ pub fn translate_pragma(
             PragmaName::IndexInfo
             | PragmaName::IndexXinfo
             | PragmaName::IndexList
+            | PragmaName::ForeignKeyCheck
             | PragmaName::ForeignKeyList
             | PragmaName::TableList
             | PragmaName::TableInfo
@@ -275,7 +295,7 @@ pub fn translate_pragma(
                 Some(*value),
                 pager,
                 connection,
-                database_id,
+                namespace,
                 schema_was_explicit,
                 program,
             )?,
@@ -285,7 +305,7 @@ pub fn translate_pragma(
                 *value,
                 pager,
                 connection,
-                database_id,
+                namespace,
                 schema_was_explicit,
                 program,
             )?,
@@ -314,17 +334,18 @@ pub fn translate_pragma(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn update_pragma(
     pragma: PragmaName,
     resolver: &Resolver,
     value: ast::Expr,
     pager: Arc<Pager>,
     connection: Arc<crate::Connection>,
-    database_id: usize,
+    namespace: NamespaceRef,
     schema_was_explicit: bool,
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
+    let database_id = namespace.database_id;
     let parse_pragma_enabled = |expr: &ast::Expr| -> bool {
         if let Expr::Literal(Literal::Numeric(n)) = expr {
             return !matches!(n.as_str(), "0");
@@ -342,10 +363,8 @@ fn update_pragma(
     match pragma {
         PragmaName::ApplicationId => {
             let data = parse_signed_number(&value)?;
-            let app_id_value = match data {
-                Value::Numeric(Numeric::Integer(i)) => i as i32,
-                Value::Numeric(Numeric::Float(f)) => f64::from(f) as i32,
-                _ => bail_parse_error!("expected integer, got {:?}", data),
+            let Some(app_id_value) = pragma_int_value(&value, &data) else {
+                bail_parse_error!("expected integer, got {:?}", data);
             };
 
             program.emit_insn(Insn::SetCookie {
@@ -358,22 +377,29 @@ fn update_pragma(
         }
         PragmaName::BusyTimeout => {
             let data = parse_signed_number(&value)?;
-            let busy_timeout_ms = match data {
-                Value::Numeric(Numeric::Integer(i)) => i as i32,
-                Value::Numeric(Numeric::Float(f)) => f64::from(f) as i32,
-                _ => bail_parse_error!("expected integer, got {:?}", data),
+            let Some(busy_timeout_ms) = pragma_int_value(&value, &data) else {
+                bail_parse_error!("expected integer, got {:?}", data);
             };
             let busy_timeout_ms = busy_timeout_ms.max(0);
             connection.set_busy_timeout(std::time::Duration::from_millis(busy_timeout_ms as u64));
-            Ok(TransactionMode::None)
+            // Like SQLite, the setter also returns the new busy timeout.
+            query_pragma(
+                PragmaName::BusyTimeout,
+                resolver,
+                None,
+                pager,
+                connection,
+                namespace,
+                schema_was_explicit,
+                program,
+            )
         }
         PragmaName::CacheSize => {
-            let cache_size = match parse_signed_number(&value)? {
-                Value::Numeric(Numeric::Integer(size)) => size,
-                Value::Numeric(Numeric::Float(size)) => f64::from(size) as i64,
-                _ => bail_parse_error!("Invalid value for cache size pragma"),
+            let data = parse_signed_number(&value)?;
+            let Some(cache_size) = pragma_int_value(&value, &data) else {
+                bail_parse_error!("Invalid value for cache size pragma");
             };
-            update_cache_size(cache_size, pager, connection)?;
+            update_cache_size(i64::from(cache_size), pager, connection)?;
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSpill => {
@@ -423,7 +449,7 @@ fn update_pragma(
                 None,
                 pager,
                 connection,
-                database_id,
+                namespace,
                 schema_was_explicit,
                 program,
             )
@@ -441,13 +467,31 @@ fn update_pragma(
         PragmaName::LegacyFileFormat | PragmaName::EmptyResultCallbacks => {
             Ok(TransactionMode::None)
         }
+        PragmaName::WalAutocheckpoint => {
+            let data = parse_signed_number(&value)?;
+            let Some(frames) = pragma_int_value(&value, &data) else {
+                bail_parse_error!("expected integer, got {:?}", data);
+            };
+            let frames = u32::try_from(frames).unwrap_or(0);
+            connection.set_wal_autocheckpoint(frames);
+            query_pragma(
+                PragmaName::WalAutocheckpoint,
+                resolver,
+                None,
+                pager,
+                connection,
+                namespace,
+                schema_was_explicit,
+                program,
+            )
+        }
         PragmaName::WalCheckpoint => query_pragma(
             PragmaName::WalCheckpoint,
             resolver,
             Some(value),
             pager,
             connection,
-            database_id,
+            namespace,
             schema_was_explicit,
             program,
         ),
@@ -458,7 +502,7 @@ fn update_pragma(
             None,
             pager,
             connection,
-            database_id,
+            namespace,
             schema_was_explicit,
             program,
         ),
@@ -482,10 +526,8 @@ fn update_pragma(
         }
         PragmaName::UserVersion => {
             let data = parse_signed_number(&value)?;
-            let version_value = match data {
-                Value::Numeric(Numeric::Integer(i)) => i as i32,
-                Value::Numeric(Numeric::Float(f)) => f64::from(f) as i32,
-                _ => unreachable!(),
+            let Some(version_value) = pragma_int_value(&value, &data) else {
+                bail_parse_error!("expected integer, got {:?}", data);
             };
 
             program.emit_insn(Insn::SetCookie {
@@ -515,12 +557,16 @@ fn update_pragma(
             unreachable!();
         }
         PragmaName::PageSize => {
-            let page_size = match parse_signed_number(&value)? {
-                Value::Numeric(Numeric::Integer(size)) => size,
-                Value::Numeric(Numeric::Float(size)) => f64::from(size) as i64,
-                _ => bail_parse_error!("Invalid value for page size pragma"),
+            let data = parse_signed_number(&value)?;
+            let Some(page_size) = pragma_int_value(&value, &data) else {
+                bail_parse_error!("Invalid value for page size pragma");
             };
-            update_page_size(connection, page_size as u32)?;
+            // A negative size is invalid, so it reads as 0 like an out-of-range one.
+            update_page_size(
+                connection,
+                database_id,
+                u32::try_from(page_size).unwrap_or(0),
+            )?;
             Ok(TransactionMode::None)
         }
         PragmaName::AutoVacuum => {
@@ -533,14 +579,14 @@ fn update_pragma(
                         b"none" => Some(AutoVacuumMode::None),
                         b"full" => Some(AutoVacuumMode::Full),
                         b"incremental" => Some(AutoVacuumMode::Incremental),
-                        _ => None,
+                        _ => Some(AutoVacuumMode::None),
                     })
                 }
                 _ => match parse_signed_number(&value) {
                     Ok(Value::Numeric(Numeric::Integer(n @ 0..=2))) => {
                         Some(AutoVacuumMode::from(n as u8))
                     }
-                    _ => None,
+                    _ => Some(AutoVacuumMode::None),
                 },
             };
 
@@ -556,6 +602,8 @@ fn update_pragma(
                 ));
             }
 
+            let pager = connection.get_pager_from_database_index(&database_id)?;
+
             // Like SQLite, the auto-vacuum mode is fixed once page 1 exists,
             // so the pragma is silently ignored after that.
             if pager.db_initialized() {
@@ -568,36 +616,12 @@ fn update_pragma(
                 ));
             };
             pager.persist_auto_vacuum_mode(auto_vacuum_mode)?;
-            let largest_root_page_number_reg = program.alloc_register();
-            program.emit_insn(Insn::ReadCookie {
-                db: database_id,
-                dest: largest_root_page_number_reg,
-                cookie: Cookie::LargestRootPageNumber,
-            });
-            let set_cookie_label = program.allocate_label();
-            program.emit_insn(Insn::If {
-                reg: largest_root_page_number_reg,
-                target_pc: set_cookie_label,
-                jump_if_null: false,
-            });
-            program.emit_insn(Insn::Halt {
-                err_code: 0,
-                description: "Early halt because auto vacuum mode is not enabled".to_string(),
-                on_error: None,
-                description_reg: None,
-            });
-            program.preassign_label_to_next_insn(set_cookie_label);
-            program.emit_insn(Insn::SetCookie {
-                db: database_id,
-                cookie: Cookie::IncrementalVacuum,
-                value: i32::from(u8::from(auto_vacuum_mode)) - 1,
-                p5: 0,
-            });
             Ok(TransactionMode::None)
         }
         PragmaName::IntegrityCheck => unreachable!("integrity_check cannot be set"),
         PragmaName::QuickCheck => unreachable!("quick_check cannot be set"),
         PragmaName::CaptureDataChangesConn | PragmaName::UnstableCaptureDataChangesConn => {
+            connection.dialect().checks().check_capture_data_changes()?;
             let value = parse_string(&value)?;
             let opts = CaptureDataChangesInfo::parse(&value, Some(CDC_VERSION_CURRENT))?;
             // InitCdcVersion handles everything at execution time:
@@ -619,6 +643,7 @@ fn update_pragma(
         PragmaName::IndexInfo => unreachable!("index_info cannot be set"),
         PragmaName::IndexXinfo => unreachable!("index_xinfo cannot be set"),
         PragmaName::IndexList => unreachable!("index_list cannot be set"),
+        PragmaName::ForeignKeyCheck => unreachable!("foreign_key_check cannot be set"),
         PragmaName::ForeignKeyList => unreachable!("foreign_key_list cannot be set"),
         PragmaName::TableList => unreachable!("table_list cannot be set"),
         PragmaName::QueryOnly => query_pragma(
@@ -627,7 +652,7 @@ fn update_pragma(
             Some(value),
             pager,
             connection,
-            database_id,
+            namespace,
             schema_was_explicit,
             program,
         ),
@@ -637,21 +662,14 @@ fn update_pragma(
             Some(value),
             pager,
             connection,
-            database_id,
+            namespace,
             schema_was_explicit,
             program,
         ),
-        PragmaName::EncryptionKey => {
-            let value = parse_string(&value)?;
-            let key = EncryptionKey::from_hex_string(&value)?;
-            connection.set_encryption_key(key)?;
-            Ok(TransactionMode::None)
-        }
-        PragmaName::EncryptionCipher => {
-            let value = parse_string(&value)?;
-            let cipher = CipherMode::try_from(value.as_str())?;
-            connection.set_encryption_cipher(cipher)?;
-            Ok(TransactionMode::None)
+        PragmaName::EncryptionKey | PragmaName::EncryptionCipher => {
+            Err(LimboError::InvalidArgument(
+                "encryption must be configured when opening the database".into(),
+            ))
         }
         PragmaName::Synchronous => {
             use crate::SyncMode;
@@ -722,8 +740,10 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::ForeignKeys => {
-            let enabled = parse_pragma_enabled(&value);
-            connection.set_foreign_keys_enabled(enabled);
+            if connection.get_auto_commit() {
+                let enabled = parse_pragma_enabled(&value);
+                connection.set_foreign_keys_enabled(enabled);
+            }
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
@@ -736,9 +756,19 @@ fn update_pragma(
             connection.set_count_changes(enabled);
             Ok(TransactionMode::None)
         }
+        PragmaName::DeferForeignKeys => {
+            let enabled = parse_pragma_enabled(&value);
+            connection.set_defer_foreign_keys(enabled);
+            Ok(TransactionMode::None)
+        }
         PragmaName::IgnoreCheckConstraints => {
             let enabled = parse_pragma_enabled(&value);
             connection.set_check_constraints_ignored(enabled);
+            Ok(TransactionMode::None)
+        }
+        PragmaName::AutomaticIndex => {
+            let enabled = parse_pragma_enabled(&value);
+            connection.set_automatic_index(enabled);
             Ok(TransactionMode::None)
         }
         #[cfg(target_vendor = "apple")]
@@ -800,30 +830,41 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
 
+        PragmaName::CollationList => query_pragma(
+            PragmaName::CollationList,
+            resolver,
+            Some(value),
+            pager,
+            connection,
+            namespace,
+            schema_was_explicit,
+            program,
+        ),
         PragmaName::FunctionList => query_pragma(
             PragmaName::FunctionList,
             resolver,
             Some(value),
             pager,
             connection,
-            database_id,
+            namespace,
             schema_was_explicit,
             program,
         ),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn query_pragma(
     pragma: PragmaName,
     resolver: &Resolver,
     value: Option<ast::Expr>,
     pager: Arc<Pager>,
     connection: Arc<crate::Connection>,
-    database_id: usize,
+    namespace: NamespaceRef,
     schema_was_explicit: bool,
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
+    let database_id = namespace.database_id;
     let schema = resolver.schema();
     let register = program.alloc_register();
     match pragma {
@@ -928,6 +969,12 @@ fn query_pragma(
         PragmaName::LegacyFileFormat | PragmaName::EmptyResultCallbacks => {
             Ok(TransactionMode::None)
         }
+        PragmaName::WalAutocheckpoint => {
+            program.emit_int(i64::from(connection.get_wal_autocheckpoint()), register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
         PragmaName::WalCheckpoint => {
             // Checkpoint uses 3 registers: P1, P2, P3. Ref Insn::Checkpoint for more info.
             // Allocate two more here as one was allocated at the top.
@@ -976,6 +1023,29 @@ fn query_pragma(
             }
 
             program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::CollationList => {
+            // 2 columns: seq, name. Like SQLite, collations registered on the
+            // connection come first, then the built-in RTRIM, NOCASE and BINARY.
+            // A registered collation with a built-in's name replaces it, so the
+            // built-in is not listed a second time.
+            let base_reg = register;
+            program.alloc_register();
+            let registered = connection.get_syms_collation_names();
+            let builtins = ["RTRIM", "NOCASE", "BINARY"]
+                .into_iter()
+                .filter(|b| !registered.iter().any(|r| r.eq_ignore_ascii_case(b)))
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let names = registered.into_iter().chain(builtins);
+            for (seq, name) in names.enumerate() {
+                program.emit_int(seq as i64, base_reg);
+                program.emit_string8(name, base_reg + 1);
+                program.emit_result_row(base_reg, 2);
+            }
+            program.add_pragma_result_column("seq".to_string());
+            program.add_pragma_result_column("name".to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::FunctionList => {
@@ -1055,35 +1125,33 @@ fn query_pragma(
             program.alloc_registers(2);
 
             if let Some(index_name) = index_name {
-                let index_database_id = resolve_index_pragma_database_id(
+                let index_namespace = resolve_index_pragma_namespace(
                     resolver,
-                    database_id,
+                    namespace,
                     schema_was_explicit,
                     &index_name,
                 )?;
-                resolver.with_schema(index_database_id, |schema| {
-                    let index = schema
-                        .indexes
-                        .values()
-                        .flatten()
-                        .find(|idx| idx.name.eq_ignore_ascii_case(&index_name));
-
-                    if let Some(index) = index {
+                resolver.with_schema(index_namespace.database_id, |schema| -> Result<()> {
+                    if let Some(index) = find_index_or_without_rowid_primary_key(
+                        schema,
+                        index_namespace.id,
+                        &index_name,
+                    )? {
                         for (seqno, col) in index.columns.iter().enumerate() {
                             program.emit_int(seqno as i64, base_reg);
-                            program.emit_int(col.pos_in_table as i64, base_reg + 1);
-                            program.emit_string8(col.name.clone(), base_reg + 2);
+                            emit_index_column_cid_and_name(program, col, base_reg + 1);
                             program.emit_result_row(base_reg, 3);
                         }
                     }
-                });
+                    Ok(())
+                })?;
             }
 
             let pragma_meta = pragma_for(&pragma);
             for col_name in pragma_meta.columns.iter() {
                 program.add_pragma_result_column(col_name.to_string());
             }
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Read)
         }
         PragmaName::IndexXinfo => {
             let index_name = match value {
@@ -1096,30 +1164,24 @@ fn query_pragma(
             program.alloc_registers(5);
 
             if let Some(index_name) = index_name {
-                let index_database_id = resolve_index_pragma_database_id(
+                let index_namespace = resolve_index_pragma_namespace(
                     resolver,
-                    database_id,
+                    namespace,
                     schema_was_explicit,
                     &index_name,
                 )?;
-                resolver.with_schema(index_database_id, |schema| {
-                    let index = schema
-                        .indexes
-                        .values()
-                        .flatten()
-                        .find(|idx| idx.name.eq_ignore_ascii_case(&index_name));
-
-                    if let Some(index) = index {
+                resolver.with_schema(index_namespace.database_id, |schema| -> Result<()> {
+                    if let Some(index) = find_index_or_without_rowid_primary_key(
+                        schema,
+                        index_namespace.id,
+                        &index_name,
+                    )? {
                         for (seqno, col) in index.columns.iter().enumerate() {
                             let desc = matches!(col.order, ast::SortOrder::Desc);
-                            let coll = col
-                                .collation
-                                .map(|c| c.to_string().to_uppercase())
-                                .unwrap_or_else(|| "BINARY".to_string());
+                            let coll = col.collation.to_string().to_uppercase();
 
                             program.emit_int(seqno as i64, base_reg);
-                            program.emit_int(col.pos_in_table as i64, base_reg + 1);
-                            program.emit_string8(col.name.clone(), base_reg + 2);
+                            emit_index_column_cid_and_name(program, col, base_reg + 1);
                             program.emit_int(desc as i64, base_reg + 3);
                             program.emit_string8(coll, base_reg + 4);
                             program.emit_int(1, base_reg + 5); // key column
@@ -1131,21 +1193,43 @@ fn query_pragma(
                             let seqno = index.columns.len();
                             program.emit_int(seqno as i64, base_reg);
                             program.emit_int(-1, base_reg + 1);
-                            program.emit_string8(String::new(), base_reg + 2);
+                            program.emit_null(base_reg + 2, None);
                             program.emit_int(0, base_reg + 3);
                             program.emit_string8("BINARY".to_string(), base_reg + 4);
                             program.emit_int(0, base_reg + 5); // not a key column
                             program.emit_result_row(base_reg, 6);
                         }
+
+                        let table = schema.get_btree_table(index_namespace.id, &index.table_name);
+                        if let Some(table) = table.filter(|t| t.root_page == index.root_page) {
+                            let other_columns =
+                                table.columns().iter().enumerate().filter(|(pos, col)| {
+                                    !col.is_virtual_generated()
+                                        && !index.columns.iter().any(|c| c.pos_in_table == *pos)
+                                });
+                            for (seqno, (pos, col)) in (index.columns.len()..).zip(other_columns) {
+                                program.emit_int(seqno as i64, base_reg);
+                                program.emit_int(pos as i64, base_reg + 1);
+                                program.emit_string8(
+                                    col.name.clone().unwrap_or_default(),
+                                    base_reg + 2,
+                                );
+                                program.emit_int(0, base_reg + 3);
+                                program.emit_string8("BINARY".to_string(), base_reg + 4);
+                                program.emit_int(0, base_reg + 5);
+                                program.emit_result_row(base_reg, 6);
+                            }
+                        }
                     }
-                });
+                    Ok(())
+                })?;
             }
 
             let pragma_meta = pragma_for(&pragma);
             for col_name in pragma_meta.columns.iter() {
                 program.add_pragma_result_column(col_name.to_string());
             }
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Read)
         }
         PragmaName::IndexList => {
             let table_name = match value {
@@ -1158,58 +1242,82 @@ fn query_pragma(
             program.alloc_registers(4);
 
             if let Some(table_name) = table_name {
-                let table_database_id = resolve_table_pragma_database_id(
+                let table_namespace = resolve_table_pragma_namespace(
                     resolver,
-                    database_id,
+                    namespace,
                     schema_was_explicit,
                     &table_name,
                 )?;
-                resolver.with_schema(table_database_id, |schema| {
-                    if let Some(table) = schema.get_table(&table_name) {
-                        let pk_cols: Vec<String> = table
-                            .btree()
-                            .map(|bt| {
-                                bt.primary_key_columns
-                                    .iter()
-                                    .map(|(name, _)| name.clone())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                resolver.with_schema(table_namespace.database_id, |schema| -> Result<()> {
+                    if let Some(table) = schema.get_table(table_namespace.id, &table_name) {
+                        let btree = table.btree();
+                        let without_rowid_pk_index = match &btree {
+                            Some(bt) => without_rowid_primary_key_index(bt)?,
+                            None => None,
+                        };
 
-                        for (seq, index) in schema.get_indices(&table_name).enumerate() {
-                            let origin = if index.name.starts_with("sqlite_autoindex_") {
-                                let idx_cols: Vec<&str> =
-                                    index.columns.iter().map(|c| c.name.as_str()).collect();
-                                if idx_cols.len() == pk_cols.len()
-                                    && idx_cols
-                                        .iter()
-                                        .zip(pk_cols.iter())
-                                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                                {
-                                    "pk"
-                                } else {
-                                    "u"
-                                }
+                        let indices = schema
+                            .get_indices(table_namespace.id, &table_name)
+                            .map(|index| index.as_ref())
+                            .chain(without_rowid_pk_index.as_ref());
+                        for (seq, index) in indices.enumerate() {
+                            let origin = if btree
+                                .as_ref()
+                                .is_some_and(|bt| bt.is_primary_key_index(index))
+                            {
+                                "pk"
+                            } else if index.name.as_str().starts_with("sqlite_autoindex_") {
+                                "u"
                             } else {
                                 "c"
                             };
 
                             program.emit_int(seq as i64, base_reg);
-                            program.emit_string8(index.name.clone(), base_reg + 1);
+                            program.emit_string8(index.name.as_str().to_string(), base_reg + 1);
                             program.emit_int(index.unique as i64, base_reg + 2);
                             program.emit_string8(origin.to_string(), base_reg + 3);
                             program.emit_int(index.where_clause.is_some() as i64, base_reg + 4);
                             program.emit_result_row(base_reg, 5);
                         }
                     }
-                });
+                    Ok(())
+                })?;
             }
 
             let pragma_meta = pragma_for(&pragma);
             for col_name in pragma_meta.columns.iter() {
                 program.add_pragma_result_column(col_name.to_string());
             }
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Read)
+        }
+        PragmaName::ForeignKeyCheck => {
+            let table_name = match value {
+                Some(ast::Expr::Name(name)) => Some(name.as_str().to_string()),
+                Some(other) => Some(other.to_string()),
+                None => None,
+            };
+            let mut check_namespace = namespace;
+            if let Some(table_name) = &table_name {
+                check_namespace = resolve_table_pragma_namespace(
+                    resolver,
+                    namespace,
+                    schema_was_explicit,
+                    table_name,
+                )?;
+            }
+            translate_foreign_key_check(
+                program,
+                resolver,
+                check_namespace.database_id,
+                check_namespace.id,
+                table_name.as_deref(),
+            )?;
+
+            let pragma_meta = pragma_for(&pragma);
+            for col_name in pragma_meta.columns.iter() {
+                program.add_pragma_result_column(col_name.to_string());
+            }
+            Ok(TransactionMode::Read)
         }
         PragmaName::ForeignKeyList => {
             let table_name = match value {
@@ -1223,14 +1331,16 @@ fn query_pragma(
 
             if let Some(table_name) = table_name {
                 let table_name = table_name.as_str();
-                let table_database_id = resolve_table_pragma_database_id(
+                let table_namespace = resolve_table_pragma_namespace(
                     resolver,
-                    database_id,
+                    namespace,
                     schema_was_explicit,
                     table_name,
                 )?;
-                resolver.with_schema(table_database_id, |schema| {
-                    let Some(table) = schema.get_table(table_name).and_then(|table| table.btree())
+                resolver.with_schema(table_namespace.database_id, |schema| {
+                    let Some(table) = schema
+                        .get_table(table_namespace.id, table_name)
+                        .and_then(|table| table.btree())
                     else {
                         return;
                     };
@@ -1244,17 +1354,28 @@ fn query_pragma(
                                 || fk.parent_columns.len() == fk.child_columns.len()
                         );
                         for (idx, child_column) in fk.child_columns.iter().enumerate() {
-                            let parent_column = fk
-                                .parent_columns
-                                .get(idx)
-                                .map(String::as_str)
-                                .unwrap_or_default();
-
                             program.emit_int(id as i64, base_reg);
                             program.emit_int(idx as i64, base_reg + 1);
-                            program.emit_string8(fk.parent_table.clone(), base_reg + 2);
-                            program.emit_string8(child_column.clone(), base_reg + 3);
-                            program.emit_string8(parent_column.to_string(), base_reg + 4);
+                            // SQLite shows the name as the REFERENCES clause wrote it.
+                            program
+                                .emit_string8(fk.parent_table.as_str().to_string(), base_reg + 2);
+                            // SQLite shows the child column as its definition
+                            // spells it. A database from an older Turso can
+                            // name a column that does not exist; it shows the
+                            // name as the foreign key wrote it.
+                            let from = table
+                                .get_column(child_column)
+                                .and_then(|(_, column)| column.name.as_deref())
+                                .unwrap_or(child_column);
+                            program.emit_string8(from.to_owned(), base_reg + 3);
+                            // A foreign key that names no parent column refers to the
+                            // primary key of the parent. SQLite reports NULL in "to" for it.
+                            match fk.parent_columns.get(idx) {
+                                Some(parent_column) => {
+                                    program.emit_string8(parent_column.clone(), base_reg + 4)
+                                }
+                                None => program.emit_null(base_reg + 4, None),
+                            }
                             program.emit_string8(
                                 foreign_key_action_name(fk.on_update).to_string(),
                                 base_reg + 5,
@@ -1274,7 +1395,7 @@ fn query_pragma(
             for col_name in pragma_meta.columns.iter() {
                 program.add_pragma_result_column(col_name.to_string());
             }
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Read)
         }
         PragmaName::TableList => {
             let name = match value {
@@ -1293,17 +1414,20 @@ fn query_pragma(
             };
             for current_database_id in &database_ids {
                 let database_name = connection
-                    .get_database_name_by_index(current_database_id)
+                    .namespace_name(current_database_id)
                     .unwrap_or_else(|| "main".to_string());
                 resolver.with_schema(current_database_id, |schema| {
-                    emit_table_list_rows_for_schema(
-                        program,
-                        schema,
-                        current_database_id,
-                        &database_name,
-                        base_reg,
-                        name.as_deref(),
-                    )
+                    for namespace in schema.namespace_ids() {
+                        emit_table_list_rows_for_schema(
+                            program,
+                            schema,
+                            namespace,
+                            current_database_id,
+                            &database_name,
+                            base_reg,
+                            name.as_deref(),
+                        )
+                    }
                 });
             }
 
@@ -1311,7 +1435,7 @@ fn query_pragma(
             for col_name in pragma_meta.columns.iter() {
                 program.add_pragma_result_column(col_name.to_string());
             }
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Read)
         }
         PragmaName::TableInfo => {
             let name = match value {
@@ -1323,15 +1447,16 @@ fn query_pragma(
             // we need 6 registers, but first register was allocated at the beginning  of the "query_pragma" function
             program.alloc_registers(5);
             if let Some(name) = name {
-                let table_database_id = resolve_table_pragma_database_id(
+                let table_namespace = resolve_table_pragma_namespace(
                     resolver,
-                    database_id,
+                    namespace,
                     schema_was_explicit,
                     &name,
                 )?;
-                let lookup_name = normalize_table_pragma_lookup_name(table_database_id, &name);
-                resolver.with_schema(table_database_id, |db_schema| {
-                    if let Some(table) = db_schema.get_table(&lookup_name) {
+                let lookup_name =
+                    normalize_table_pragma_lookup_name(table_namespace.database_id, &name);
+                resolver.with_schema(table_namespace.database_id, |db_schema| -> Result<()> {
+                    if let Some(table) = db_schema.get_table(table_namespace.id, &lookup_name) {
                         let primary_key_columns = match table.as_ref() {
                             Table::BTree(bt) => Some(bt.primary_key_columns.as_slice()),
                             _ => None,
@@ -1343,9 +1468,11 @@ fn query_pragma(
                             base_reg,
                             false,
                         );
-                    } else if let Some(view_mutex) = db_schema.get_materialized_view(&lookup_name) {
+                    } else if let Some(view_mutex) =
+                        db_schema.get_materialized_view(table_namespace.id, &lookup_name)
+                    {
                         let view = view_mutex.lock();
-                        let flat_columns = view.column_schema.flat_columns();
+                        let flat_columns = view.column_schema.flat_columns()?;
                         emit_columns_for_table_info(
                             program,
                             &flat_columns,
@@ -1355,7 +1482,8 @@ fn query_pragma(
                             base_reg,
                             false,
                         );
-                    } else if let Some(view) = db_schema.get_view(&lookup_name) {
+                    } else if let Some(view) = db_schema.get_view(table_namespace.id, &lookup_name)
+                    {
                         emit_columns_for_table_info(
                             program,
                             &view.columns,
@@ -1365,13 +1493,14 @@ fn query_pragma(
                             false,
                         );
                     }
-                });
+                    Ok(())
+                })?;
             }
             let col_names = ["cid", "name", "type", "notnull", "dflt_value", "pk"];
             for name in col_names {
                 program.add_pragma_result_column(name.into());
             }
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Read)
         }
         PragmaName::TableXinfo => {
             let name = match value {
@@ -1383,15 +1512,16 @@ fn query_pragma(
             // we need 7 registers, but first register was allocated at the beginning  of the "query_pragma" function
             program.alloc_registers(6);
             if let Some(name) = name {
-                let table_database_id = resolve_table_pragma_database_id(
+                let table_namespace = resolve_table_pragma_namespace(
                     resolver,
-                    database_id,
+                    namespace,
                     schema_was_explicit,
                     &name,
                 )?;
-                let lookup_name = normalize_table_pragma_lookup_name(table_database_id, &name);
-                resolver.with_schema(table_database_id, |db_schema| {
-                    if let Some(table) = db_schema.get_table(&lookup_name) {
+                let lookup_name =
+                    normalize_table_pragma_lookup_name(table_namespace.database_id, &name);
+                resolver.with_schema(table_namespace.database_id, |db_schema| -> Result<()> {
+                    if let Some(table) = db_schema.get_table(table_namespace.id, &lookup_name) {
                         let primary_key_columns = match table.as_ref() {
                             Table::BTree(bt) => Some(bt.primary_key_columns.as_slice()),
                             _ => None,
@@ -1403,9 +1533,11 @@ fn query_pragma(
                             base_reg,
                             true,
                         );
-                    } else if let Some(view_mutex) = db_schema.get_materialized_view(&lookup_name) {
+                    } else if let Some(view_mutex) =
+                        db_schema.get_materialized_view(table_namespace.id, &lookup_name)
+                    {
                         let view = view_mutex.lock();
-                        let flat_columns = view.column_schema.flat_columns();
+                        let flat_columns = view.column_schema.flat_columns()?;
                         emit_columns_for_table_info(
                             program,
                             &flat_columns,
@@ -1415,7 +1547,8 @@ fn query_pragma(
                             base_reg,
                             true,
                         );
-                    } else if let Some(view) = db_schema.get_view(&lookup_name) {
+                    } else if let Some(view) = db_schema.get_view(table_namespace.id, &lookup_name)
+                    {
                         emit_columns_for_table_info(
                             program,
                             &view.columns,
@@ -1425,7 +1558,8 @@ fn query_pragma(
                             true,
                         );
                     }
-                });
+                    Ok(())
+                })?;
             }
             let col_names = [
                 "cid",
@@ -1439,7 +1573,7 @@ fn query_pragma(
             for name in col_names {
                 program.add_pragma_result_column(name.into());
             }
-            Ok(TransactionMode::None)
+            Ok(TransactionMode::Read)
         }
         PragmaName::UserVersion => {
             program.emit_insn(Insn::ReadCookie {
@@ -1462,18 +1596,17 @@ fn query_pragma(
             Ok(TransactionMode::Read)
         }
         PragmaName::PageSize => {
-            program.emit_int(
-                pager
-                    .io
-                    .block(|| pager.with_header(|header| header.page_size.get()))
-                    .unwrap_or_else(|_| connection.get_page_size().get()) as i64,
-                register,
-            );
+            program.emit_insn(Insn::ReadCookie {
+                db: database_id,
+                dest: register,
+                cookie: Cookie::PageSize,
+            });
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::AutoVacuum => {
+            let pager = connection.get_pager_from_database_index(&database_id)?;
             let auto_vacuum_mode = pager.get_auto_vacuum_mode();
             let auto_vacuum_mode_i64: i64 = match auto_vacuum_mode {
                 AutoVacuumMode::None => 0,
@@ -1582,16 +1715,18 @@ fn query_pragma(
         }
         PragmaName::VdbeTrace => Ok(TransactionMode::None),
         PragmaName::FreelistCount => {
-            let value = pager.freepage_list();
-            let register = program.alloc_register();
-            program.emit_int(value as i64, register);
-            program.emit_result_row(register, 1);
+            program.emit_insn(Insn::ReadCookie {
+                db: database_id,
+                dest: register,
+                cookie: Cookie::FreePageCount,
+            });
             program.add_pragma_result_column(pragma.to_string());
-            Ok(TransactionMode::None)
+            program.emit_result_row(register, 1);
+            Ok(TransactionMode::Read)
         }
         PragmaName::EncryptionKey => {
             let msg = {
-                if connection.encryption_key.read().is_some() {
+                if connection.encryption_key.is_some() {
                     "encryption key is set for this session"
                 } else {
                     "encryption key is not set for this session"
@@ -1684,10 +1819,25 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
+        PragmaName::DeferForeignKeys => {
+            let enabled = connection.defer_foreign_keys();
+            let register = program.alloc_register();
+            program.emit_int(enabled as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
         PragmaName::IgnoreCheckConstraints => {
             let ignored = connection.check_constraints_ignored();
             let register = program.alloc_register();
             program.emit_int(ignored as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::AutomaticIndex => {
+            let enabled = connection.automatic_index();
+            program.emit_bool(enabled, register);
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
@@ -1713,14 +1863,10 @@ fn query_pragma(
             let base_reg = register;
             program.alloc_registers(5); // 6 total (1 already allocated)
 
-            // Built-in types: NULL parent, encode, decode, default, operators
+            // Built-in types: NULL parent, encode, coerce, default, operators
             for builtin in &["INTEGER", "REAL", "TEXT", "BLOB", "ANY"] {
                 program.emit_string8(builtin.to_string(), base_reg);
-                program.emit_null(base_reg + 1, None);
-                program.emit_null(base_reg + 2, None);
-                program.emit_null(base_reg + 3, None);
-                program.emit_null(base_reg + 4, None);
-                program.emit_null(base_reg + 5, None);
+                program.emit_null(base_reg + 1, Some(base_reg + 5));
                 program.emit_result_row(base_reg, 6);
             }
 
@@ -1729,16 +1875,16 @@ fn query_pragma(
             {
                 // Skip aliases where key != canonical name
                 let mut type_names: Vec<_> = schema
-                    .type_registry
+                    .type_registry()
                     .iter()
-                    .filter(|(key, td)| *key == &td.name.to_lowercase())
+                    .filter(|(key, td)| **key == td.registry_key())
                     .map(|(key, _)| key)
                     .collect();
                 type_names.sort();
                 for type_name in type_names {
-                    let type_def = &schema.type_registry[type_name];
+                    let type_def = &schema.type_registry()[type_name];
                     let display_name = if type_def.params().is_empty() {
-                        type_def.name.clone()
+                        type_def.display_name().to_string()
                     } else {
                         let params: Vec<String> = type_def
                             .params()
@@ -1748,24 +1894,20 @@ fn query_pragma(
                                 None => p.name.clone(),
                             })
                             .collect();
-                        format!("{}({})", type_def.name, params.join(", "))
+                        format!("{}({})", type_def.display_name(), params.join(", "))
                     };
                     program.emit_string8(display_name, base_reg);
                     program.emit_string8(type_def.base().to_string(), base_reg + 1);
-                    if let Some(expr) = type_def.encode() {
-                        program.emit_string8(expr.to_string(), base_reg + 2);
-                    } else {
-                        program.emit_null(base_reg + 2, None);
-                    }
-                    if let Some(expr) = type_def.decode() {
-                        program.emit_string8(expr.to_string(), base_reg + 3);
-                    } else {
-                        program.emit_null(base_reg + 3, None);
-                    }
-                    if let Some(expr) = type_def.default_expr() {
-                        program.emit_string8(expr.to_string(), base_reg + 4);
-                    } else {
-                        program.emit_null(base_reg + 4, None);
+                    let clauses = [
+                        type_def.encode().map(ToString::to_string),
+                        type_def.coerce().map(ToString::to_string),
+                        type_def.default_expr().map(ToString::to_string),
+                    ];
+                    for (i, clause) in clauses.into_iter().enumerate() {
+                        match clause {
+                            Some(text) => program.emit_string8(text, base_reg + 2 + i),
+                            None => program.emit_null(base_reg + 2 + i, None),
+                        }
                     }
                     if type_def.operators().is_empty() {
                         program.emit_null(base_reg + 5, None);
@@ -1793,10 +1935,76 @@ fn query_pragma(
     }
 }
 
+fn find_index_or_without_rowid_primary_key(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+) -> Result<Option<Arc<Index>>> {
+    if let Some(index) = find_index_by_name(schema, namespace, name)? {
+        return Ok(Some(index));
+    }
+    let Some(table) = schema.get_btree_table(namespace, name) else {
+        return Ok(None);
+    };
+    Ok(without_rowid_primary_key_index(&table)?.map(Arc::new))
+}
+
+fn find_index_by_name(
+    schema: &Schema,
+    namespace: NamespaceId,
+    index_name: &str,
+) -> Result<Option<Arc<Index>>> {
+    if let Some(index) = schema.get_index_by_name(namespace, index_name) {
+        return Ok(Some(index.clone()));
+    }
+    let Some(table) = index_name
+        .strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+        .and_then(|rest| rest.strip_suffix("_1"))
+        .and_then(|table_name| schema.get_btree_table(namespace, table_name))
+    else {
+        return Ok(None);
+    };
+    Ok(without_rowid_primary_key_index(&table)?.map(Arc::new))
+}
+
+fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> {
+    if table.has_rowid {
+        return Ok(None);
+    }
+    let primary_key = table.unique_sets.iter().find(|us| us.is_primary_key);
+    let index = Index::automatic_from_primary_key(
+        table,
+        (
+            format!(
+                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
+                table.name.to_ascii_lowercase()
+            ),
+            table.root_page,
+        ),
+        table.primary_key_columns.len(),
+        primary_key.and_then(|us| us.conflict_clause),
+        primary_key.map_or(&[], |us| us.columns.as_slice()),
+        primary_key.and_then(|us| us.constraint_name.clone()),
+    )?;
+    Ok(Some(index))
+}
+
+/// Emits the `cid` and `name` of PRAGMA index_info / index_xinfo. Like SQLite,
+/// an expression column has cid -2 and a NULL name.
+fn emit_index_column_cid_and_name(program: &mut ProgramBuilder, col: &IndexColumn, dest: usize) {
+    if col.pos_in_table == EXPR_INDEX_SENTINEL {
+        program.emit_int(-2, dest);
+        program.emit_null(dest + 1, None);
+    } else {
+        program.emit_int(col.pos_in_table as i64, dest);
+        program.emit_string8(col.name.clone(), dest + 1);
+    }
+}
+
 /// 0-based index of `column` within `primary_key_columns`, if present.
 fn column_pk_index(
     column: &crate::schema::Column,
-    primary_key_columns: &[(String, turso_parser::ast::SortOrder)],
+    primary_key_columns: &[(String, crate::ast::SortOrder)],
 ) -> Option<usize> {
     let name = column.name.as_deref()?;
     primary_key_columns
@@ -1809,7 +2017,7 @@ fn column_pk_index(
 fn emit_columns_for_table_info(
     program: &mut ProgramBuilder,
     columns: &[crate::schema::Column],
-    primary_key_columns: Option<&[(String, turso_parser::ast::SortOrder)]>,
+    primary_key_columns: Option<&[(String, crate::ast::SortOrder)]>,
     base_reg: usize,
     extended: bool,
 ) {
@@ -1831,6 +2039,8 @@ fn emit_columns_for_table_info(
             1
         } else if column.is_virtual_generated() {
             2
+        } else if column.is_stored_generated() {
+            3
         } else {
             // normal column
             0
@@ -1849,10 +2059,13 @@ fn emit_columns_for_table_info(
         program.emit_string8(column.name.clone().unwrap_or_default(), base_reg + 1);
 
         // type
-        program.emit_string8(column.ty_str.clone(), base_reg + 2);
+        program.emit_string8(column.declared_type(), base_reg + 2);
 
         // notnull
-        program.emit_bool(column.notnull(), base_reg + 3);
+        program.emit_bool(
+            column.notnull() && (!column.is_rowid_alias() || column.explicit_notnull()),
+            base_reg + 3,
+        );
 
         // dflt_value
         match &column.default {
@@ -1885,6 +2098,34 @@ fn emit_columns_for_table_info(
 
         program.emit_result_row(base_reg, 6 + if extended { 1 } else { 0 });
     }
+}
+
+/// Reads the value of an integer PRAGMA the way SQLite's `sqlite3Atoi` does:
+/// only the leading digits of a float literal count, so `8.192e3` is 8, and a
+/// value outside the 32-bit range reads as 0. Returns `None` for a value that
+/// is not a number.
+fn pragma_int_value(expr: &ast::Expr, data: &Value) -> Option<i32> {
+    let value = match data {
+        Value::Numeric(Numeric::Integer(i)) => *i,
+        Value::Numeric(Numeric::Float(_)) => {
+            let (negative, literal) = match expr {
+                Expr::Unary(ast::UnaryOperator::Negative, inner) => (true, inner.as_ref()),
+                Expr::Unary(_, inner) => (false, inner.as_ref()),
+                literal => (false, literal),
+            };
+            let Expr::Literal(Literal::Numeric(digits)) = literal else {
+                return None;
+            };
+            let leading = crate::numeric::str_to_i64(digits).unwrap_or(0);
+            if negative {
+                leading.checked_neg().unwrap_or(0)
+            } else {
+                leading
+            }
+        }
+        _ => return None,
+    };
+    Some(i32::try_from(value).unwrap_or(0))
 }
 
 fn update_cache_size(
@@ -1941,7 +2182,11 @@ fn update_cache_size(
     Ok(())
 }
 
-fn update_page_size(connection: Arc<crate::Connection>, page_size: u32) -> crate::Result<()> {
-    connection.reset_page_size(page_size)?;
+fn update_page_size(
+    connection: Arc<crate::Connection>,
+    database_id: usize,
+    page_size: u32,
+) -> crate::Result<()> {
+    connection.reset_page_size(database_id, page_size)?;
     Ok(())
 }

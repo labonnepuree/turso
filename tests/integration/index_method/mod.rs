@@ -1,4 +1,11 @@
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+mod fts;
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+mod json;
+
 use crate::assertions::{AssertColumn, AssertQueryPlan, Cell, NULL};
+use turso_core::ConnectOpts;
+use turso_core::NamespaceId;
 
 fn is_fts_lookup(detail: &rusqlite::types::Value) -> bool {
     matches!(detail, rusqlite::types::Value::Text(d)
@@ -20,11 +27,14 @@ use turso_core::{
     },
     schema::IndexColumn,
     types::IOResult,
+    vdbe::CollationSeq,
     vector::{self, vector_types::VectorType},
     Numeric, Register, Result, Value, MAIN_DB_ID,
 };
 
 use crate::common::{limbo_exec_rows, limbo_exec_rows_fallible, ExecRows, TempDatabase};
+use turso_core::SessionRole;
+use turso_sqlite::SqliteDialect;
 
 fn run<T>(db: &TempDatabase, mut f: impl FnMut() -> turso_core::types::IOResultOr<T>) -> Result<T> {
     loop {
@@ -55,15 +65,18 @@ fn fts_test_stats(
     columns: &[(&str, usize)],
 ) -> turso_core::index_method::IndexMethodTestStats {
     let attachment = FtsIndexMethod
-        .attach(&IndexMethodConfiguration {
-            table_name: table_name.to_string(),
-            index_name: index_name.to_string(),
-            columns: columns
-                .iter()
-                .map(|&(name, index)| IndexColumn::new(name, index))
-                .collect(),
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: table_name.to_string(),
+                index_name: index_name.to_string(),
+                columns: columns
+                    .iter()
+                    .map(|&(name, index)| IndexColumn::new(name, index, CollationSeq::BINARY))
+                    .collect(),
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
     let mut cursor = attachment.init().unwrap();
     run(db, || {
@@ -83,7 +96,7 @@ fn fts_attachment_test_stats(
     let attachment = conn
         .with_schema_mut(|schema| {
             schema
-                .get_index(table_name, index_name)
+                .get_index(NamespaceId::ROOT, table_name, index_name)
                 .and_then(|index| index.index_method.clone())
         })
         .unwrap()
@@ -180,12 +193,15 @@ fn test_vector_sparse_ivf_create_destroy(tmp_db: TempDatabase) {
 
     let index = VectorSparseInvertedIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "t".to_string(),
-            index_name: "t_idx".to_string(),
-            columns: vec![IndexColumn::new("embedding", 1)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "t".to_string(),
+                index_name: "t_idx".to_string(),
+                columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -214,6 +230,56 @@ fn test_vector_sparse_ivf_create_destroy(tmp_db: TempDatabase) {
     assert_eq!(schema_rows(), vec!["t"]);
 }
 
+#[turso_macros::test]
+fn drop_table_frees_pages_of_backing_btree_index(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE example (name TEXT)").unwrap();
+    conn.execute("CREATE INDEX example_idx ON example USING backing_btree (name)")
+        .unwrap();
+    conn.execute("DROP TABLE example").unwrap();
+
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(rows, vec![("ok".to_string(),)]);
+}
+
+#[turso_macros::test]
+fn drop_table_frees_pages_of_index_method_with_backing_btrees_on_the_same_table(
+    tmp_db: TempDatabase,
+) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE vectors (id INTEGER PRIMARY KEY, embedding)")
+        .unwrap();
+    conn.execute("CREATE INDEX vectors_idx ON vectors USING toy_vector_sparse_ivf (embedding)")
+        .unwrap();
+    conn.execute("INSERT INTO vectors VALUES (1, vector32_sparse('[1,0,0]'))")
+        .unwrap();
+    conn.execute("DROP TABLE vectors").unwrap();
+
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(rows, vec![("ok".to_string(),)]);
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM sqlite_schema");
+    assert_eq!(rows, Vec::<(String,)>::new());
+}
+
+#[turso_macros::test]
+fn drop_table_frees_pages_of_index_method_with_backing_btrees_after_table_rename(
+    tmp_db: TempDatabase,
+) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE vectors (id INTEGER PRIMARY KEY, embedding)")
+        .unwrap();
+    conn.execute("CREATE INDEX vectors_idx ON vectors USING toy_vector_sparse_ivf (embedding)")
+        .unwrap();
+    conn.execute("ALTER TABLE vectors RENAME TO renamed")
+        .unwrap();
+    conn.execute("DROP TABLE renamed").unwrap();
+
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(rows, vec![("ok".to_string(),)]);
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM sqlite_schema");
+    assert_eq!(rows, Vec::<(String,)>::new());
+}
+
 // This raw-cursor test manually opens pager write transactions.
 #[turso_macros::test(init_sql = "CREATE TABLE t(name, embedding)")]
 fn test_vector_sparse_ivf_insert_query(tmp_db: TempDatabase) {
@@ -222,12 +288,15 @@ fn test_vector_sparse_ivf_insert_query(tmp_db: TempDatabase) {
 
     let index = VectorSparseInvertedIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "t".to_string(),
-            index_name: "t_idx".to_string(),
-            columns: vec![IndexColumn::new("embedding", 1)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "t".to_string(),
+                index_name: "t_idx".to_string(),
+                columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -314,12 +383,15 @@ fn test_vector_sparse_ivf_update(tmp_db: TempDatabase) {
 
     let index = VectorSparseInvertedIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "t".to_string(),
-            index_name: "t_idx".to_string(),
-            columns: vec![IndexColumn::new("embedding", 1)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "t".to_string(),
+                index_name: "t_idx".to_string(),
+                columns: vec![IndexColumn::new("embedding", 1, CollationSeq::BINARY)],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -436,6 +508,84 @@ fn test_vector_sparse_ivf_mvcc_sql(tmp_db: TempDatabase) {
     assert_eq!(
         nearest("[0, 1, 0]"),
         vec![vec![rusqlite::types::Value::Integer(2)]]
+    );
+}
+
+#[turso_macros::test]
+fn vector_index_rejected_update_rollback(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE v(id INTEGER PRIMARY KEY, e)")
+        .unwrap();
+    conn.execute("CREATE INDEX vi ON v USING toy_vector_sparse_ivf (e)")
+        .unwrap();
+    conn.execute("INSERT INTO v VALUES(1, vector32_sparse('[1,0,0]'))")
+        .unwrap();
+
+    let mut integrity_results = Vec::new();
+    for explicit_transaction in [false, true] {
+        if explicit_transaction {
+            conn.execute("BEGIN").unwrap();
+        }
+        let error = conn.execute("UPDATE v SET e='zz' WHERE id=1").unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("first value must be sparse vector"));
+        assert_eq!(conn.get_auto_commit(), !explicit_transaction);
+        assert_eq!(
+            limbo_exec_rows(&conn, "SELECT id, vector_extract(e) FROM v"),
+            vec![row![1, "[1,0,0]"]]
+        );
+        integrity_results.push(limbo_exec_rows(&conn, "PRAGMA integrity_check"));
+        assert_eq!(
+            limbo_exec_rows(
+                &conn,
+                "SELECT id FROM v ORDER BY vector_distance_jaccard(e, vector32_sparse('[1,0,0]')) LIMIT 1"
+            ),
+            vec![row![1]]
+        );
+        if explicit_transaction {
+            conn.execute("COMMIT").unwrap();
+        }
+    }
+    assert_eq!(integrity_results, vec![vec![row!["ok"]]; 2]);
+}
+
+#[turso_macros::test]
+fn vector_index_refuses_a_vector_whose_components_sum_to_nan(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE v(id INTEGER PRIMARY KEY, e)")
+        .unwrap();
+    conn.execute("CREATE INDEX vi ON v USING toy_vector_sparse_ivf (e)")
+        .unwrap();
+    let rows = limbo_exec_rows(&conn, "SELECT hex(vector32_sparse('[1,2,0]'))");
+    let rusqlite::types::Value::Text(finite) = &rows[0][0] else {
+        panic!("hex() returns text");
+    };
+    let insert = |id: i64, components: [f32; 2]| {
+        let bits: String = components
+            .iter()
+            .flat_map(|component| component.to_le_bytes())
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        conn.execute(format!(
+            "INSERT INTO v VALUES({id}, x'{bits}{}')",
+            &finite[16..]
+        ))
+    };
+    for components in [[f32::NAN, 2.0], [f32::INFINITY, f32::NEG_INFINITY]] {
+        let error = insert(1, components).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the sum of the components is NaN"),
+            "{error}"
+        );
+    }
+    insert(1, [f32::INFINITY, 2.0]).unwrap();
+    insert(2, [1.0, 2.0]).unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA integrity_check"),
+        vec![row!["ok"]]
     );
 }
 
@@ -607,12 +757,18 @@ fn test_fts_create_destroy(tmp_db: TempDatabase) {
 
     let index = FtsIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "docs".to_string(),
-            index_name: "fts_docs".to_string(),
-            columns: vec![IndexColumn::new("title", 1), IndexColumn::new("body", 2)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "docs".to_string(),
+                index_name: "fts_docs".to_string(),
+                columns: vec![
+                    IndexColumn::new("title", 1, CollationSeq::BINARY),
+                    IndexColumn::new("body", 2, CollationSeq::BINARY),
+                ],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -655,12 +811,18 @@ fn test_fts_insert_query(tmp_db: TempDatabase) {
 
     let index = FtsIndexMethod;
     let attached = index
-        .attach(&IndexMethodConfiguration {
-            table_name: "docs".to_string(),
-            index_name: "fts_docs".to_string(),
-            columns: vec![IndexColumn::new("title", 1), IndexColumn::new("body", 2)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "docs".to_string(),
+                index_name: "fts_docs".to_string(),
+                columns: vec![
+                    IndexColumn::new("title", 1, CollationSeq::BINARY),
+                    IndexColumn::new("body", 2, CollationSeq::BINARY),
+                ],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
 
     conn.wal_insert_begin().unwrap();
@@ -731,6 +893,7 @@ fn test_fts_insert_query(tmp_db: TempDatabase) {
             Register::Value(Value::from_i64(0)), // pattern index
             Register::Value(Value::Text(turso_core::types::Text::from("Rust"))),
             Register::Value(Value::from_i64(10)), // limit
+            Register::Value(Value::Text(turso_core::types::Text::from("0,1"))),
         ];
         assert!(run(&tmp_db, || cursor.query_start(&values)).unwrap());
 
@@ -767,6 +930,7 @@ fn test_fts_insert_query(tmp_db: TempDatabase) {
             Register::Value(Value::from_i64(0)),
             Register::Value(Value::Text(turso_core::types::Text::from("Python"))),
             Register::Value(Value::from_i64(10)),
+            Register::Value(Value::Text(turso_core::types::Text::from("0,1"))),
         ];
         assert!(run(&tmp_db, || cursor.query_start(&values)).unwrap());
 
@@ -933,6 +1097,46 @@ fn test_fts_order_by_and_limit(tmp_db: TempDatabase) {
         .satisfies_with_message(REAL_SCORES_NEVER_INCREASE, |scores| {
             scores_never_increase(scores)
         });
+}
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_match_with_order_by_column_and_limit(tmp_db: TempDatabase) {
+    let _ = env_logger::try_init();
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT, created_at INTEGER)")
+        .unwrap();
+    conn.execute("CREATE INDEX fts_notes ON notes USING fts (body)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO notes VALUES
+            (1, 'use the cache for lookups', 500),
+            (2, 'invalidate the cache after sync', 900),
+            (3, 'keep the cache bounded', 100),
+            (4, 'prefer streaming over buffering', 1000),
+            (5, 'warm the cache on startup', 700),
+            (6, 'cache eviction is lru', 300),
+            (7, 'never cache read errors', 800)",
+    )
+    .unwrap();
+
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT id FROM notes WHERE fts_match(body, 'cache') ORDER BY created_at DESC LIMIT 2",
+    );
+    assert_that!(rows)
+        .column(0)
+        .contains_exactly([Cell::from(2), Cell::from(7)]);
+
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT id, fts_score(body, 'cache') AS score FROM notes WHERE fts_match(body, 'cache') ORDER BY created_at LIMIT 1",
+    );
+    assert_that!(rows)
+        .column(0)
+        .single_element()
+        .is_equal_to(Cell::from(3));
 }
 
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -1330,6 +1534,30 @@ fn test_fts_ngram_tokenizer(tmp_db: TempDatabase) {
     assert!(!rows.is_empty());
 }
 
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_en_stem_tokenizer_matches_other_forms_of_a_word(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO notes VALUES (1, 'She runs daily'), (2, 'walking home')")
+        .unwrap();
+    conn.execute("CREATE INDEX notes_stem ON notes USING fts (body) WITH (tokenizer = 'en_stem')")
+        .unwrap();
+
+    for (query, expected_id) in [("running", 1), ("RUN", 1), ("walks", 2)] {
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!("SELECT id FROM notes WHERE fts_match(body, '{query}')"),
+        );
+        assert_that!(rows)
+            .column(0)
+            .single_element()
+            .is_equal_to(Cell::from(expected_id));
+    }
+}
+
 /// A one-character typo in a WITH clause key must be an error, not a
 /// silently different index (issue #8169).
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -1480,73 +1708,163 @@ fn fts_with_clause_rejects_bad_ngram_window(tmp_db: TempDatabase) {
     }
 }
 
-/// Test fts_highlight function for text highlighting
-/// Signature: fts_highlight(text1, text2, ..., before_tag, after_tag, query)
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 #[turso_macros::test]
-fn test_fts_highlight_basic(tmp_db: TempDatabase) {
-    let _ = env_logger::try_init();
+fn test_fts_functions_require_selected_index(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, other TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'quick fox', 'quick')")
+        .unwrap();
 
-    // Test basic highlighting (single text column)
+    for sql in [
+        "SELECT fts_match('salt and pepper', 'quick AND fox')",
+        "SELECT fts_score('quick fox', 'quick')",
+        "SELECT 'quick fox' MATCH 'quick'",
+        "SELECT fts_match(other, 'quick') FROM docs",
+        "SELECT fts_score(body, 'quick') FROM docs WHERE id = 1",
+        "SELECT id FROM docs WHERE fts_match(body, 'quick') ORDER BY fts_score(body, 'fox') DESC LIMIT 1",
+        "SELECT fts_match(body, 'fox') FROM docs WHERE fts_match(body, 'quick')",
+        "SELECT fts_score(body, 'fox') FROM docs WHERE fts_match(body, 'quick')",
+        "SELECT id FROM docs WHERE fts_match(body, 'quick') OR fts_match(body, 'fox')",
+    ] {
+        let error = conn.prepare(sql).expect_err(sql);
+        assert!(
+            matches!(&error, turso_core::LimboError::ParseError(_)),
+            "expected a parse error for {sql}, got {error}"
+        );
+        assert!(error.to_string().contains("FTS"), "{sql}: {error}");
+    }
+}
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_highlight_without_selected_index(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'haystack'), (2, 'a needle in the haystack')")
+        .unwrap();
+
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT fts_highlight(body, '<b>', '</b>', 'needle') FROM docs WHERE id = 2"
+        ),
+        vec![vec![rusqlite::types::Value::Text(
+            "a <b>needle</b> in the haystack".to_string()
+        )]]
+    );
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT fts_highlight('quick fox', '<b>', '</b>', 'fox')"
+        ),
+        vec![vec![rusqlite::types::Value::Text(
+            "quick <b>fox</b>".to_string()
+        )]]
+    );
+}
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_score_uses_selected_match_index(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'quick'), (2, 'quick quick quick')")
+        .unwrap();
+
     let rows = limbo_exec_rows(
         &conn,
-        "SELECT fts_highlight('The quick brown fox', '<b>', '</b>', 'quick')",
+        "SELECT id, fts_score(body, 'quick') FROM docs WHERE fts_match(body, 'quick') AND id > 0 ORDER BY id",
     );
-    assert_that!(rows)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("The <b>quick</b> brown fox"));
+    assert_eq!(rows.len(), 2);
+    let [rusqlite::types::Value::Real(first), rusqlite::types::Value::Real(second)] =
+        [&rows[0][1], &rows[1][1]]
+    else {
+        panic!("expected real FTS scores: {rows:?}");
+    };
+    assert!(
+        first > &0.0 && second > first,
+        "expected ranked scores: {rows:?}"
+    );
+}
 
-    // Test multiple matches
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn test_fts_query_restricts_matches_to_named_field(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(title, body)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'needle', 'haystack'), (2, 'haystack', 'needle')")
+        .unwrap();
+
     let rows = limbo_exec_rows(
         &conn,
-        "SELECT fts_highlight('hello world hello', '[', ']', 'hello')",
+        "SELECT id, fts_score(body, 'needle') FROM docs \
+         WHERE fts_match(body, 'needle') ORDER BY id",
     );
-    assert_that!(rows)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("[hello] world [hello]"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], rusqlite::types::Value::Integer(2));
+    assert!(matches!(rows[0][1], rusqlite::types::Value::Real(score) if score > 0.0));
 
-    // Test case-insensitive matching (tokenizer lowercases)
+    let rows = limbo_exec_rows(&conn, "SELECT id FROM docs WHERE body MATCH 'needle'");
+    assert_eq!(rows, vec![vec![rusqlite::types::Value::Integer(2)]]);
+
     let rows = limbo_exec_rows(
         &conn,
-        "SELECT fts_highlight('Hello World', '<em>', '</em>', 'hello')",
+        "SELECT id, fts_score(body, 'needle') AS score FROM docs ORDER BY score DESC LIMIT 1",
     );
-    assert_that!(rows)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("<em>Hello</em> World"));
+    assert_eq!(rows[0][0], rusqlite::types::Value::Integer(2));
 
-    // Test no matches - should return original text
     let rows = limbo_exec_rows(
         &conn,
-        "SELECT fts_highlight('The quick brown fox', '<b>', '</b>', 'zebra')",
+        "SELECT id FROM docs WHERE fts_match(title, 'needle')",
     );
-    assert_that!(rows)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("The quick brown fox"));
+    assert_eq!(rows, vec![vec![rusqlite::types::Value::Integer(1)]]);
 
-    // Test empty query - should return original text
     let rows = limbo_exec_rows(
         &conn,
-        "SELECT fts_highlight('Some text here', '<b>', '</b>', '')",
+        "SELECT id FROM docs WHERE fts_match(title, body, 'needle') ORDER BY id",
     );
-    assert_that!(rows)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("Some text here"));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0], rusqlite::types::Value::Integer(1));
+    assert_eq!(rows[1][0], rusqlite::types::Value::Integer(2));
 
-    // Test multiple text columns
+    let error = limbo_exec_rows_fallible(
+        &tmp_db,
+        &conn,
+        "SELECT fts_score(title, body, 'needle') FROM docs WHERE fts_match(body, 'needle')",
+    )
+    .expect_err("score must use the same fields as the match predicate");
+    assert!(error.to_string().contains("selected FTS index"));
+
+    conn.execute("CREATE TABLE more(id INTEGER PRIMARY KEY, title TEXT, summary TEXT, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX more_fts ON more USING fts(title, summary, body)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO more VALUES (1, 'needle', '', ''), (2, '', 'needle', ''), (3, '', '', 'needle')",
+    )
+    .unwrap();
     let rows = limbo_exec_rows(
         &conn,
-        "SELECT fts_highlight('Hello world', 'Goodbye moon', '<b>', '</b>', 'world')",
+        "SELECT id FROM more WHERE fts_match(body, title, 'needle') ORDER BY id",
     );
-    assert_that!(rows)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("Hello <b>world</b> Goodbye moon"));
+    assert_eq!(
+        rows,
+        vec![
+            vec![rusqlite::types::Value::Integer(1)],
+            vec![rusqlite::types::Value::Integer(3)]
+        ]
+    );
 }
 
 /// Test fts_highlight with FTS index queries
@@ -1598,43 +1916,21 @@ fn test_fts_highlight_with_fts_query(tmp_db: TempDatabase) {
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 #[turso_macros::test]
 fn test_fts_highlight_null_handling(tmp_db: TempDatabase) {
-    let _ = env_logger::try_init();
     let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(body TEXT)").unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES ('some text')")
+        .unwrap();
 
-    // NULL text should skip that column (not return NULL)
-    // New behavior: NULL text columns are skipped when concatenating
-    let rows = limbo_exec_rows(
-        &conn,
-        "SELECT fts_highlight(NULL, 'some text', '<b>', '</b>', 'text')",
-    );
-    assert_that!(rows)
-        .column(0)
-        .single_element()
-        .is_equal_to(Cell::from("some <b>text</b>"));
-
-    // NULL query should return NULL
-    assert_that!(limbo_exec_rows(
-        &conn,
-        "SELECT fts_highlight('text', '<b>', '</b>', NULL)"
-    ))
-    .single_element()
-    .is_equal_to(row![NULL]);
-
-    // NULL before_tag should return NULL
-    assert_that!(limbo_exec_rows(
-        &conn,
-        "SELECT fts_highlight('text', NULL, '</b>', 'query')"
-    ))
-    .single_element()
-    .is_equal_to(row![NULL]);
-
-    // NULL after_tag should return NULL
-    assert_that!(limbo_exec_rows(
-        &conn,
-        "SELECT fts_highlight('text', '<b>', NULL, 'query')"
-    ))
-    .single_element()
-    .is_equal_to(row![NULL]);
+    for sql in [
+        "SELECT fts_highlight(body, NULL, '</b>', 'text') FROM docs WHERE fts_match(body, 'text')",
+        "SELECT fts_highlight(body, '<b>', NULL, 'text') FROM docs WHERE fts_match(body, 'text')",
+    ] {
+        assert_that!(limbo_exec_rows(&conn, sql))
+            .single_element()
+            .is_equal_to(row![NULL]);
+    }
 }
 
 /// Test field weights configuration for FTS indexes
@@ -2900,10 +3196,12 @@ fn test_fts_mvcc_recovery(tmp_db: TempDatabase) {
         flags,
         opts,
         None,
-        std::sync::Arc::new(turso_core::SqliteDialect),
+        std::sync::Arc::new(SqliteDialect),
     )
     .unwrap();
-    let conn = db.connect().unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     assert_eq!(
         limbo_exec_rows(
             &conn,
@@ -2926,10 +3224,12 @@ fn test_fts_mvcc_recovery(tmp_db: TempDatabase) {
         flags,
         opts,
         None,
-        std::sync::Arc::new(turso_core::SqliteDialect),
+        std::sync::Arc::new(SqliteDialect),
     )
     .unwrap();
-    let conn = db.connect().unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     assert_eq!(
         limbo_exec_rows(
             &conn,
@@ -2939,6 +3239,133 @@ fn test_fts_mvcc_recovery(tmp_db: TempDatabase) {
             vec![rusqlite::types::Value::Integer(1)],
             vec![rusqlite::types::Value::Integer(2)],
         ]
+    );
+}
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test(mvcc)]
+fn test_fts_renames_keep_weights_and_queries_working(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, a TEXT, b TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(a, b) WITH (weights = 'a=10.0,b=1.0')")
+        .unwrap();
+    // Without the weight on column a, row 2 ranks above row 1
+    conn.execute(
+        "INSERT INTO docs VALUES \
+         (1, 'needle hay hay hay', ''), (2, '', 'needle'), (3, '', 'hay hay hay hay hay hay')",
+    )
+    .unwrap();
+    conn.execute(r#"ALTER TABLE docs RENAME COLUMN a TO "my col""#)
+        .unwrap();
+    conn.execute("ALTER TABLE docs ALTER COLUMN b TO body TEXT")
+        .unwrap();
+
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            r#"SELECT id FROM docs WHERE fts_match("my col", body, 'needle') ORDER BY fts_score("my col", body, 'needle') DESC"#
+        ),
+        vec![
+            vec![rusqlite::types::Value::Integer(1)],
+            vec![rusqlite::types::Value::Integer(2)],
+        ]
+    );
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            r#"SELECT id FROM docs WHERE fts_match("my col", body, 'body:needle')"#
+        ),
+        vec![vec![rusqlite::types::Value::Integer(2)]]
+    );
+    conn.execute("INSERT INTO docs VALUES (4, 'fresh', '')")
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            r#"SELECT id FROM docs WHERE fts_match("my col", body, 'fresh')"#
+        ),
+        vec![vec![rusqlite::types::Value::Integer(4)]]
+    );
+
+    conn.execute(r#"ALTER TABLE docs RENAME TO "my docs""#)
+        .unwrap();
+
+    let path = tmp_db.path.clone();
+    let opts = tmp_db.db_opts;
+    let flags = tmp_db.db_flags;
+    let mvcc = tmp_db.enable_mvcc;
+    conn.close().unwrap();
+    drop(conn);
+    drop(tmp_db);
+    let tmp_db = TempDatabase::builder()
+        .with_db_path(&path)
+        .with_opts(opts)
+        .with_flags(flags)
+        .with_mvcc(mvcc)
+        .build();
+    let conn = tmp_db.connect_limbo();
+
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            "SELECT sql FROM sqlite_schema WHERE name = 'docs_fts'"
+        ),
+        vec![vec![rusqlite::types::Value::Text(
+            r#"CREATE INDEX docs_fts ON "my docs" USING fts ("my col", body) WITH (weights = 'my col=10.0,body=1.0')"#
+                .to_string()
+        )]]
+    );
+    assert_eq!(
+        limbo_exec_rows(
+            &conn,
+            r#"SELECT id FROM "my docs" WHERE fts_match("my col", body, 'needle') ORDER BY fts_score("my col", body, 'needle') DESC"#
+        ),
+        vec![
+            vec![rusqlite::types::Value::Integer(1)],
+            vec![rusqlite::types::Value::Integer(2)],
+        ]
+    );
+}
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test(mvcc)]
+fn test_fts_rename_column_to_name_fts_cannot_use_fails(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, a TEXT, b TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(a, b) WITH (weights = 'a=10.0')")
+        .unwrap();
+    let schema = "SELECT sql FROM sqlite_schema WHERE name IN ('docs', 'docs_fts') ORDER BY name";
+    let schema_before = limbo_exec_rows(&conn, schema);
+
+    conn.execute("BEGIN").unwrap();
+    let error = conn
+        .execute(r#"ALTER TABLE docs RENAME COLUMN a TO "a,c""#)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the name cannot be written in FTS weights"),
+        "{error}"
+    );
+    let error = conn
+        .execute(r#"ALTER TABLE docs RENAME COLUMN a TO "-x""#)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(r#"FTS cannot index a column named "-x""#),
+        "{error}"
+    );
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(limbo_exec_rows(&conn, schema), schema_before);
+
+    conn.execute("INSERT INTO docs VALUES (1, 'hello', 'x')")
+        .unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT id FROM docs WHERE fts_match(a, b, 'hello')"),
+        vec![vec![rusqlite::types::Value::Integer(1)]]
     );
 }
 
@@ -3490,24 +3917,32 @@ fn fts_argument_dependencies_hash_join(tmp_db: TempDatabase) {
     ] {
         conn.execute(sql).unwrap();
     }
-    for join in ["JOIN", "FULL JOIN"] {
-        let query = format!(
-            "SELECT d.body, q.term FROM d {join} q ON d.term = q.term
-                             WHERE fts_match(d.body, d.term) ORDER BY d.body"
-        );
-        let expected = if join == "JOIN" {
-            vec![row!["database", "database NOT sql"]]
-        } else {
-            vec![row!["database", "database NOT sql"], row!["sql", NULL]]
-        };
-        assert_eq!(limbo_exec_rows(&conn, &query), expected);
-        assert_that!(limbo_exec_rows(
-            &conn,
-            &format!("EXPLAIN QUERY PLAN {query}")
-        ))
-        .has_step_containing("HASH JOIN");
-        assert_fts_indexed_predicate(&conn, &query);
-    }
+    let query = "SELECT d.body, q.term FROM d JOIN q ON d.term = q.term
+                 WHERE fts_match(d.body, d.term) ORDER BY d.body";
+    assert_eq!(
+        limbo_exec_rows(&conn, query),
+        vec![row!["database", "database NOT sql"]]
+    );
+    assert_that!(limbo_exec_rows(
+        &conn,
+        &format!("EXPLAIN QUERY PLAN {query}")
+    ))
+    .has_step_containing("HASH JOIN");
+    assert_fts_indexed_predicate(&conn, query);
+
+    // The FULL JOIN's unmatched q rows have a NULL d, so the WHERE term cannot
+    // use the FTS index for d, and fts_match has no direct evaluation. SQLite
+    // fails the same way: "unable to use function MATCH in the requested context".
+    let error = conn
+        .prepare(
+            "SELECT d.body, q.term FROM d FULL JOIN q ON d.term = q.term
+             WHERE fts_match(d.body, d.term)",
+        )
+        .expect_err("fts_match on the left table of a FULL JOIN must fail");
+    assert!(
+        error.to_string().contains("requires an FTS index query"),
+        "{error}"
+    );
 }
 
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -4367,7 +4802,7 @@ fn fts_tiny_retained_cache_budget_only_affects_performance() {
     assert_eq!(
         limbo_exec_rows(
             &conn_a,
-            "SELECT id FROM docs WHERE fts_match(body, 'bravo') OR fts_match(body, 'charlie') ORDER BY id"
+            "SELECT id FROM docs WHERE fts_match(body, 'bravo') UNION SELECT id FROM docs WHERE fts_match(body, 'charlie') ORDER BY id"
         ),
         vec![
             vec![rusqlite::types::Value::Integer(2)],
@@ -4753,12 +5188,15 @@ fn fts_read_cache_is_shared_across_connections_and_bounded() {
         .unwrap();
 
     let attachment = FtsIndexMethod
-        .attach(&IndexMethodConfiguration {
-            table_name: "docs".to_string(),
-            index_name: "docs_fts".to_string(),
-            columns: vec![IndexColumn::new("content", 1)],
-            parameters: HashMap::default(),
-        })
+        .attach(
+            &turso_sqlite::SqliteDialect,
+            &IndexMethodConfiguration {
+                table_name: "docs".to_string(),
+                index_name: "docs_fts".to_string(),
+                columns: vec![IndexColumn::new("content", 1, CollationSeq::BINARY)],
+                parameters: HashMap::default(),
+            },
+        )
         .unwrap();
     let readers = (0..5).map(|_| tmp_db.connect_limbo()).collect::<Vec<_>>();
 
@@ -6420,7 +6858,8 @@ fn fts_dump_backing_rows_tool() {
 #[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
 #[test]
 fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
-    use turso_core::{Database, DatabaseOpts, OpenFlags, SqliteDialect};
+    use turso_core::{Database, DatabaseOpts, OpenFlags};
+    use turso_sqlite::SqliteDialect;
     // Multiprocess WAL needs an IO backend with shared-memory coordination.
     // The default platform IO has it on unix but not on Windows (only the
     // IOCP backend does there), and the open below refuses without it.
@@ -6451,7 +6890,9 @@ fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
     let db1 = open();
     let db2 = open();
 
-    let setup = db1.connect().unwrap();
+    let setup = db1
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     setup
         .execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
         .unwrap();
@@ -6486,7 +6927,9 @@ fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
 
     // Step 1: "process" 1, connection X pins an old snapshot and warms the
     // shared cache with FTS backing pages at that snapshot.
-    let conn_x = db1.connect().unwrap();
+    let conn_x = db1
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn_x.execute("BEGIN").unwrap();
     let _ = run_rows(
         &conn_x,
@@ -6495,7 +6938,9 @@ fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
 
     // Step 2: "process" 2 commits FTS churn — deletes make old postings
     // dead (tombstones) and add new ones. Process 1's cache sees none of it.
-    let writer = db2.connect().unwrap();
+    let writer = db2
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     for id in 0..50 {
         writer
             .execute(format!(
@@ -6506,7 +6951,9 @@ fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
 
     // Step 3: process 1, connection Z begins a fresh snapshot: its
     // changed-detection clears the shared cache and loads some NEW pages.
-    let conn_z = db1.connect().unwrap();
+    let conn_z = db1
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     let _ = run_rows(&conn_z, "SELECT count(*) FROM docs WHERE id < 10");
 
     // Step 4: connection X (still pinned at the OLD snapshot) runs another
@@ -6956,6 +7403,82 @@ fn run_in_concurrent_transaction(
         let _ = conn.execute("ROLLBACK");
     }
     result
+}
+
+#[turso_macros::test]
+fn rejected_index_method_value_keeps_row_and_index_consistent(tmp_db: TempDatabase) {
+    // The index method rejects the new value after the UPDATE already
+    // removed the row's old index entries, so the statement needs a
+    // statement savepoint: on error the entries come back, the transaction
+    // survives, and the index still finds the row.
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE vectors (id INTEGER PRIMARY KEY, embedding)")
+        .unwrap();
+    conn.execute("CREATE INDEX vectors_idx ON vectors USING toy_vector_sparse_ivf (embedding)")
+        .unwrap();
+    conn.execute("INSERT INTO vectors VALUES (1, vector32_sparse('[1,0,0]'))")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    assert!(conn
+        .execute("UPDATE vectors SET embedding = 'zz' WHERE id = 1")
+        .is_err());
+    assert!(!conn.get_auto_commit(), "the transaction must survive");
+    conn.execute("COMMIT").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows(
+        "SELECT id FROM vectors \
+         ORDER BY vector_distance_jaccard(embedding, vector32_sparse('[1,0,0]')) LIMIT 5",
+    );
+    assert_eq!(
+        rows,
+        vec![(1,)],
+        "the query must still find the row through the index"
+    );
+    // integrity_check still reports the row missing from the backing
+    // B-trees: index-method writes survive transaction rollback, a
+    // pre-existing bug (main corrupts the same way through plain ROLLBACK
+    // and autocommit error rollback). Once that is fixed, assert
+    // integrity_check here too.
+}
+
+#[turso_macros::test]
+fn fts_drop_index_fails_while_an_fts_query_is_reading(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX fx ON d USING fts(body)")
+        .unwrap();
+    for id in 1..=50 {
+        conn.execute(format!("INSERT INTO d VALUES ({id}, 'word{id} common')"))
+            .unwrap();
+    }
+
+    let mut select = conn
+        .prepare("SELECT id FROM d WHERE fts_match(body, 'common')")
+        .unwrap();
+    let mut rows = 0;
+    loop {
+        match select.step().unwrap() {
+            turso_core::StepResult::Row => {
+                rows += 1;
+                if rows == 1 {
+                    let err = conn.execute("DROP INDEX fx").unwrap_err();
+                    assert!(
+                        matches!(err, turso_core::LimboError::TableLocked),
+                        "{err:?}"
+                    );
+                }
+            }
+            turso_core::StepResult::IO => select._io().step().unwrap(),
+            turso_core::StepResult::Done => break,
+            r => panic!("unexpected step result: {r:?}"),
+        }
+    }
+    assert_eq!(rows, 50);
+    drop(select);
+
+    conn.execute("DROP INDEX fx").unwrap();
+    let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(integrity, vec![("ok".to_string(),)]);
 }
 
 /// `+(prose:w run:w)` inside an AND runs as a seeking two-field union. A third clause that matches

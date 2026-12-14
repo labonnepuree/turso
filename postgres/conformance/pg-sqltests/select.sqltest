@@ -5,6 +5,42 @@
 
 @database :memory:
 
+test order-by-using-builtin-operators {
+    CREATE TABLE order_using_values (x int);
+    INSERT INTO order_using_values VALUES (1), (NULL), (2);
+    SELECT coalesce(x::text, 'N') FROM order_using_values ORDER BY x USING >;
+    SELECT coalesce(x::text, 'N') FROM order_using_values ORDER BY x USING OPERATOR(pg_catalog.<);
+    SELECT coalesce(x::text, 'N') FROM order_using_values ORDER BY x USING > NULLS LAST;
+    DROP TABLE order_using_values;
+}
+expect {
+    N
+    2
+    1
+    1
+    2
+    N
+    2
+    1
+    N
+}
+
+test cast-text-to-integer-array {
+    SELECT '{10,20,30}'::integer[];
+    SELECT array_length('{10,20,30}'::integer[], 1);
+}
+expect {
+    {10,20,30}
+    3
+}
+
+test cast-text-to-text-array {
+    SELECT '{hello,world}'::text[];
+}
+expect {
+    {hello,world}
+}
+
 test select-integer-literal {
     SELECT 42;
 }
@@ -47,6 +83,175 @@ expect {
     1|two|3.5
 }
 
+test select-star-from-subquery-with-unnamed-columns {
+    SELECT * FROM (SELECT 1, 'two', 1 + 2) AS s;
+}
+expect {
+    1|two|3
+}
+
+test select-star-from-subquery-with-column-alias-list {
+    SELECT * FROM (SELECT 1, 2) AS s(p, q);
+}
+expect {
+    1|2
+}
+
+test subquery-column-alias-list-renames-columns {
+    SELECT s.p + s.q FROM (SELECT 1 AS a, 2 AS b) AS s(p, q);
+}
+expect {
+    3
+}
+
+test values-subquery-column-alias-list {
+    SELECT v.b, v.a FROM (VALUES (1, 2), (3, 4)) AS v(a, b) ORDER BY v.a;
+}
+expect {
+    2|1
+    4|3
+}
+
+test star-subquery-column-alias-list {
+    SELECT s.y FROM (SELECT * FROM (VALUES (1, 2)) AS t(a, b)) AS s(x, y);
+}
+expect {
+    2
+}
+
+test subquery-column-alias-list-keeps-inner-order-by {
+    SELECT s.b FROM (SELECT a, b FROM (VALUES (1, 9), (2, 3)) AS t(a, b) ORDER BY b LIMIT 1) AS s(b, a);
+}
+expect {
+    2
+}
+
+test partial-column-alias-list-keeps-remaining-names {
+    SELECT s.x, s.b FROM (SELECT 1 AS a, 2 AS b) AS s(x);
+    SELECT v.x, v.column2 FROM (VALUES (3, 4)) AS v(x);
+}
+expect {
+    1|2
+    3|4
+}
+
+test values-rows-of-different-lengths-errors {
+    VALUES (1), (1, 2);
+}
+@sqlstate 42601
+expect error {
+}
+
+test values-in-from-rows-of-different-lengths-errors {
+    SELECT * FROM (VALUES (1, 2), (1)) AS v;
+}
+@sqlstate 42601
+expect error {
+}
+
+test values-in-union-rows-of-different-lengths-errors {
+    VALUES (1), (1, 2) UNION VALUES (3);
+}
+expect error {
+}
+
+test column-alias-list-longer-than-subquery-errors {
+    SELECT * FROM (SELECT 1, 2) AS s(a, b, c);
+}
+@sqlstate 42P10
+expect error {
+}
+
+test generate-series-column-alias-list-renames-column {
+    SELECT sum(g.n) FROM generate_series(1, 3) AS g(n);
+}
+expect {
+    6
+}
+
+test generate-series-table-alias-names-column {
+    SELECT s, s.s FROM generate_series(1, 3) AS s ORDER BY s;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+
+test generate-series-quoted-table-alias-names-column {
+    SELECT "series value" FROM generate_series(1, 3) AS "series value"
+    ORDER BY "series value";
+}
+expect {
+    1
+    2
+    3
+}
+
+test generate-series-alias-used-as-array-subscript {
+    SET search_path TO '';
+    SELECT a.elements[s]
+    FROM (VALUES (ARRAY[10, 20, 30])) AS a(elements),
+         pg_catalog.generate_series(1, array_upper(a.elements, 1)) AS s
+    ORDER BY s;
+}
+expect {
+    10
+    20
+    30
+}
+
+test generate-series-column-named-after-function {
+    SELECT generate_series FROM generate_series(1, 3);
+    SELECT generate_series.generate_series FROM generate_series(4, 4);
+}
+expect {
+    1
+    2
+    3
+    4
+}
+
+test generate-series-column-named-after-table-alias {
+    SELECT g FROM generate_series(1, 3) g;
+    SELECT g.g FROM generate_series(4, 4) AS g;
+}
+expect {
+    1
+    2
+    3
+    4
+}
+
+test generate-series-select-star-column-name {
+    SELECT * FROM generate_series(1, 2) g, generate_series(3, 3) ORDER BY g.g;
+}
+expect {
+    1|3
+    2|3
+}
+
+test generate-series-has-no-value-column {
+    SELECT value FROM generate_series(1, 3);
+}
+@sqlstate 42703
+expect error {
+}
+
+test generate-series-rejects-aggregate-argument {
+    SELECT * FROM generate_series(1, count(*));
+}
+@sqlstate 42803
+expect error {
+}
+
+test generate-series-rejects-window-function-argument {
+    SELECT * FROM generate_series(1, 3, rank() OVER ()) AS g(n);
+}
+@sqlstate 42P20
+expect error {
+}
+
 test select-null-renders-empty {
     SELECT NULL;
 }
@@ -65,6 +270,506 @@ test select-cast-int-to-text {
 }
 expect {
     1!
+}
+
+test select-cast-to-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'happy');
+    SELECT 'happy'::mood, CAST('sad' AS mood);
+}
+expect {
+    happy|sad
+}
+
+test select-cast-to-enum-rejects-unknown-label {
+    CREATE TYPE mood AS ENUM ('sad', 'happy');
+    SELECT 'xyz'::mood;
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum mood: "xyz"
+}
+
+test select-insert-rejects-unknown-enum-label {
+    CREATE TYPE mood AS ENUM ('sad');
+    CREATE TABLE t (m mood);
+    INSERT INTO t VALUES ('nope');
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum mood: "nope"
+}
+
+test select-cast-null-to-enum {
+    CREATE TYPE mood AS ENUM ('sad');
+    CREATE TABLE t (m mood[]);
+    INSERT INTO t VALUES ('{sad,NULL}');
+    SELECT CASE WHEN NULL::mood IS NULL THEN 'null' END, m FROM t;
+}
+expect {
+    null|{sad,NULL}
+}
+
+test select-enum-label-with-quote {
+    CREATE TYPE q AS ENUM ('it''s', 'b');
+    SELECT 'it''s'::q;
+}
+expect {
+    it's
+}
+
+test select-create-enum-rejects-duplicate-label {
+    CREATE TYPE mood AS ENUM ('x', 'y', 'x');
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "pg_enum_typid_label_index"
+}
+
+# PostgreSQL creates the type before its labels, so a taken name is reported
+# before a repeated or too long label.
+test select-create-enum-with-taken-name-and-duplicate-label {
+    CREATE TYPE mood AS ENUM ('x');
+    CREATE TYPE mood AS ENUM ('x', 'x');
+}
+expect error {
+    type "?mood"? already exists
+}
+
+test select-create-enum-with-taken-name-and-long-label {
+    CREATE TYPE mood AS ENUM ('x');
+    CREATE TYPE mood AS ENUM ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+}
+expect error {
+    type "?mood"? already exists
+}
+
+# EnumValuesCreate checks every label's length before pg_enum's unique index
+# sees a repeated label.
+test select-create-enum-checks-label-length-before-duplicates {
+    CREATE TYPE mood AS ENUM ('x', 'x', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+}
+@sqlstate 42602
+expect error {
+    invalid enum label "a{64}"
+}
+
+test select-create-enum-rejects-label-over-63-bytes {
+    CREATE TYPE mood AS ENUM ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+}
+@sqlstate 42602
+expect error {
+    invalid enum label "a{64}"
+}
+
+test select-create-enum-accepts-63-byte-label {
+    CREATE TYPE mood AS ENUM ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    SELECT length('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'::mood::text);
+}
+expect {
+    63
+}
+
+test select-empty-enum-rejects-every-value {
+    CREATE TYPE e AS ENUM ();
+    SELECT 'a'::e;
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum e: "a"
+}
+
+test select-cast-null-to-empty-enum {
+    CREATE TYPE e AS ENUM ();
+    SELECT CASE WHEN NULL::e IS NULL THEN 'null' END;
+}
+expect {
+    null
+}
+
+test select-cast-null-to-not-null-domain-over-enum {
+    CREATE TYPE mood AS ENUM ('sad');
+    CREATE DOMAIN dm AS mood NOT NULL;
+    SELECT CAST(NULL AS dm);
+}
+expect error {
+    domain dm does not allow null values
+}
+
+# Each element of a column of type dm[] is a value of domain dm; the array
+# itself is not, so it may be NULL.
+test select-insert-null-element-into-array-of-not-null-domain-over-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE DOMAIN dm AS mood NOT NULL;
+    CREATE TABLE t (a dm[]);
+    INSERT INTO t VALUES ('{sad,NULL}');
+}
+expect error {
+    domain dm does not allow null values
+}
+
+test select-update-null-element-into-array-of-not-null-domain-over-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE DOMAIN dm AS mood NOT NULL;
+    CREATE TABLE t (a dm[]);
+    INSERT INTO t VALUES ('{ok}');
+    UPDATE t SET a = '{NULL}';
+}
+expect error {
+    domain dm does not allow null values
+}
+
+test select-insert-null-array-of-not-null-domain-over-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE DOMAIN dm AS mood NOT NULL;
+    CREATE TABLE t (id int, a dm[]);
+    INSERT INTO t VALUES (1, NULL), (2, '{sad,ok}');
+    SELECT id, a FROM t ORDER BY id;
+}
+expect {
+    1|
+    2|{sad,ok}
+}
+
+test select-insert-array-of-domain-checks-each-element {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    CREATE TABLE t (a pos[]);
+    INSERT INTO t VALUES ('{1,2}');
+    INSERT INTO t VALUES ('{3,-1}');
+}
+expect error {
+    value for domain pos violates check constraint "pos_(0|check)"
+}
+
+test select-insert-array-of-domain-keeps-valid-elements {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    CREATE TABLE t (a pos[]);
+    INSERT INTO t VALUES ('{1,2}');
+    SELECT a FROM t;
+}
+expect {
+    {1,2}
+}
+
+test select-cast-to-enum-quotes-mixed-case-type-name {
+    CREATE TYPE "Up" AS ENUM ('a');
+    SELECT 'b'::"Up";
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum "Up": "b"
+}
+
+test select-cast-to-enum-quotes-keyword-type-name {
+    CREATE TYPE "select" AS ENUM ('a');
+    SELECT 'b'::"select";
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum "select": "b"
+}
+
+test select-cast-to-enum-quotes-type-name-with-quotes {
+    CREATE TYPE "it's ""x""" AS ENUM ('a');
+    SELECT 'b'::"it's ""x""";
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum "it's ""x""": "b"
+}
+
+test select-cast-to-domain {
+    CREATE DOMAIN dd AS date;
+    SELECT '2024-01-01'::dd;
+}
+expect {
+    2024-01-01
+}
+
+test select-cast-to-domain-checks-constraint {
+    CREATE DOMAIN short_text AS text CHECK (length(VALUE) < 3);
+    SELECT 'abcd'::short_text;
+}
+@sqlstate 23514
+expect error {}
+
+test select-cast-function-integer-to-boolean {
+    SELECT bool(5), bool(0);
+}
+expect {
+    t|f
+}
+
+test select-cast-integer-to-domain-over-boolean {
+    CREATE DOMAIN db AS boolean;
+    CREATE DOMAIN true_db AS db CHECK (VALUE);
+    SELECT CASE WHEN 5::db THEN 't' ELSE 'f' END,
+           CASE WHEN 0::db THEN 't' ELSE 'f' END,
+           CASE WHEN (-3)::db THEN 't' ELSE 'f' END,
+           CASE WHEN 7::true_db THEN 't' ELSE 'f' END,
+           CASE WHEN (NULL::integer)::db IS NULL THEN 'null' END,
+           CASE WHEN 'yes'::db THEN 't' ELSE 'f' END;
+}
+expect {
+    t|f|t|t|null|t
+}
+
+test select-cast-text-that-is-not-a-boolean-to-domain-over-boolean-errors {
+    CREATE DOMAIN db AS boolean;
+    SELECT '5'::db;
+}
+expect error {}
+
+test select-cast-text-to-date-and-time {
+    SELECT '2024-01-15 10:30:00'::date, CAST('2024-01-15 10:30:00' AS time);
+}
+expect {
+    2024-01-15|10:30:00
+}
+
+test select-cast-text-to-timestamp {
+    SELECT '2024-01-15T10:30:00'::timestamp;
+}
+expect {
+    2024-01-15 10:30:00
+}
+
+test select-cast-invalid-text-to-date {
+    SELECT 'hello'::date;
+}
+@sqlstate 22007
+expect error {}
+
+test select-cast-invalid-text-to-timestamp {
+    SELECT 'hello'::timestamp;
+}
+@sqlstate 22007
+expect error {}
+
+test select-cast-int8-accepts-its-smallest-and-largest-values {
+    SELECT 9223372036854775807::int8, (-9223372036854775808)::bigint, int8(-9223372036854775808);
+}
+expect {
+    9223372036854775807|-9223372036854775808|-9223372036854775808
+}
+
+test select-cast-int8-rejects-literal-above-its-range {
+    SELECT 9223372036854775808::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-rejects-literal-below-its-range {
+    SELECT (-9223372036854775809)::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-int8-function-rejects-literal-above-its-range {
+    SELECT int8(9223372036854775808);
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-rounds-decimal-literals-before-checking-the-range {
+    SELECT 9223372036854775807.4::int8, (-9223372036854775808.4)::int8, 9.223372036854775807e18::int8;
+}
+expect {
+    9223372036854775807|-9223372036854775808|9223372036854775807
+}
+
+test select-cast-int8-rejects-decimal-literal-that-rounds-above-its-range {
+    SELECT 9223372036854775807.5::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-rejects-decimal-literal-that-rounds-below-its-range {
+    SELECT (-9223372036854775808.5)::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-rejects-exponent-literal-above-its-range {
+    SELECT 1e19::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-rejects-literal-with-underscores-above-its-range {
+    SELECT 9_223_372_036_854_775_808::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-accepts-zero-with-a-large-exponent {
+    SELECT 0e100::int8, 0.0e25::int8;
+}
+expect {
+    0|0
+}
+
+test select-cast-int8-accepts-largest-hex-literal {
+    SELECT 0x7fffffffffffffff::int8;
+}
+expect {
+    9223372036854775807
+}
+
+test select-cast-int8-rejects-hex-literal-above-its-range {
+    SELECT 0x8000000000000000::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-rejects-hex-literal-above-float8-range {
+    SELECT 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-rejects-negative-hex-literal-below-its-range {
+    SELECT (-0x8000000000000001)::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-rejects-octal-and-binary-literals-above-its-range {
+    SELECT 0o1000000000000000000000::int8, 0b1000000000000000000000000000000000000000000000000000000000000000::int8;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-octal-and-binary-literals-above-int4-range {
+    SELECT 0o20000000000, 0b11111111111111111111111111111111, 0o777777777777777777777::int8, -0o20000000000;
+}
+expect {
+    2147483648|4294967295|9223372036854775807|-2147483648
+}
+
+test select-hex-literals-above-int8-range-do-not-wrap {
+    SELECT -0x8000000000000000 WHERE 0x8000000000000000 = 9223372036854775808 AND 0xFFFFFFFFFFFFFFFF > 0;
+}
+expect {
+    -9223372036854775808
+}
+
+test select-sequence-start-from-octal-literal-above-int4-range {
+    CREATE SEQUENCE octal_start_seq START 0o20000000000;
+    SELECT nextval('octal_start_seq');
+}
+expect {
+    2147483648
+}
+
+test select-cast-int8-out-of-range-literal-in-unused-column-default {
+    CREATE TABLE int8_default(a int8 DEFAULT 9223372036854775808::int8, b int);
+    INSERT INTO int8_default VALUES (5, 1);
+    SELECT * FROM int8_default;
+}
+expect {
+    5|1
+}
+
+test select-cast-int8-out-of-range-literal-in-used-column-default {
+    CREATE TABLE int8_default_used(a int8 DEFAULT CAST(9223372036854775808 AS bigint), b int);
+    INSERT INTO int8_default_used(b) VALUES (1);
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-out-of-range-literal-in-check-constraint {
+    CREATE TABLE int8_check(a int8 CHECK (a < int8(9223372036854775808)));
+    INSERT INTO int8_check VALUES (5);
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-as-bigint-rejects-literal-above-its-range {
+    SELECT CAST(9223372036854775808 AS bigint);
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-out-of-range-literal-after-true-or-in-where {
+    SELECT 1 WHERE true OR 9223372036854775808::int8 = 1;
+}
+expect {
+    1
+}
+
+test select-cast-int8-out-of-range-literal-after-false-and-in-where {
+    SELECT 1 WHERE false AND 9223372036854775808::int8 = 1;
+}
+expect {}
+
+test select-cast-int8-out-of-range-literal-after-matching-column-in-where {
+    SELECT x FROM (SELECT 1 AS x) t WHERE x = 1 OR 9223372036854775808::int8 = 1;
+}
+expect {
+    1
+}
+
+test select-cast-int8-out-of-range-literal-checked-for-each-row-in-where {
+    SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2) t WHERE x = 1 OR 9223372036854775808::int8 = 1;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-internal-int8-out-of-range-function-is-not-callable {
+    SELECT int8_out_of_range();
+}
+@sqlstate 42883
+expect error {}
+
+test select-internal-record-function-is-not-callable {
+    SELECT record('a', 1);
+}
+@sqlstate 42883
+expect error {}
+
+test select-cast-int8-rejects-signed-literal-above-its-range {
+    SELECT CAST(+9223372036854775808 AS int8);
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test select-cast-int8-out-of-range-literal-in-branch-that-never-runs {
+    SELECT coalesce(CASE WHEN false THEN 9223372036854775808::int8 END, 7);
+}
+expect {
+    7
 }
 
 test select-case-expression {
@@ -140,6 +845,31 @@ expect {
     5
 }
 
+test exists-subquery-with-empty-select-list {
+    SELECT a FROM (VALUES (1), (2)) AS t1(a)
+    WHERE EXISTS (SELECT FROM (VALUES (2)) AS t2(b) WHERE t2.b > t1.a);
+}
+expect {
+    1
+}
+
+test exists-subquery-with-empty-select-list-rejects-order-by-position {
+    SELECT a FROM (VALUES (1)) AS t1(a)
+    WHERE EXISTS (SELECT FROM (VALUES (2)) AS t2(b) ORDER BY 1);
+}
+@sqlstate 42P10
+expect error {
+}
+
+test exists-subquery-with-empty-select-list-rejects-group-by-position {
+    SELECT a FROM (VALUES (1)) AS t1(a)
+    WHERE EXISTS (SELECT FROM (VALUES (2)) AS t2(b) GROUP BY 1);
+}
+@sqlstate 42P10
+expect error {
+}
+
+@compat-gap "type:timetz"
 test select-current-data-and-time {
     SELECT 'ok'
     WHERE CURRENT_DATE IS NOT NULL
@@ -148,4 +878,2476 @@ test select-current-data-and-time {
 }
 expect {
     ok
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "timetz" is not supported
+}
+
+setup comma_and_join {
+    CREATE TABLE ca (x int);
+    CREATE TABLE cb (y int);
+    CREATE TABLE cc (z int);
+    CREATE TABLE cd (z int, x int);
+    INSERT INTO ca VALUES (1);
+    INSERT INTO cb VALUES (2), (4);
+    INSERT INTO cc VALUES (3);
+    INSERT INTO cd VALUES (3, 1);
+}
+
+@setup comma_and_join
+test join-after-a-comma-reads-the-item-after-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON cb.y < cc.z;
+}
+expect {
+    1|2|3
+}
+
+@setup comma_and_join
+test cross-join-after-a-comma-keeps-the-column-order {
+    SELECT * FROM ca, cb CROSS JOIN cc ORDER BY 2;
+}
+expect {
+    1|2|3
+    1|4|3
+}
+
+@setup comma_and_join
+test parenthesized-join-on-the-right-of-join-keeps-the-table-order {
+    SELECT * FROM ca JOIN (cb JOIN cc ON cb.y < cc.z) ON ca.x < cb.y;
+}
+expect {
+    1|2|3
+}
+
+@setup comma_and_join
+test join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON ca.x < cc.z;
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test join-on-after-a-comma-cannot-read-a-schema-qualified-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON public.ca.x < cc.z;
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test left-join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb LEFT JOIN cc ON ca.x < cc.z;
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test join-on-after-a-comma-cannot-read-a-column-of-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON x = 1;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup comma_and_join
+test second-join-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON true JOIN cd ON cd.x = ca.x;
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test join-after-a-comma-cannot-read-the-join-before-the-comma {
+    SELECT * FROM ca JOIN cc ON true, cb JOIN cd ON cd.x = ca.x;
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test join-on-reads-only-the-tables-after-the-last-comma {
+    SELECT * FROM ca, cb, cc JOIN cd ON cd.x = cb.y;
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test join-on-after-a-comma-reads-an-unqualified-column-of-its-own-tables {
+    SELECT * FROM ca, cb JOIN cd ON x = 1 ORDER BY 2;
+}
+expect {
+    1|2|3|1
+    1|4|3|1
+}
+
+@setup comma_and_join
+test join-using-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cd USING (x);
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup comma_and_join
+test natural-join-after-a-comma-ignores-the-tables-before-the-comma {
+    SELECT * FROM ca, cb NATURAL JOIN cd ORDER BY 2;
+}
+expect {
+    1|2|3|1
+    1|4|3|1
+}
+
+@setup comma_and_join
+test lateral-join-after-a-comma-reads-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN LATERAL (SELECT ca.x AS w) s ON true ORDER BY 2;
+}
+expect {
+    1|2|1
+    1|4|1
+}
+
+@setup comma_and_join
+test exists-in-join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON EXISTS (SELECT 1 WHERE ca.x = 1);
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test scalar-subquery-in-join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON (SELECT ca.x) = 1;
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test in-subquery-in-join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON cc.z IN (SELECT ca.x);
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test nested-subquery-in-join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON EXISTS (SELECT 1 WHERE (SELECT ca.x) = 1);
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test subquery-in-join-on-after-a-comma-cannot-read-a-column-of-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON (SELECT x) = 1;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup comma_and_join
+test subquery-in-second-join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    SELECT * FROM ca, cb JOIN cc ON true JOIN cd ON cd.x = (SELECT ca.x);
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test subquery-in-join-on-after-a-comma-reads-its-own-tables {
+    SELECT * FROM ca, cb JOIN cc ON EXISTS (SELECT 1 WHERE cb.y = 2 AND cc.z = 3);
+}
+expect {
+    1|2|3
+}
+
+@setup comma_and_join
+test subquery-in-join-on-after-a-comma-reads-an-outer-table-of-the-hidden-name {
+    SELECT ca.z FROM cd ca
+    WHERE EXISTS (SELECT 1 FROM ca, cb JOIN cc ON cc.z IN (SELECT ca.z));
+}
+expect {
+    3
+}
+
+@setup comma_and_join
+test subquery-in-update-from-join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    UPDATE cd SET z = 7 FROM ca, cb JOIN cc ON cc.z IN (SELECT ca.x);
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test exists-in-update-from-join-on-after-a-comma-cannot-read-a-table-before-the-comma {
+    UPDATE cd SET z = 7 FROM ca, cb JOIN cc ON EXISTS (SELECT 1 WHERE ca.x = 1);
+}
+@sqlstate 42P01
+expect error {
+}
+
+@setup comma_and_join
+test subquery-in-update-from-join-on-after-a-comma-reads-its-own-tables {
+    UPDATE cd SET z = 7 FROM ca, cb JOIN cc ON cc.z IN (SELECT cb.y + 1);
+    SELECT * FROM cd;
+}
+expect {
+    7|1
+}
+
+setup outer_join_of_a_parenthesized_join {
+    CREATE TABLE pa (x int, y int);
+    CREATE TABLE pc (k int, v int);
+    INSERT INTO pa VALUES (1, 10), (2, 20);
+    INSERT INTO pc VALUES (1, 1), (3, 4);
+}
+
+@setup outer_join_of_a_parenthesized_join
+test left-join-of-a-parenthesized-join-gives-nulls-for-every-inner-table {
+    SELECT pc.k, pa.x, s.q
+    FROM pc LEFT JOIN (pa JOIN (SELECT 1 AS q) s ON true) ON pc.k = pa.x
+    ORDER BY 1, 2;
+}
+expect {
+    1|1|1
+    3||
+}
+
+setup outer_t1 {
+    CREATE TABLE t1 (a int);
+    INSERT INTO t1 VALUES (1), (2);
+}
+
+@setup outer_t1
+test qualified-column-reads-the-outer-table-when-no-inner-table-has-its-name {
+    SELECT (SELECT x.a + b FROM (SELECT 100 AS b) AS y) FROM t1 AS x ORDER BY 1;
+}
+expect {
+    101
+    102
+}
+
+@setup outer_t1
+test qualified-column-errors-when-the-nearest-table-with-its-name-has-no-such-column {
+    SELECT t2.a, (SELECT t2.a + b FROM (SELECT 100 AS b) AS t2) FROM t1 AS t2;
+}
+@sqlstate 42703
+expect error {}
+
+@setup outer_t1
+test qualified-column-in-exists-errors-when-the-nearest-table-has-no-such-column {
+    SELECT x.a FROM t1 AS x WHERE EXISTS (SELECT 1 FROM (SELECT 5 AS b) AS x WHERE x.a = 1);
+}
+@sqlstate 42703
+expect error {}
+
+@setup outer_t1
+test qualified-column-errors-when-a-cte-with-the-same-name-has-no-such-column {
+    WITH t2 AS (SELECT 100 AS b) SELECT t2.a, (SELECT t2.a + b FROM t2) FROM t1 AS t2;
+}
+@sqlstate 42703
+expect error {}
+
+@setup outer_t1
+test qualified-column-errors-when-a-middle-query-table-has-no-such-column {
+    SELECT (SELECT (SELECT x.a FROM (SELECT 1 AS c) AS z) FROM (SELECT 5 AS b) AS x) FROM t1 AS x;
+}
+@sqlstate 42703
+expect error {}
+
+setup array_items {
+    CREATE TABLE array_items (v INTEGER, group_id INTEGER);
+    INSERT INTO array_items VALUES (9, 1), (2, 2), (17, 1), (9, 1), (NULL, 1);
+}
+
+@setup array_items
+test array-subquery-order-limit-offset {
+    SELECT ARRAY(SELECT v FROM array_items ORDER BY v DESC NULLS LAST LIMIT 3 OFFSET 1);
+}
+expect {
+    {9,9,2}
+}
+
+@setup array_items
+test array-subquery-distinct-and-nulls {
+    SELECT ARRAY(SELECT DISTINCT v FROM array_items ORDER BY v NULLS FIRST);
+}
+expect {
+    {NULL,2,9,17}
+}
+
+test array-subquery-union-all-retains-duplicates {
+    SELECT ARRAY(SELECT 17 UNION ALL SELECT 2 UNION ALL SELECT 17);
+}
+expect {
+    {17,2,17}
+}
+
+test array-subquery-ordered-union-with-limit {
+    SELECT ARRAY(SELECT 17 UNION SELECT 2 ORDER BY 1 DESC LIMIT 1);
+}
+expect {
+    {17}
+}
+
+test array-subquery-values {
+    SELECT ARRAY(VALUES (17), (2), (NULL)), ARRAY(VALUES (NULL), ('two words'));
+}
+expect {
+    {17,2,NULL}|{NULL,"two words"}
+}
+
+@setup array_items
+test array-subquery-empty-is-not-null {
+    SELECT ARRAY(SELECT v FROM array_items WHERE group_id = 3),
+           ARRAY(SELECT v FROM array_items LIMIT 0),
+           ARRAY(SELECT v FROM array_items WHERE v IS NULL);
+}
+expect {
+    {}|{}|{NULL}
+}
+
+test array-subquery-text-quoting {
+    SELECT ARRAY(SELECT 'a,b' UNION ALL SELECT 'NULL' UNION ALL SELECT '');
+}
+expect {
+    {"a,b","NULL",""}
+}
+
+test array-subquery-cte-names {
+    WITH _turso_array_rows AS (SELECT 29 AS v)
+    SELECT ARRAY(SELECT v FROM _turso_array_rows);
+}
+expect {
+    {29}
+}
+
+test array-subquery-nested-cte-and-generated-name-conflicts {
+    WITH "_TURSO_ARRAY_ROWS" AS (SELECT 29 AS v),
+         _turso_array_rows_ AS (SELECT 17 AS v)
+    SELECT ARRAY(
+        WITH chosen AS (
+            SELECT v FROM "_TURSO_ARRAY_ROWS"
+            UNION ALL SELECT v FROM _turso_array_rows_
+        )
+        SELECT v FROM chosen ORDER BY v
+    ), ARRAY(SELECT v FROM _turso_array_rows_);
+}
+expect {
+    {17,29}|{17}
+}
+
+@setup array_items
+test array-subquery-correlated-repeated-and-empty-results {
+    SELECT g.group_id,
+           ARRAY(SELECT v FROM array_items i WHERE i.group_id = g.group_id
+                 ORDER BY v DESC NULLS LAST LIMIT 2)
+    FROM (SELECT 1 AS group_id UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 1) g;
+}
+expect {
+    1|{17,9}
+    2|{2}
+    3|{}
+    1|{17,9}
+}
+
+test array-subquery-projection-alias-keeps-order-by-meaning {
+    SELECT ARRAY(SELECT 9 AS _turso_array_value UNION ALL SELECT 17
+                 ORDER BY _turso_array_value DESC LIMIT 1);
+}
+expect {
+    {17}
+}
+
+@setup array_items
+test array-subquery-grouped-aggregate {
+    SELECT ARRAY(SELECT SUM(v) FROM array_items GROUP BY group_id ORDER BY group_id);
+}
+expect {
+    {35,2}
+}
+
+@setup array_items
+test array-subquery-window-results-in-query-order {
+    SELECT ARRAY(SELECT row_number() OVER (ORDER BY v) FROM array_items
+                 WHERE v IN (2, 17) ORDER BY v DESC);
+}
+expect {
+    {2,1}
+}
+
+@setup array_items
+test array-subquery-single-column-required {
+    SELECT ARRAY(SELECT v, group_id FROM array_items);
+}
+@sqlstate 42601
+expect error {}
+
+@setup array_items
+test array-subquery-insert-and-update {
+    CREATE TABLE array_results (id INTEGER, vals INTEGER[]);
+    INSERT INTO array_results VALUES (1, ARRAY(SELECT v FROM array_items WHERE group_id = 2));
+    UPDATE array_results SET vals = ARRAY(SELECT v FROM array_items WHERE group_id = 3);
+    SELECT vals FROM array_results;
+}
+expect {
+    {}
+}
+
+@setup array_items
+test array-subquery-view-survives-column-rename {
+    CREATE VIEW array_view AS SELECT ARRAY(SELECT v FROM array_items ORDER BY v NULLS LAST) AS vals;
+    ALTER TABLE array_items RENAME COLUMN v TO number;
+    SELECT vals FROM array_view;
+}
+expect {
+    {2,9,9,17,NULL}
+}
+
+@setup array_items
+test array-subquery-as-a-group-key {
+    SELECT ARRAY(SELECT v FROM array_items i WHERE i.group_id = g.group_id
+                 ORDER BY v NULLS LAST) AS vals, count(*)
+    FROM array_items g GROUP BY vals ORDER BY count(*);
+}
+expect {
+    {2}|1
+    {9,9,17,NULL}|4
+}
+
+test array-subquery-collects-more-than-1024-rows {
+    SELECT array_length(ARRAY(
+        WITH RECURSIVE numbers(v) AS (
+            SELECT 1 UNION ALL SELECT v+1 FROM numbers WHERE v < 2050
+        )
+        SELECT v FROM numbers
+    ), 1);
+}
+expect {
+    2050
+}
+
+test array-subquery-custom-cast {
+    SELECT ARRAY(SELECT CAST('550e8400-e29b-41d4-a716-446655440000' AS uuid));
+}
+expect {
+    {550e8400-e29b-41d4-a716-446655440000}
+}
+
+test array-subquery-copied-right-join {
+    CREATE TABLE l(x INTEGER);
+    CREATE TABLE r(x INTEGER);
+    INSERT INTO r VALUES (1), (2);
+    SELECT r.x FROM l RIGHT JOIN r ON false
+    WHERE r.x = array_length(ARRAY(SELECT 1 UNION ALL SELECT 2), 1);
+}
+expect {
+    2
+}
+
+test array-subquery-copied-full-join {
+    CREATE TABLE l(x INTEGER);
+    CREATE TABLE r(x INTEGER);
+    INSERT INTO l VALUES (3);
+    INSERT INTO r VALUES (1), (2);
+    SELECT r.x FROM l FULL JOIN r ON false
+    WHERE r.x = array_length(ARRAY(SELECT 1 UNION ALL SELECT 2), 1);
+}
+expect {
+    2
+}
+
+# Each arm of a compound ARRAY subquery reads an aggregate the outer query computes.
+test array-subquery-compound-outer-aggregate {
+    CREATE TABLE t(g INTEGER, x INTEGER);
+    INSERT INTO t VALUES (1,10), (1,20), (2,7);
+    SELECT g, ARRAY(SELECT sum(t.x) UNION ALL SELECT 0)
+    FROM t GROUP BY g ORDER BY g;
+    SELECT ARRAY(SELECT sum(t.x) UNION ALL SELECT 0) FROM t;
+}
+expect {
+    1|{30,0}
+    2|{7,0}
+    {37,0}
+}
+
+setup having_t {
+    CREATE TABLE t (id int PRIMARY KEY, x int, y int);
+    INSERT INTO t VALUES (1, 1, 100), (2, 2, 200);
+}
+
+@setup having_t
+test having-without-group-by-removes-the-row {
+    SELECT max(y) FROM t HAVING max(y) > 1000;
+}
+expect {
+}
+
+@setup having_t
+test having-without-group-by-keeps-the-row {
+    SELECT max(y) FROM t HAVING max(y) > 10;
+}
+expect {
+    200
+}
+
+test having-without-group-by-keeps-one-group-for-an-empty-table {
+    CREATE TABLE e (y int);
+    SELECT count(*), max(y) FROM e HAVING true;
+}
+expect {
+    0|
+}
+
+# HAVING makes the query an aggregate query, so HAVING can call an aggregate
+# when the result columns call none.
+@setup having_t
+test having-without-group-by-calls-an-aggregate-that-no-result-column-calls {
+    SELECT 1 FROM t HAVING count(*) > 0;
+    SELECT 1 FROM t HAVING sum(y) > 1000;
+}
+expect {
+    1
+}
+
+@setup having_t
+test having-aggregate-without-group-by-in-subqueries {
+    SELECT EXISTS (SELECT 1 FROM t HAVING count(*) > 0), (SELECT 1 FROM t HAVING count(*) > 0);
+}
+expect {
+    t|1
+}
+
+@compat-gap "syntax:having"
+test having-without-group-by-or-aggregate-errors-instead-of-ignoring-having {
+    SELECT 1 HAVING 1 = 0;
+}
+expect {
+}
+@sqlstate 42601
+expect @tursopg error {
+    HAVING clause on a non-aggregate query
+}
+
+@setup having_t
+@compat-gap "syntax:having"
+test having-in-subquery-with-only-an-outer-aggregate-errors-instead-of-ignoring-having {
+    SELECT (SELECT max(t1.y) FROM t AS t2 HAVING max(t1.y) > 0 LIMIT 1) FROM t AS t1;
+}
+expect {
+    200
+}
+@sqlstate 42601
+expect @tursopg error {
+    HAVING clause on a non-aggregate query
+}
+
+# PostgreSQL sorts NULL as larger than every value: ASC puts NULLs last and
+# DESC puts them first, the opposite of SQLite.
+
+setup null_order {
+    CREATE TABLE v (x int);
+    INSERT INTO v VALUES (1), (NULL), (2);
+}
+
+@setup null_order
+test order-by-asc-puts-nulls-last {
+    SELECT coalesce(x::text, 'N') FROM v ORDER BY x;
+    SELECT coalesce(x::text, 'N') FROM v ORDER BY x ASC;
+}
+expect {
+    1
+    2
+    N
+    1
+    2
+    N
+}
+
+@setup null_order
+test order-by-desc-puts-nulls-first {
+    SELECT coalesce(x::text, 'N') FROM v ORDER BY x DESC;
+}
+expect {
+    N
+    2
+    1
+}
+
+@setup null_order
+test order-by-with-limit-puts-nulls-last {
+    SELECT coalesce(x::text, 'N') FROM v ORDER BY x DESC LIMIT 2;
+    SELECT coalesce(x::text, 'N') FROM v ORDER BY x LIMIT 2;
+}
+expect {
+    N
+    2
+    1
+    2
+}
+
+@setup null_order
+test order-by-an-indexed-column-puts-nulls-last {
+    CREATE INDEX vx ON v (x);
+    SELECT coalesce(x::text, 'N') FROM v ORDER BY x;
+    SELECT coalesce(x::text, 'N') FROM v ORDER BY x DESC;
+}
+expect {
+    1
+    2
+    N
+    N
+    2
+    1
+}
+
+# max() of an indexed column reads the index from the end that has the largest
+# values. PostgreSQL's NULL order puts the NULLs at that end too.
+@setup null_order
+test max-of-an-indexed-column-skips-nulls {
+    CREATE INDEX vx ON v (x);
+    SELECT max(x) FROM v;
+    SELECT min(x) FROM v;
+}
+expect {
+    2
+    1
+}
+
+@setup null_order
+test max-of-a-column-with-a-descending-index-skips-nulls {
+    CREATE INDEX vx ON v (x DESC);
+    SELECT max(x) FROM v;
+    SELECT min(x) FROM v;
+}
+expect {
+    2
+    1
+}
+
+test max-after-an-equality-on-the-first-index-column-skips-nulls {
+    CREATE TABLE w (a int, b int);
+    INSERT INTO w VALUES (1, 1), (1, 7), (1, NULL), (2, NULL);
+    CREATE INDEX wab ON w (a, b);
+    SELECT max(b) FROM w WHERE a = 1;
+    SELECT (SELECT max(b) FROM w WHERE a = 1);
+    SELECT coalesce((SELECT max(b) FROM w WHERE a = 2)::text, 'N');
+}
+expect {
+    7
+    7
+    N
+}
+
+@setup null_order
+test order-by-after-union-puts-nulls-last {
+    SELECT coalesce(x::text, 'N') FROM (SELECT x FROM v UNION SELECT 3 ORDER BY x) AS u;
+}
+expect {
+    1
+    2
+    3
+    N
+}
+
+test intersect-binds-tighter-than-union {
+    SELECT 1 UNION SELECT 2 INTERSECT SELECT 3;
+    SELECT 5 UNION ALL SELECT 5 INTERSECT SELECT 5 ORDER BY 1;
+}
+expect {
+    1
+    5
+    5
+}
+
+test parenthesized-set-operation-on-the-right {
+    SELECT 1 AS n EXCEPT (SELECT 2 UNION SELECT 1) UNION SELECT 7;
+    (SELECT 1 UNION SELECT 2) INTERSECT (SELECT 2 UNION SELECT 3);
+    SELECT count(*) FROM (SELECT 1 EXCEPT (SELECT 1 UNION SELECT 2)) AS s;
+}
+expect {
+    7
+    2
+    0
+}
+
+setup set_operation_operands {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (3, 'x'), (1, 'y'), (2, 'z');
+    CREATE TABLE u (a int, b text);
+    INSERT INTO u VALUES (5, 'p'), (4, 'q'), (1, 'y');
+}
+
+@setup set_operation_operands
+@skip-if postgres "PostgreSQL accepts it"
+test set-operation-leading-operand-selecting-star-rejected {
+    (SELECT * FROM t ORDER BY a LIMIT 1) UNION SELECT * FROM u;
+}
+expect error {
+}
+
+@setup set_operation_operands
+test set-operation-operands-keep-their-own-order-by-and-limit {
+    (SELECT a FROM t ORDER BY a DESC LIMIT 1) UNION ALL (SELECT a FROM u ORDER BY a LIMIT 1) ORDER BY a;
+    (SELECT a, b FROM t ORDER BY a DESC LIMIT 2) UNION SELECT a, b FROM u ORDER BY a;
+    SELECT 0 UNION ALL (SELECT a FROM u ORDER BY a OFFSET 1) ORDER BY 1;
+}
+expect {
+    1
+    3
+    1|y
+    2|z
+    3|x
+    4|q
+    5|p
+    0
+    4
+    5
+}
+
+@setup set_operation_operands
+test limited-set-operation-as-set-operation-operand {
+    ((SELECT a FROM t UNION SELECT a FROM u) ORDER BY a DESC LIMIT 2) UNION SELECT 1 ORDER BY a;
+    SELECT 9 UNION ALL (SELECT a FROM t EXCEPT SELECT a FROM u ORDER BY 1 LIMIT 1) ORDER BY 1;
+}
+expect {
+    1
+    4
+    5
+    2
+    9
+}
+
+@setup set_operation_operands
+test with-on-set-operation-operand {
+    (WITH c AS (SELECT a FROM t WHERE a > 1) SELECT a FROM c) UNION SELECT 7 ORDER BY a;
+}
+expect {
+    2
+    3
+    7
+}
+
+@setup set_operation_operands
+test nested-set-operation-in-correlated-subquery {
+    SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT 2 INTERSECT SELECT t.a) ORDER BY a;
+    SELECT a FROM t WHERE a IN ((SELECT u.a FROM u WHERE u.a = t.a LIMIT 1) UNION SELECT 3) ORDER BY a;
+}
+expect {
+    1
+    2
+    1
+    3
+}
+
+@setup null_order
+test window-order-by-puts-nulls-last {
+    SELECT coalesce(x::text, 'N'), row_number() OVER (ORDER BY x) FROM v ORDER BY 2;
+}
+expect {
+    1|1
+    2|2
+    N|3
+}
+
+@setup null_order
+test group-by-with-order-by-puts-nulls-last {
+    SELECT coalesce(x::text, 'N'), count(*) FROM v GROUP BY x ORDER BY x;
+}
+expect {
+    1|1
+    2|1
+    N|1
+}
+
+setup like_strings {
+    CREATE TABLE t (id int, s text);
+    INSERT INTO t VALUES (1, 'abc'), (2, 'Abd'), (3, 'a_c'), (4, 'axc'), (5, 'a\c'), (6, 'a*c'), (7, 'a[c');
+}
+
+@setup like_strings
+test like-is-case-sensitive {
+    SELECT id FROM t WHERE s LIKE 'Ab%' ORDER BY id;
+    SELECT id FROM t WHERE s NOT LIKE 'a%' ORDER BY id;
+    SELECT id FROM t WHERE s LIKE 'Ab' || '%' ORDER BY id;
+}
+expect {
+    2
+    2
+    2
+}
+
+@setup like_strings
+test like-in-partial-index-and-index-expression {
+    CREATE INDEX t_like_partial ON t (s) WHERE s LIKE 'a\_%';
+    CREATE INDEX t_like_expr ON t ((s NOT LIKE 'A%'));
+    SELECT id FROM t WHERE s LIKE 'a\_%' ORDER BY id;
+    SELECT id FROM t WHERE s NOT LIKE 'A%' AND s LIKE '_b%' ORDER BY id;
+}
+expect {
+    3
+    1
+}
+
+@setup like_strings
+test like-backslash-escapes-a-wildcard {
+    SELECT id FROM t WHERE s LIKE 'a\_c' ORDER BY id;
+    SELECT id FROM t WHERE s LIKE 'a\*c' ORDER BY id;
+}
+expect {
+    3
+    6
+}
+
+@setup like_strings
+test like-escape-clause-replaces-backslash {
+    SELECT id FROM t WHERE s LIKE 'a#_c' ESCAPE '#' ORDER BY id;
+    SELECT id FROM t WHERE s LIKE 'a\c' ESCAPE '#' ORDER BY id;
+    SELECT id FROM t WHERE s LIKE 'a\c' ESCAPE '' ORDER BY id;
+}
+expect {
+    3
+    5
+    5
+}
+
+@setup like_strings
+test like-matches-glob-characters-literally {
+    SELECT id FROM t WHERE s LIKE 'a*c' ORDER BY id;
+    SELECT id FROM t WHERE s LIKE 'a[c' ORDER BY id;
+}
+expect {
+    6
+    7
+}
+
+@setup like_strings
+test ilike-ignores-case-and-backslash-escapes-a-wildcard {
+    SELECT id FROM t WHERE s ILIKE 'AB%' ORDER BY id;
+    SELECT id FROM t WHERE s ILIKE 'A\_C' ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup like_strings
+test ilike-in-index-expression {
+    CREATE INDEX t_ilike_expr ON t ((s ILIKE 'A%'));
+    SELECT id FROM t WHERE s ILIKE 'A%' AND s NOT ILIKE '_X%' ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+    5
+    6
+    7
+}
+
+@setup like_strings
+test like-with-computed-pattern-in-index {
+    CREATE INDEX t_like_computed ON t (id) WHERE s LIKE 'Ab' || '%';
+    SELECT id FROM t WHERE s LIKE 'Ab' || '%' ORDER BY id;
+}
+expect {
+    2
+}
+
+@setup like_strings
+@skip-if postgres "Turso does not support LIKE with ESCAPE in an index"
+test like-with-escape-clause-in-index-errors {
+    CREATE INDEX t_like_escape ON t (id) WHERE s LIKE 'a#_c' ESCAPE '#';
+}
+@sqlstate 0A000
+expect error {
+    CREATE INDEX does not support LIKE with ESCAPE
+}
+
+test ilike-pattern-ending-with-escape-errors {
+    SELECT 'abc\' ILIKE 'ABC\';
+}
+@sqlstate 22025
+expect error {
+    LIKE pattern must not end with escape character
+}
+
+test like-pattern-ending-with-escape-errors {
+    SELECT 'abc\' LIKE 'abc\';
+}
+@sqlstate 22025
+expect error {
+    LIKE pattern must not end with escape character
+}
+
+test like-pattern-ending-with-escape-is-false-when-the-text-runs-out-first {
+    SELECT CASE WHEN 'x' LIKE 'abc\' THEN 1 ELSE 0 END;
+}
+expect {
+    0
+}
+
+test like-long-pattern-of-literal-glob-characters {
+    SELECT CASE WHEN repeat('*', 20000) LIKE repeat('\*', 20000) THEN 1 ELSE 0 END;
+    SELECT CASE WHEN repeat('?', 20000) LIKE repeat('?', 20000) THEN 1 ELSE 0 END;
+    SELECT CASE WHEN repeat('*', 20000) LIKE repeat('?', 20000) THEN 1 ELSE 0 END;
+}
+expect {
+    1
+    1
+    0
+}
+
+test like-computed-pattern-matches-multibyte-characters {
+    SELECT 'héllo' LIKE 'h_llo' || '';
+    SELECT 'héllo' LIKE 'h__llo' || '';
+    SELECT 'aéb€c' LIKE '%' || '€c';
+    SELECT 'aéb€c' LIKE 'a%\€_' || '';
+    SELECT '€€x' LIKE '%€' || 'x';
+    SELECT 'xé' LIKE '%' || '_';
+    SELECT 'é€' LIKE '%' || '_é';
+}
+expect {
+    t
+    f
+    t
+    t
+    t
+    t
+    f
+}
+
+test like-computed-pattern-with-wildcards-after-percent {
+    SELECT 'abc' LIKE '%%' || '';
+    SELECT 'abc' LIKE 'a%%c' || '';
+    SELECT '' LIKE '%%' || '';
+    SELECT 'ab' LIKE '%_%_%' || '';
+    SELECT 'a' LIKE '%_%_%' || '';
+    SELECT 'abcab' LIKE '%ab' || '';
+    SELECT 'aab' LIKE '%_ab' || '';
+    SELECT '' LIKE '%\' || '';
+    SELECT 'b' LIKE 'a\' || '';
+}
+expect {
+    t
+    t
+    t
+    t
+    f
+    t
+    t
+    f
+    f
+}
+
+test like-computed-pattern-ending-with-escape-after-percent-errors {
+    SELECT 'x' LIKE '%\' || '';
+}
+@sqlstate 22025
+expect error {
+    LIKE pattern must not end with escape character
+}
+
+test like-computed-pattern-ending-with-escape-after-text-runs-out-errors {
+    SELECT 'a' LIKE '%_\' || '';
+}
+@sqlstate 22025
+expect error {
+    LIKE pattern must not end with escape character
+}
+
+test like-escape-ending-with-escape-after-text-runs-out-errors {
+    SELECT 'ab' LIKE 'a%_#' ESCAPE '#';
+}
+@sqlstate 22025
+expect error {
+    LIKE pattern must not end with escape character
+}
+
+test like-escape-longer-than-one-character-errors {
+    SELECT 'abc' LIKE 'abc' ESCAPE '##';
+}
+@sqlstate 22025
+expect error {
+    invalid escape string
+}
+
+@setup like_strings
+test case-insensitive-regex-match {
+    SELECT id FROM t WHERE s ~* '^ab' ORDER BY id;
+    SELECT id FROM t WHERE s !~* '^ab' AND s ~ '^a.c$' ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+    4
+    5
+    6
+    7
+}
+
+test similar-to-anchors-alternation-and-treats-dot-caret-dollar-literally {
+    SELECT CASE WHEN 'ax' SIMILAR TO 'a|b' THEN 1 ELSE 0 END, CASE WHEN 'b' SIMILAR TO 'a|b' THEN 1 ELSE 0 END, CASE WHEN 'abc' SIMILAR TO 'a.c' THEN 1 ELSE 0 END, CASE WHEN 'a.c' SIMILAR TO 'a.c' THEN 1 ELSE 0 END, CASE WHEN 'a^b' SIMILAR TO 'a^b' THEN 1 ELSE 0 END, CASE WHEN 'a$' SIMILAR TO 'a$' THEN 1 ELSE 0 END, CASE WHEN 'x' SIMILAR TO '[^a]' THEN 1 ELSE 0 END, CASE WHEN 'a%' SIMILAR TO 'a\%' THEN 1 ELSE 0 END, CASE WHEN 'aab' SIMILAR TO '(a|b)+' THEN 1 ELSE 0 END, CASE WHEN 'abc' NOT SIMILAR TO 'a_' THEN 1 ELSE 0 END, CASE WHEN 'a5' SIMILAR TO 'a\d' THEN 1 ELSE 0 END, CASE WHEN 'ad' SIMILAR TO 'a\d' THEN 1 ELSE 0 END, CASE WHEN ' ' SIMILAR TO '\s' THEN 1 ELSE 0 END;
+}
+expect {
+    0|1|0|1|1|1|1|1|1|1|1|0|1
+}
+
+test similar-to-escape-character {
+    SELECT CASE WHEN 'a%' SIMILAR TO 'a#%' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN 'ab' SIMILAR TO 'a#%' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN 'a_' SIMILAR TO 'a!_' ESCAPE '!' THEN 1 ELSE 0 END, CASE WHEN 'ax' SIMILAR TO 'a!_' ESCAPE '!' THEN 1 ELSE 0 END, CASE WHEN 'a#' SIMILAR TO 'a##' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN 'a5' SIMILAR TO 'a#d' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN 'a%' NOT SIMILAR TO 'a#%' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN 'a%' SIMILAR TO 'a\%' ESCAPE '\' THEN 1 ELSE 0 END;
+}
+expect {
+    1|0|1|0|1|1|0|1
+}
+
+test similar-to-escape-makes-backslash-a-literal {
+    SELECT CASE WHEN 'a\b' SIMILAR TO 'a\b' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN 'a\b' SIMILAR TO 'a[\x]b' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN 'a%' SIMILAR TO 'a%' ESCAPE '' THEN 1 ELSE 0 END, CASE WHEN 'a\bc' SIMILAR TO 'a\%' ESCAPE '' THEN 1 ELSE 0 END, CASE WHEN 'a%' SIMILAR TO 'a\%' ESCAPE '' THEN 1 ELSE 0 END;
+}
+expect {
+    1|1|1|1|0
+}
+
+test similar-to-escape-double-quote-separators {
+    SELECT CASE WHEN 'xay' SIMILAR TO '%#"a#"%' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN 'xay' SIMILAR TO '%\"a\"%' THEN 1 ELSE 0 END, CASE WHEN 'xby' SIMILAR TO '%#"a#"%' ESCAPE '#' THEN 1 ELSE 0 END;
+}
+expect {
+    1|1|0
+}
+
+test similar-to-escape-null-gives-null {
+    SELECT CASE WHEN ('a' SIMILAR TO 'a' ESCAPE NULL) IS NULL THEN 1 ELSE 0 END, CASE WHEN (NULL SIMILAR TO 'a' ESCAPE '#') IS NULL THEN 1 ELSE 0 END;
+}
+expect {
+    1|1
+}
+
+test similar-to-escape-longer-than-one-character-errors {
+    SELECT 'a' SIMILAR TO 'a' ESCAPE '##';
+}
+@sqlstate 22025
+expect error {
+    invalid escape string
+}
+
+test similar-to-more-than-two-escape-double-quotes-errors {
+    SELECT 'a' SIMILAR TO '#"a#"#"' ESCAPE '#';
+}
+@sqlstate 2200C
+expect error {
+    SQL regular expression may not contain more than two escape-double-quote separators
+}
+
+test similar-to-non-literal-pattern-and-escape {
+    CREATE TABLE similar_patterns (id int, s text, pattern text, esc text);
+    INSERT INTO similar_patterns VALUES (1, 'a%', 'a#%', '#'), (2, 'ab', 'a#%', '#'), (3, 'abc', 'a(b|x)c', '\'), (4, 'a.c', 'a.c', ''), (5, 'abc', 'a.c', ''), (6, 'a', 'a', NULL);
+    SELECT id FROM similar_patterns WHERE s SIMILAR TO pattern ESCAPE esc ORDER BY id;
+    SELECT id FROM similar_patterns WHERE s SIMILAR TO pattern ORDER BY id;
+    SELECT id FROM similar_patterns WHERE s NOT SIMILAR TO pattern || '%' ESCAPE esc ORDER BY id;
+}
+expect {
+    1
+    3
+    4
+    3
+    4
+    6
+    2
+    5
+}
+
+test similar-to-non-literal-escape-longer-than-one-character-errors {
+    CREATE TABLE similar_escapes (esc text);
+    INSERT INTO similar_escapes VALUES ('##');
+    SELECT 'a' SIMILAR TO 'a' ESCAPE esc FROM similar_escapes;
+}
+@sqlstate 22025
+expect error {
+    invalid escape string
+}
+
+test similar-to-escape-function {
+    SELECT similar_to_escape('a#%#"b#"c', '#'), similar_to_escape('a%_');
+}
+expect {
+    ^(?:a\%){1,1}?(b){1,1}(?:c)$|^(?:a.*.)$
+}
+
+test similar-to-custom-escape-inside-brackets {
+    SELECT CASE WHEN ']x' SIMILAR TO '[#]]x' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN '5' SIMILAR TO '[#d]' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN '"' SIMILAR TO '[#"]' ESCAPE '#' THEN 1 ELSE 0 END, CASE WHEN ']x' SIMILAR TO p ESCAPE '#' THEN 1 ELSE 0 END FROM (SELECT '[#]]x' AS p) s;
+}
+expect {
+    1|1|1|1
+}
+
+test similar-to-escape-function-makes-groups-non-capturing {
+    SELECT similar_to_escape('a(b|c)'), similar_to_escape('[(]#(', '#');
+}
+expect {
+    ^(?:a(?:b|c))$|^(?:[(]\()$
+}
+
+@setup like_strings
+test similar-to-escape-in-partial-index {
+    CREATE INDEX t_similar_escape ON t (id) WHERE s SIMILAR TO 'a#_c' ESCAPE '#';
+    SELECT id FROM t WHERE s SIMILAR TO 'a#_c' ESCAPE '#' ORDER BY id;
+}
+expect {
+    3
+}
+
+@setup like_strings
+@skip-if postgres "Turso can only index SIMILAR TO with a string-literal pattern, which it turns into a regex"
+test similar-to-with-computed-pattern-in-index-errors {
+    CREATE INDEX t_similar_computed ON t (id) WHERE s SIMILAR TO 'a' || '%';
+}
+expect error {
+    CREATE INDEX supports SIMILAR TO only with a string-literal pattern and ESCAPE
+}
+
+test with-clause-on-set-operation-and-values {
+    WITH c AS (SELECT 1 AS x) SELECT x FROM c UNION SELECT 2 ORDER BY 1;
+    WITH c AS (SELECT 3 AS x) VALUES ((SELECT x FROM c));
+}
+expect {
+    1
+    2
+    3
+}
+
+# A WITH clause in front of UNION / INTERSECT / EXCEPT covers every part of
+# the compound select.
+
+setup cte_rows {
+    CREATE TABLE t (id int PRIMARY KEY, x int);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+}
+
+@setup cte_rows
+test with-clause-before-union-all {
+    WITH c AS (SELECT x FROM t) SELECT x FROM c UNION ALL SELECT x FROM c ORDER BY x;
+}
+expect {
+    1
+    1
+    2
+    2
+}
+
+@setup cte_rows
+test with-clause-before-intersect {
+    WITH c AS (SELECT x FROM t WHERE x > 1) SELECT x FROM t INTERSECT SELECT x FROM c ORDER BY x;
+}
+expect {
+    2
+}
+
+@setup cte_rows
+test with-clause-before-except {
+    WITH c AS (SELECT x FROM t WHERE x > 1) SELECT x FROM t EXCEPT SELECT x FROM c ORDER BY x;
+}
+expect {
+    1
+}
+
+test with-clause-two-ctes-three-way-union {
+    WITH a AS (SELECT 1 AS n), b AS (SELECT 2 AS n)
+    SELECT n FROM a UNION ALL SELECT n FROM b UNION ALL SELECT n FROM a ORDER BY n;
+}
+expect {
+    1
+    1
+    2
+}
+
+@setup cte_rows
+test with-clause-before-union-in-from-subquery {
+    SELECT * FROM (WITH c AS (SELECT x FROM t) SELECT x FROM c UNION ALL SELECT x FROM c) AS s ORDER BY x;
+}
+expect {
+    1
+    1
+    2
+    2
+}
+
+@setup cte_rows
+test with-clause-before-union-with-limit {
+    WITH c AS (SELECT x FROM t) SELECT x FROM c UNION ALL SELECT x FROM c ORDER BY x LIMIT 3;
+}
+expect {
+    1
+    1
+    2
+}
+
+test with-recursive-before-union-all {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3)
+    SELECT n FROM r UNION ALL SELECT n FROM r ORDER BY n;
+}
+expect {
+    1
+    1
+    2
+    2
+    3
+    3
+}
+
+test insert-with-and-values-with-clause {
+    CREATE TABLE ins_with2 (a int);
+    WITH d AS (SELECT 6 AS y) INSERT INTO ins_with2 WITH c AS (SELECT 7 AS x) VALUES ((SELECT y FROM d)), ((SELECT x FROM c));
+    SELECT a FROM ins_with2 ORDER BY a;
+}
+expect {
+    6
+    7
+}
+
+test insert-values-with-clause-not-visible-in-returning {
+    CREATE TABLE ins_u (x int);
+    INSERT INTO ins_u VALUES (3);
+    CREATE TABLE ins_with3 (a int);
+    INSERT INTO ins_with3 WITH ins_u AS (SELECT 7 AS x) VALUES ((SELECT x FROM ins_u)) RETURNING (SELECT x FROM ins_u);
+}
+expect {
+    3
+}
+
+test insert-values-with-clause {
+    CREATE TABLE ins_with (a int);
+    INSERT INTO ins_with WITH c AS (SELECT 5 AS x) VALUES ((SELECT x FROM c));
+    SELECT a FROM ins_with;
+}
+expect {
+    5
+}
+
+test set-operation-nested-on-the-right-with-same-operator {
+    SELECT 1 UNION ALL (SELECT 2 UNION ALL SELECT 3) ORDER BY 1;
+    SELECT 1 UNION (SELECT 1 UNION SELECT 2) ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+    1
+    2
+}
+
+test cast-to-public-qualified-type {
+    CREATE TYPE qmood AS ENUM ('a', 'b');
+    SELECT 'b'::public.qmood, '5'::pg_catalog.int4 + 1;
+}
+expect {
+    b|6
+}
+
+test cast-to-type-in-unknown-schema-errors {
+    SELECT '5'::nosuchschema.int4;
+}
+@sqlstate 3F000
+expect error {
+}
+
+test function-in-schema-main-errors {
+    SELECT main.lower('A');
+}
+@sqlstate 3F000
+expect error {
+    schema "main" does not exist
+}
+
+test recursive-cte-reference-inside-same-operator-group {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION (SELECT 2 UNION SELECT n + 1 FROM r WHERE n < 3)) SELECT n FROM r ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+
+test recursive-cte-limit-is-not-implemented {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    LIMIT in a recursive query is not implemented
+}
+
+test recursive-cte-fetch-first-is-not-implemented {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 FETCH FIRST 2 ROWS ONLY) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    LIMIT in a recursive query is not implemented
+}
+
+test recursive-cte-limit-all-is-not-implemented {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT ALL) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    LIMIT in a recursive query is not implemented
+}
+
+test recursive-cte-offset-is-not-implemented {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 OFFSET 3) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    OFFSET in a recursive query is not implemented
+}
+
+test recursive-cte-limit-and-offset-reports-offset {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 10 OFFSET 1) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    OFFSET in a recursive query is not implemented
+}
+
+test recursive-cte-offset-null-is-not-implemented {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 5 OFFSET NULL) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    OFFSET in a recursive query is not implemented
+}
+
+test recursive-cte-order-by-is-not-implemented {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 ORDER BY 1 DESC) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    ORDER BY in a recursive query is not implemented
+}
+
+test recursive-cte-order-by-with-self-reference-only-in-order-by {
+    WITH RECURSIVE x(n) AS (SELECT 0 UNION SELECT 1 ORDER BY (SELECT n FROM x)) SELECT * FROM x;
+}
+@sqlstate 0A000
+expect error {
+    ORDER BY in a recursive query is not implemented
+}
+
+test recursive-cte-intersect-with-limit-is-not-union {
+    WITH RECURSIVE r(n) AS (SELECT 1 INTERSECT SELECT n FROM r LIMIT 1) SELECT n FROM r;
+}
+@sqlstate 42P19
+expect error {
+    recursive query "r" does not have the form non-recursive-term UNION \[ALL\] recursive-term
+}
+
+test recursive-cte-except-with-order-by-is-not-union {
+    WITH RECURSIVE r(n) AS (SELECT 1 EXCEPT SELECT n FROM r ORDER BY 1) SELECT n FROM r;
+}
+@sqlstate 42P19
+expect error {
+    recursive query "r" does not have the form non-recursive-term UNION \[ALL\] recursive-term
+}
+
+test recursive-cte-intersect-is-not-union {
+    WITH RECURSIVE r(n) AS (SELECT 1 INTERSECT SELECT n FROM r) SELECT n FROM r;
+}
+@sqlstate 42P19
+expect error {
+    recursive query "r" does not have the form non-recursive-term UNION \[ALL\] recursive-term
+}
+
+test recursive-cte-top-level-except-after-union-is-not-union {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n + 1 FROM r WHERE n < 3 EXCEPT SELECT 2 LIMIT 1) SELECT n FROM r;
+}
+@sqlstate 42P19
+expect error {
+    recursive query "r" does not have the form non-recursive-term UNION \[ALL\] recursive-term
+}
+
+test recursive-cte-without-set-operation-is-not-union {
+    WITH RECURSIVE r(n) AS (SELECT n FROM r LIMIT 1) SELECT n FROM r;
+}
+@sqlstate 42P19
+expect error {
+    recursive query "r" does not have the form non-recursive-term UNION \[ALL\] recursive-term
+}
+
+test recursive-cte-for-update-is-not-implemented {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 FOR UPDATE) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    FOR UPDATE/SHARE in a recursive query is not implemented
+}
+
+test recursive-cte-limit-is-reported-before-cycle-clause {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) CYCLE n SET c USING p SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    LIMIT in a recursive query is not implemented
+}
+
+test recursive-cte-order-by-non-integer-constant-is-not-implemented {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY 'a') SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    ORDER BY in a recursive query is not implemented
+}
+
+test recursive-cte-limit-is-not-implemented-when-no-query-reads-the-cte {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT 1;
+}
+@sqlstate 0A000
+expect error {
+    LIMIT in a recursive query is not implemented
+}
+
+test recursive-cte-limit-is-not-implemented-when-a-derived-table-has-its-name {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT n FROM (SELECT 5) AS r(n);
+}
+@sqlstate 0A000
+expect error {
+    LIMIT in a recursive query is not implemented
+}
+
+test create-view-with-recursive-cte-limit-is-not-implemented {
+    CREATE VIEW recursive_cte_limit_view AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    LIMIT in a recursive query is not implemented
+}
+
+test recursive-cte-reference-before-inner-cte-of-the-same-name-is-checked {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM (WITH q(n) AS (SELECT n FROM r), r(n) AS (SELECT 5) SELECT n FROM q) s ORDER BY 1) SELECT n FROM r;
+}
+@sqlstate 0A000
+expect error {
+    ORDER BY in a recursive query is not implemented
+}
+
+test with-recursive-cte-reading-inner-cte-of-the-same-name-keeps-limit {
+    WITH RECURSIVE r(n) AS (WITH r(n) AS (SELECT 1) SELECT n FROM r UNION ALL SELECT 2 LIMIT 1) SELECT n FROM r;
+}
+expect {
+    1
+}
+
+test with-recursive-cte-reading-inner-cte-of-the-same-name-in-subquery-keeps-order-by {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM (WITH r(n) AS (SELECT 5) SELECT n FROM r) s ORDER BY 1) SELECT n FROM r;
+}
+expect {
+    1
+    5
+}
+
+test with-recursive-cte-without-self-reference-keeps-limit-and-order-by {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 2 ORDER BY 1 DESC LIMIT 1) SELECT n FROM r;
+}
+expect {
+    2
+}
+
+test with-recursive-cte-without-self-reference-accepts-limit-all-and-offset-null {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 2 LIMIT ALL OFFSET NULL) SELECT n FROM r;
+}
+expect {
+    1
+    2
+}
+
+test limit-negative-is-an-error {
+    SELECT * FROM generate_series(1, 3) LIMIT -1;
+}
+@sqlstate 2201W
+expect error {
+    LIMIT must not be negative
+}
+
+test offset-negative-is-an-error {
+    SELECT * FROM generate_series(1, 3) OFFSET -1;
+}
+@sqlstate 2201X
+expect error {
+    OFFSET must not be negative
+}
+
+test limit-negative-from-subquery-is-an-error {
+    SELECT * FROM generate_series(1, 3) LIMIT (SELECT -1);
+}
+@sqlstate 2201W
+expect error {
+    LIMIT must not be negative
+}
+
+test offset-negative-from-subquery-is-an-error {
+    SELECT * FROM generate_series(1, 3) OFFSET (SELECT -1);
+}
+@sqlstate 2201X
+expect error {
+    OFFSET must not be negative
+}
+
+test limit-all-and-null-return-every-row {
+    SELECT * FROM generate_series(1, 3) LIMIT ALL;
+    SELECT * FROM generate_series(1, 3) LIMIT NULL;
+    SELECT * FROM generate_series(1, 3) LIMIT (SELECT NULL::int);
+}
+expect {
+    1
+    2
+    3
+    1
+    2
+    3
+    1
+    2
+    3
+}
+
+test offset-null-skips-no-rows {
+    SELECT * FROM generate_series(1, 3) OFFSET NULL;
+    SELECT * FROM generate_series(1, 3) LIMIT ALL OFFSET 1;
+}
+expect {
+    1
+    2
+    3
+    2
+    3
+}
+
+test limit-and-offset-fractions-round-half-away-from-zero {
+    SELECT * FROM generate_series(1, 3) LIMIT 1.5;
+    SELECT * FROM generate_series(1, 3) LIMIT 2.5;
+    SELECT * FROM generate_series(1, 3) OFFSET 1.5;
+    SELECT count(*) FROM (SELECT * FROM generate_series(1, 3) LIMIT -0.4) AS s;
+}
+expect {
+    1
+    2
+    1
+    2
+    3
+    3
+    0
+}
+
+test limit-expression-is-evaluated-once {
+    CREATE SEQUENCE limit_calls;
+    SELECT * FROM generate_series(1, 5) LIMIT nextval('limit_calls') + 0.5;
+    SELECT currval('limit_calls');
+    DROP SEQUENCE limit_calls;
+}
+expect {
+    1
+    2
+    1
+}
+
+test compound-select-limit-and-offset-expressions {
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 1 + 1;
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 ORDER BY 1 LIMIT 1 + 1;
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 2 OFFSET 0 + 1;
+}
+expect {
+    1
+    2
+    1
+    2
+    2
+    3
+}
+
+test compound-select-limit-all-null-and-fractions {
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT ALL;
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 OFFSET NULL;
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 1.5;
+}
+expect {
+    1
+    2
+    3
+    1
+    2
+    3
+    1
+    2
+}
+
+test compound-select-limit-negative-is-an-error {
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT -1;
+}
+@sqlstate 2201W
+expect error {
+    LIMIT must not be negative
+}
+
+test compound-select-offset-negative-is-an-error {
+    SELECT 1 UNION SELECT 2 UNION SELECT 3 ORDER BY 1 OFFSET -1;
+}
+@sqlstate 2201X
+expect error {
+    OFFSET must not be negative
+}
+
+test limit-out-of-bigint-range-is-an-error {
+    SELECT * FROM generate_series(1, 3) LIMIT 9223372036854775808;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test limit-text-that-is-not-a-number-is-an-error {
+    SELECT * FROM generate_series(1, 3) LIMIT 'abc';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type bigint: "abc"
+}
+
+test where-on-indexed-time-and-date-columns-converts-the-literal {
+    CREATE TABLE seek_m(x time PRIMARY KEY);
+    INSERT INTO seek_m VALUES ('12:00');
+    CREATE TABLE seek_d(d date PRIMARY KEY);
+    INSERT INTO seek_d VALUES ('2026-10-08');
+    SELECT count(*) FROM seek_m WHERE x = '12:00';
+    SELECT count(*) FROM seek_d WHERE d = '2026-10-08T00:00';
+    DELETE FROM seek_m WHERE x = '12:00';
+    SELECT count(*) FROM seek_m;
+}
+expect {
+    1
+    1
+    0
+}
+
+@compat-gap "type:timetz"
+test where-in-on-indexed-columns-returns-a-row-once-for-two-spellings-of-its-value {
+    CREATE TABLE in_spellings(id int, t time, tz timetz, ts timestamp, u uuid, b boolean);
+    INSERT INTO in_spellings VALUES
+        (1, '12:00:00', '12:00:00', '2024-01-01 00:00:00', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', true),
+        (2, '13:00:00', '13:00:00', '2024-01-02 00:00:00', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', false);
+    CREATE INDEX in_spellings_t ON in_spellings (t);
+    CREATE INDEX in_spellings_tz ON in_spellings (tz);
+    CREATE INDEX in_spellings_ts ON in_spellings (ts);
+    CREATE INDEX in_spellings_u ON in_spellings (u);
+    CREATE INDEX in_spellings_b ON in_spellings (b);
+    SELECT t FROM in_spellings WHERE t IN ('12:00:00', '12:00');
+    SELECT count(*) FROM in_spellings WHERE tz IN ('12:00:00', '12:00');
+    SELECT count(*) FROM in_spellings WHERE ts IN ('2024-01-01 00:00:00', '2024-01-01 00:00');
+    SELECT count(*) FROM in_spellings WHERE u IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11');
+    SELECT count(*) FROM in_spellings WHERE b IN ('t', 'true', 'yes');
+    SELECT count(*) FROM in_spellings WHERE u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' OR u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11';
+    SELECT id FROM in_spellings WHERE t IN ('12:00:00', '12:00') OR u IN ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11') ORDER BY id;
+}
+expect {
+    12:00:00
+    1
+    1
+    1
+    1
+    1
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "timetz" is not supported
+}
+
+@compat-gap "syntax:RANGE offset over numeric"
+test window-range-offset-over-bigint-and-numeric {
+    CREATE TABLE range_offsets(b bigint, n numeric(10, 2));
+    INSERT INTO range_offsets VALUES (1, 1), (2, 2.5), (4, 4);
+    SELECT b, count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_offsets ORDER BY b;
+    SELECT n, count(*) OVER (ORDER BY n RANGE BETWEEN CURRENT ROW AND 1.5 FOLLOWING) FROM range_offsets ORDER BY n;
+    DROP TABLE range_offsets;
+}
+expect {
+    1|1
+    2|2
+    4|1
+    1.00|2
+    2.50|2
+    4.00|1
+}
+@sqlstate 42000
+expect @tursopg error {
+    frame ending offset must be a non-negative number
+}
+
+@compat-gap "syntax:window-range-offset"
+test window-range-offset-over-date-is-an-error {
+    CREATE TABLE range_dates(d date);
+    SELECT count(*) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_dates;
+}
+@sqlstate 0A000
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING is not supported for column type date
+}
+@sqlstate 42601
+expect @tursopg error {
+    RANGE with offset PRECEDING/FOLLOWING is not supported for column type date
+}
+
+test window-range-decimal-offset-over-bigint-is-an-error {
+    CREATE TABLE range_bigints(b bigint);
+    SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM range_bigints;
+}
+expect error {
+    RANGE with offset PRECEDING/FOLLOWING is not supported for column type bigint and offset type numeric
+}
+
+test window-range-string-and-bigint-offsets {
+    CREATE TABLE range_strings(b bigint, i int4);
+    INSERT INTO range_strings VALUES (1, 1), (2, 2), (4, 4);
+    SELECT b, count(*) OVER (ORDER BY b RANGE BETWEEN '1' PRECEDING AND CURRENT ROW) FROM range_strings ORDER BY b;
+    SELECT i, count(*) OVER (ORDER BY i RANGE BETWEEN 1::int8 PRECEDING AND CURRENT ROW) FROM range_strings ORDER BY i;
+    DROP TABLE range_strings;
+}
+expect {
+    1|1
+    2|2
+    4|1
+    1|1
+    2|2
+    4|1
+}
+
+# A text compared with a time or timestamp takes the column's type first:
+# '10:00' is the time 10:00:00. Every query runs before and after the indexes
+# exist, so the expected rows are listed twice.
+test compare-time-with-text-same-rows-with-and-without-index {
+    CREATE TABLE cmp_time (id int PRIMARY KEY, tm time, ts timestamp);
+    INSERT INTO cmp_time VALUES (1, '09:30', '2024-01-05 09:30'), (2, '10:00', '2024-01-05 10:00'), (3, '23:59:59', '2024-01-06 00:00'), (4, NULL, NULL);
+    SELECT 'eq', id FROM cmp_time WHERE tm = '10:00' ORDER BY id;
+    SELECT 'ne', id FROM cmp_time WHERE tm <> '10:00' ORDER BY id;
+    SELECT 'lt', id FROM cmp_time WHERE tm < '10:00' ORDER BY id;
+    SELECT 'le', id FROM cmp_time WHERE tm <= '10:00' ORDER BY id;
+    SELECT 'gt', id FROM cmp_time WHERE tm > '09:30' ORDER BY id;
+    SELECT 'ge', id FROM cmp_time WHERE tm >= '10:00' ORDER BY id;
+    SELECT 'between', id FROM cmp_time WHERE tm BETWEEN '09:30' AND '10:00' ORDER BY id;
+    SELECT 'in', id FROM cmp_time WHERE tm IN ('09:30', '10:00') ORDER BY id;
+    SELECT 'distinct', id FROM cmp_time WHERE tm IS DISTINCT FROM '10:00' ORDER BY id;
+    SELECT 'not-distinct', id FROM cmp_time WHERE tm IS NOT DISTINCT FROM '10:00' ORDER BY id;
+    SELECT 'case', id FROM cmp_time WHERE CASE tm WHEN '10:00' THEN 1 ELSE 0 END = 1 ORDER BY id;
+    SELECT 'nullif', id FROM cmp_time WHERE nullif(tm, '10:00') IS NULL ORDER BY id;
+    SELECT 'ts-lt', id FROM cmp_time WHERE ts < '2024-01-05T09:31' ORDER BY id;
+    SELECT 'ts-eq', id FROM cmp_time WHERE ts = '2024-01-05 10:00' ORDER BY id;
+    CREATE INDEX cmp_time_tm ON cmp_time (tm);
+    CREATE INDEX cmp_time_ts ON cmp_time (ts);
+    SELECT 'eq', id FROM cmp_time WHERE tm = '10:00' ORDER BY id;
+    SELECT 'ne', id FROM cmp_time WHERE tm <> '10:00' ORDER BY id;
+    SELECT 'lt', id FROM cmp_time WHERE tm < '10:00' ORDER BY id;
+    SELECT 'le', id FROM cmp_time WHERE tm <= '10:00' ORDER BY id;
+    SELECT 'gt', id FROM cmp_time WHERE tm > '09:30' ORDER BY id;
+    SELECT 'ge', id FROM cmp_time WHERE tm >= '10:00' ORDER BY id;
+    SELECT 'between', id FROM cmp_time WHERE tm BETWEEN '09:30' AND '10:00' ORDER BY id;
+    SELECT 'in', id FROM cmp_time WHERE tm IN ('09:30', '10:00') ORDER BY id;
+    SELECT 'distinct', id FROM cmp_time WHERE tm IS DISTINCT FROM '10:00' ORDER BY id;
+    SELECT 'not-distinct', id FROM cmp_time WHERE tm IS NOT DISTINCT FROM '10:00' ORDER BY id;
+    SELECT 'case', id FROM cmp_time WHERE CASE tm WHEN '10:00' THEN 1 ELSE 0 END = 1 ORDER BY id;
+    SELECT 'nullif', id FROM cmp_time WHERE nullif(tm, '10:00') IS NULL ORDER BY id;
+    SELECT 'ts-lt', id FROM cmp_time WHERE ts < '2024-01-05T09:31' ORDER BY id;
+    SELECT 'ts-eq', id FROM cmp_time WHERE ts = '2024-01-05 10:00' ORDER BY id;
+    DROP TABLE cmp_time;
+}
+expect {
+    eq|2
+    ne|1
+    ne|3
+    lt|1
+    le|1
+    le|2
+    gt|2
+    gt|3
+    ge|2
+    ge|3
+    between|1
+    between|2
+    in|1
+    in|2
+    distinct|1
+    distinct|3
+    distinct|4
+    not-distinct|2
+    case|2
+    nullif|2
+    nullif|4
+    ts-lt|1
+    ts-eq|2
+    eq|2
+    ne|1
+    ne|3
+    lt|1
+    le|1
+    le|2
+    gt|2
+    gt|3
+    ge|2
+    ge|3
+    between|1
+    between|2
+    in|1
+    in|2
+    distinct|1
+    distinct|3
+    distinct|4
+    not-distinct|2
+    case|2
+    nullif|2
+    nullif|4
+    ts-lt|1
+    ts-eq|2
+}
+
+# x IN (a, b) is x = a OR x = b, so a text on the left of IN is read as a time
+# when it is compared with a time: '09:45' IN (tm) is '09:45:00' = tm. That
+# holds for a list and a subquery, correlated or not.
+@compat-gap "operator:text = time"
+test compare-text-on-the-left-of-in-with-time {
+    CREATE TABLE in_left_ev (id int PRIMARY KEY, tm time);
+    INSERT INTO in_left_ev VALUES (1, '09:45:00'), (2, '10:00:00');
+    SELECT 'list', id FROM in_left_ev WHERE '09:45' IN (tm) ORDER BY id;
+    SELECT 'list-two', id FROM in_left_ev WHERE '09:45' IN (tm, '10:00') ORDER BY id;
+    SELECT 'not-in', id FROM in_left_ev WHERE '09:45' NOT IN (tm) ORDER BY id;
+    SELECT 'column', id, ('09:45' IN (tm))::int FROM in_left_ev ORDER BY id;
+    SELECT 'subquery', id FROM in_left_ev WHERE '09:45' IN (SELECT tm FROM in_left_ev) ORDER BY id;
+    SELECT 'correlated', id FROM in_left_ev WHERE '09:45' IN (SELECT e2.tm FROM in_left_ev e2 WHERE e2.id = in_left_ev.id) ORDER BY id;
+    SELECT 'plain', ('a' IN ('a'))::int;
+    CREATE INDEX in_left_ev_tm ON in_left_ev (tm);
+    SELECT 'list-index', id FROM in_left_ev WHERE '09:45' IN (tm) ORDER BY id;
+    SELECT 'subquery-index', id FROM in_left_ev WHERE '09:45' IN (SELECT tm FROM in_left_ev) ORDER BY id;
+    DROP TABLE in_left_ev;
+}
+expect {
+    list|1
+    list-two|1
+    not-in|2
+    column|1|1
+    column|2|0
+    subquery|1
+    subquery|2
+    correlated|1
+    plain|1
+    list-index|1
+    subquery-index|1
+    subquery-index|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    cannot compare type text with type time
+}
+
+# DELETE and UPDATE find their rows with the converted text, by a scan and
+# through an index.
+test compare-time-with-text-delete-and-update {
+    CREATE TABLE cmp_time_a (id int PRIMARY KEY, tm time);
+    CREATE TABLE cmp_time_b (id int PRIMARY KEY, tm time);
+    CREATE INDEX cmp_time_b_tm ON cmp_time_b (tm);
+    INSERT INTO cmp_time_a VALUES (1, '09:30'), (2, '10:00'), (3, '23:59:59'), (4, NULL);
+    INSERT INTO cmp_time_b SELECT * FROM cmp_time_a;
+    DELETE FROM cmp_time_a WHERE tm < '09:45';
+    DELETE FROM cmp_time_b WHERE tm < '09:45';
+    UPDATE cmp_time_a SET id = 20 WHERE tm = '10:00';
+    UPDATE cmp_time_b SET id = 20 WHERE tm = '10:00';
+    SELECT 'a', id, tm FROM cmp_time_a ORDER BY id;
+    SELECT 'b', id, tm FROM cmp_time_b ORDER BY id;
+    DROP TABLE cmp_time_a;
+    DROP TABLE cmp_time_b;
+}
+expect {
+    a|3|23:59:59
+    a|4|
+    a|20|10:00:00
+    b|3|23:59:59
+    b|4|
+    b|20|10:00:00
+}
+
+setup scalar_subquery {
+    CREATE TABLE scalar_t (a int, b int);
+    INSERT INTO scalar_t VALUES (1, 30), (2, 10), (3, 20);
+    CREATE TABLE scalar_u (a int, b int);
+    INSERT INTO scalar_u VALUES (1, 5), (1, 6), (2, 7);
+}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-rows-rejected {
+    SELECT (SELECT b FROM scalar_t);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-rows-read-from-index-rejected {
+    CREATE INDEX ON scalar_t (b);
+    SELECT (SELECT b FROM scalar_t);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-rows-in-where-rejected {
+    CREATE INDEX ON scalar_t (b);
+    SELECT 1 WHERE 10 = (SELECT b FROM scalar_t);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-limit-of-two-rejected {
+    SELECT (SELECT b FROM scalar_t LIMIT 2);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-limit-above-two-stops-at-second-row {
+    SELECT (SELECT 1 / (b - 7) FROM scalar_u LIMIT 5);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-computed-limit-stops-at-second-row {
+    SELECT (SELECT 1 / (b - 7) FROM scalar_u LIMIT 2 + 3);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-limit-all-stops-at-second-row {
+    SELECT (SELECT 1 / (b - 7) FROM scalar_u LIMIT ALL);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-sorted-rows-rejected {
+    SELECT (SELECT b FROM scalar_t ORDER BY b);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-groups-rejected {
+    SELECT (SELECT max(b) FROM scalar_t GROUP BY a);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-distinct-rows-rejected {
+    SELECT (SELECT DISTINCT b FROM scalar_t);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+test scalar-subquery-with-several-values-rows-rejected {
+    SELECT (VALUES (1), (2));
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test correlated-scalar-subquery-with-several-rows-rejected {
+    SELECT a, (SELECT b FROM scalar_t t2 WHERE t2.a >= scalar_t.a) FROM scalar_t;
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-rows-in-update-rejected {
+    UPDATE scalar_t SET b = (SELECT b FROM scalar_t);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-rows-in-insert-rejected {
+    INSERT INTO scalar_t VALUES ((SELECT a FROM scalar_t), 0);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-rows-in-delete-rejected {
+    DELETE FROM scalar_t WHERE a = (SELECT a FROM scalar_t);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test compound-scalar-subquery-with-several-rows-rejected {
+    SELECT (SELECT b FROM scalar_t WHERE a = 1 UNION SELECT 5);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test compound-scalar-subquery-with-limit-of-two-rejected {
+    SELECT (SELECT b FROM scalar_t UNION ALL SELECT b FROM scalar_u ORDER BY 1 LIMIT 2);
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test compound-scalar-subquery-with-one-row {
+    SELECT (SELECT b FROM scalar_t WHERE a = 1 UNION SELECT 30);
+    SELECT (SELECT b FROM scalar_t UNION SELECT b FROM scalar_u ORDER BY 1 LIMIT 1);
+    SELECT (SELECT b FROM scalar_t EXCEPT SELECT b FROM scalar_t WHERE a < 3);
+    SELECT a, (SELECT b FROM scalar_t t2 WHERE t2.a = t.a UNION SELECT 0 ORDER BY 1 DESC LIMIT 1) FROM scalar_t t ORDER BY a;
+    SELECT EXISTS (SELECT b FROM scalar_t WHERE a = 9 UNION SELECT 30);
+    SELECT EXISTS (SELECT b FROM scalar_t EXCEPT SELECT b FROM scalar_t);
+}
+expect {
+    30
+    5
+    20
+    1|30
+    2|10
+    3|20
+    t
+    f
+}
+
+@setup scalar_subquery
+test scalar-subquery-with-one-row {
+    SELECT (SELECT b FROM scalar_t LIMIT 1);
+    SELECT (SELECT b FROM scalar_t ORDER BY b OFFSET 2);
+    SELECT (SELECT b FROM scalar_u ORDER BY b LIMIT 1 + 0);
+    SELECT (SELECT b FROM scalar_u ORDER BY b LIMIT 5 OFFSET 2);
+    SELECT (SELECT max(b) FROM scalar_t);
+    SELECT (SELECT DISTINCT a / 10 FROM scalar_t);
+    SELECT a, (SELECT b FROM scalar_t t2 WHERE t2.a = scalar_t.a) FROM scalar_t ORDER BY a;
+}
+expect {
+    30
+    30
+    5
+    7
+    30
+    0
+    1|30
+    2|10
+    3|20
+}
+
+@setup scalar_subquery
+test scalar-subquery-with-no-rows-is-null {
+    SELECT coalesce((SELECT b FROM scalar_t WHERE b > 100)::text, 'N');
+    SELECT coalesce((SELECT b FROM scalar_t LIMIT 0)::text, 'N');
+}
+expect {
+    N
+    N
+}
+
+@setup scalar_subquery
+test scalar-subquery-with-several-rows-whose-value-is-not-read {
+    SELECT CASE WHEN a = 99 THEN (SELECT b FROM scalar_u WHERE scalar_u.a = scalar_t.a) ELSE 0 END FROM scalar_t ORDER BY a;
+    SELECT coalesce(1, (SELECT b FROM scalar_u));
+    SELECT count(*) FROM (SELECT (SELECT b FROM scalar_u) FROM scalar_t WHERE false) s;
+    SELECT count(*) FROM scalar_t WHERE a = 5 AND b = (SELECT b FROM scalar_u);
+    SELECT CASE WHEN EXISTS (SELECT (SELECT b FROM scalar_u)) THEN 'yes' ELSE 'no' END;
+}
+expect {
+    0
+    0
+    0
+    1
+    0
+    0
+    yes
+}
+
+@setup scalar_subquery
+test correlated-scalar-subquery-read-only-for-rows-with-one-match {
+    SELECT a, CASE WHEN a = 2 THEN (SELECT b FROM scalar_u WHERE scalar_u.a = scalar_t.a) ELSE 0 END FROM scalar_t ORDER BY a;
+}
+expect {
+    1|0
+    2|7
+    3|0
+}
+
+@setup scalar_subquery
+test correlated-scalar-subquery-read-for-a-row-with-several-matches-rejected {
+    SELECT a, CASE WHEN a = 1 THEN (SELECT b FROM scalar_u WHERE scalar_u.a = scalar_t.a) ELSE 0 END FROM scalar_t ORDER BY a;
+}
+@sqlstate 21000
+expect error {more than one row returned by a subquery used as an expression}
+
+@setup scalar_subquery
+test correlated-aggregate-scalar-subquery {
+    SELECT a, coalesce((SELECT max(b) FROM scalar_u WHERE scalar_u.a = scalar_t.a)::text, 'N') FROM scalar_t ORDER BY a;
+}
+expect {
+    1|6
+    2|7
+    3|N
+}
+
+test row-constructor-comparisons {
+    CREATE TABLE row_values (a int, b int);
+    INSERT INTO row_values VALUES (1, 2), (3, NULL);
+    SELECT CASE WHEN (1, 2) = (1, 2) THEN 1 ELSE 0 END;
+    SELECT CASE WHEN ROW(1, 2) = ROW(1, 2) THEN 1 ELSE 0 END;
+    SELECT CASE WHEN (1, 2) < (1, 3) THEN 1 ELSE 0 END;
+    SELECT CASE WHEN (1, 2) <> (1, 2) THEN 1 ELSE 0 END;
+    SELECT CASE WHEN ((1, NULL) = (1, NULL)) IS NULL THEN 1 ELSE 0 END;
+    SELECT CASE WHEN (1, 2) IN ((1, 2), (3, 4)) THEN 1 ELSE 0 END;
+    SELECT count(*) FROM row_values WHERE (a, b) = (1, 2);
+    SELECT count(*) FROM row_values WHERE (a, b) IN ((1, 2));
+    SELECT count(*) FROM row_values WHERE ROW(a, b) IN (SELECT 1, 2);
+    SELECT count(*) FROM row_values WHERE (a, b) > (1, 2);
+    SELECT CASE WHEN ROW(1, NULL) IS NOT NULL THEN 1 ELSE 0 END;
+    SELECT CASE WHEN ROW(1, NULL) IS NULL THEN 1 ELSE 0 END;
+    SELECT CASE WHEN (NULL, NULL) IS NULL THEN 1 ELSE 0 END;
+    SELECT CASE WHEN (1, 2) IS NOT NULL THEN 1 ELSE 0 END;
+    SELECT count(*) FROM row_values WHERE (a, b) IS NULL;
+    SELECT count(*) FROM row_values WHERE (a, b) IS NOT NULL;
+    SELECT count(*) FROM row_values WHERE NOT (a, b) IS NOT NULL;
+    DROP TABLE row_values;
+}
+expect {
+    1
+    1
+    1
+    0
+    1
+    1
+    1
+    1
+    1
+    1
+    0
+    0
+    1
+    1
+    0
+    1
+    1
+}
+
+test row-constructor-between {
+    CREATE TABLE row_between (a int, b int);
+    INSERT INTO row_between VALUES (1, 2), (1, 5), (2, 0);
+    SELECT CASE WHEN (1, 2) BETWEEN (0, 0) AND (5, 5) THEN 1 ELSE 0 END;
+    SELECT CASE WHEN (1, 2) NOT BETWEEN (1, 3) AND (5, 5) THEN 1 ELSE 0 END;
+    SELECT count(*) FROM row_between WHERE (a, b) BETWEEN (1, 1) AND (1, 3);
+    DROP TABLE row_between;
+}
+expect {
+    1
+    1
+    1
+}
+
+test row-constructor-with-null-in-subquery {
+    CREATE TABLE row_nulls (a int, b int);
+    INSERT INTO row_nulls VALUES (NULL, 1), (1, NULL), (1, 2);
+    SELECT count(*) FROM row_nulls WHERE (a, b) IN (SELECT 1, 2);
+    SELECT count(*) FROM row_nulls WHERE (a, b) NOT IN (SELECT 1, 2);
+    SELECT count(*) FROM row_nulls WHERE ((a, b) IN (SELECT 1, 2)) IS NULL;
+    DROP TABLE row_nulls;
+}
+expect {
+    1
+    1
+    1
+}
+
+test row-constructor-as-inserted-value-errors {
+    CREATE TABLE row_insert (a int, b int);
+    INSERT INTO row_insert VALUES ((7, 8), 3);
+}
+expect error {
+}
+
+test row-constructor-cast-to-integer-errors {
+    SELECT (1, (2, 3)::int) = (1, 2);
+}
+expect error {
+}
+
+@skip-if postgres "PostgreSQL accepts a row value inside a row value"
+test row-constructor-inside-row-constructor-errors {
+    SELECT ((1, 2), 1) = ((1, 3), 1);
+}
+expect error {
+    row value misused
+}
+
+@skip-if postgres "PostgreSQL accepts a row value as a window partition key"
+test row-constructor-as-window-partition-key-errors {
+    CREATE TABLE row_window (a int, b int);
+    SELECT count(*) OVER (PARTITION BY (a, b)) FROM row_window;
+}
+expect error {
+    row value misused
+}
+
+# A text in a row value compared with a time is read as a time, component by
+# component, in a comparison, an IN list and a row subquery.
+test row-constructor-compares-text-with-time {
+    CREATE TABLE row_time (id int, tm time);
+    INSERT INTO row_time VALUES (1, '09:30'), (2, '10:00');
+    SELECT 'eq', id FROM row_time WHERE (id, tm) = (2, '10:00') ORDER BY id;
+    SELECT 'lt', id FROM row_time WHERE (tm, id) < ('10:00', 5) ORDER BY id;
+    SELECT 'in', id FROM row_time WHERE (id, tm) IN ((1, '09:30'), (2, '09:30')) ORDER BY id;
+    SELECT 'subquery', id FROM row_time WHERE (id, tm) = (SELECT 2, tm FROM row_time WHERE id = 2) ORDER BY id;
+    DROP TABLE row_time;
+}
+expect {
+    eq|2
+    lt|1
+    lt|2
+    in|1
+    subquery|2
+}
+
+test order-by-expression-reads-the-input-column-not-the-output-name {
+    CREATE TABLE order_names (a int, b int);
+    INSERT INTO order_names VALUES (1, 20), (2, 10);
+    SELECT b AS a FROM order_names ORDER BY a;
+    SELECT b AS a FROM order_names ORDER BY a + 0;
+    SELECT b AS a FROM order_names ORDER BY -a;
+    DROP TABLE order_names;
+}
+expect {
+    10
+    20
+    20
+    10
+    10
+    20
+}
+
+test error-order-by-expression-names-only-an-output-column {
+    SELECT 1 AS z ORDER BY z + 1;
+}
+@sqlstate 42703
+expect error {}
+
+test order-by-name-of-two-different-output-columns-is-ambiguous {
+    CREATE TABLE order_shared_names (a int, b int);
+    INSERT INTO order_shared_names VALUES (1, 10), (2, 5);
+    SELECT a, order_shared_names.a AS a FROM order_shared_names ORDER BY a;
+    SELECT b AS a, a FROM order_shared_names ORDER BY a + 0;
+    SELECT b AS a, a FROM order_shared_names ORDER BY a;
+}
+@sqlstate 42702
+expect error {}
+
+# PostgreSQL sorts by the constant. tursopg would read it as a position.
+@compat-gap "syntax:order-by"
+test order-by-plus-number-is-a-constant-not-a-position {
+    SELECT a FROM (VALUES (2), (1), (3)) AS v(a) ORDER BY +1, a DESC;
+}
+expect {
+    3
+    2
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:order-by"
+test order-by-negated-plus-number-is-a-constant-not-a-position {
+    SELECT a FROM (VALUES (2), (1), (3)) AS v(a) ORDER BY -(+1), a DESC;
+}
+expect {
+    3
+    2
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:order-by"
+test error-order-by-number-with-a-collation {
+    SELECT a FROM (VALUES (2), (1), (3)) AS v(a) ORDER BY 1 COLLATE "C";
+}
+@sqlstate 42804
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test error-order-by-fractional-constant {
+    SELECT 1 AS a ORDER BY 1.5;
+}
+@sqlstate 42601
+expect error {}
+
+test error-order-by-string-constant {
+    SELECT 1 AS a UNION ALL SELECT 2 ORDER BY 'k';
+}
+@sqlstate 42601
+expect error {}
+
+test error-order-by-null-constant {
+    SELECT 1 AS a ORDER BY NULL;
+}
+@sqlstate 42601
+expect error {}
+
+test error-order-by-position-past-the-select-list {
+    SELECT 1 AS a ORDER BY 2;
+}
+@sqlstate 42P10
+expect error {}
+
+test error-order-by-negative-position {
+    SELECT 1 AS a ORDER BY -1;
+}
+@sqlstate 42P10
+expect error {}
+
+test error-order-by-position-past-the-select-list-of-a-union {
+    SELECT 1 AS a UNION ALL SELECT 2 ORDER BY 5;
+}
+@sqlstate 42P10
+expect error {}
+
+test order-by-constant-inside-a-window-is-not-a-position {
+    SELECT sum(x) OVER (ORDER BY 'k') FROM (VALUES (1), (2)) AS v(x);
+}
+expect {
+    3
+    3
+}
+
+setup distinct_rows {
+    CREATE TABLE distinct_rows (a int, b int, c text);
+    INSERT INTO distinct_rows VALUES (2, 10, 'x'), (1, 20, 'y'), (1, 20, 'z'), (2, 30, 'w');
+}
+
+@setup distinct_rows
+test distinct-order-by-terms-that-are-in-the-select-list {
+    SELECT DISTINCT a FROM distinct_rows ORDER BY a DESC;
+    SELECT DISTINCT a, b FROM distinct_rows ORDER BY 2 DESC, distinct_rows.a;
+    SELECT DISTINCT a + b AS total FROM distinct_rows ORDER BY total;
+    SELECT DISTINCT a + b FROM distinct_rows ORDER BY a + b DESC;
+    SELECT DISTINCT a AS x FROM distinct_rows ORDER BY a;
+    SELECT DISTINCT a, count(*) FROM distinct_rows GROUP BY a ORDER BY count(*), a;
+    SELECT DISTINCT * FROM distinct_rows ORDER BY b, c DESC;
+}
+expect {
+    2
+    1
+    2|30
+    1|20
+    2|10
+    12
+    21
+    32
+    32
+    21
+    12
+    1
+    2
+    1|2
+    2|2
+    2|10|x
+    1|20|z
+    1|20|y
+    2|30|w
+}
+
+@setup distinct_rows
+test error-distinct-order-by-column-outside-the-select-list {
+    SELECT DISTINCT a FROM distinct_rows ORDER BY b;
+}
+@sqlstate 42P10
+expect error {}
+
+@setup distinct_rows
+test error-distinct-order-by-expression-over-a-selected-column {
+    SELECT DISTINCT a FROM distinct_rows ORDER BY a + 0;
+}
+@sqlstate 42P10
+expect error {}
+
+@setup distinct_rows
+test error-distinct-order-by-expression-with-operands-swapped {
+    SELECT DISTINCT a + b FROM distinct_rows ORDER BY b + a;
+}
+@sqlstate 42P10
+expect error {}
+
+@setup distinct_rows
+test error-distinct-order-by-aggregate-outside-the-select-list {
+    SELECT DISTINCT a FROM distinct_rows GROUP BY a ORDER BY count(*);
+}
+@sqlstate 42P10
+expect error {}
+
+# In PostgreSQL an aggregate in ORDER BY makes the query an aggregate query.
+# tursopg does not compute an aggregate that only ORDER BY calls.
+@setup distinct_rows
+@compat-gap "syntax:order-by"
+test order-by-aggregate-makes-an-aggregate-query {
+    SELECT 1 FROM distinct_rows ORDER BY max(a);
+}
+expect {
+    1
+}
+@sqlstate 42803
+expect @tursopg error {}
+
+@setup distinct_rows
+test error-distinct-in-a-subquery-order-by-column-outside-the-select-list {
+    SELECT * FROM (SELECT DISTINCT a FROM distinct_rows ORDER BY b) AS s;
+}
+@sqlstate 42P10
+expect error {}
+
+# tursopg has one collation and cannot tell these expressions apart.
+@setup distinct_rows
+@compat-gap "syntax:order-by"
+test error-distinct-order-by-with-another-collation {
+    SELECT DISTINCT c FROM distinct_rows ORDER BY c COLLATE "C";
+}
+@sqlstate 42P10
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup distinct_rows
+test distinct-all-rows-order-by-column-outside-the-select-list {
+    SELECT ALL a FROM distinct_rows ORDER BY b, c;
+}
+expect {
+    2
+    1
+    1
+    2
+}
+
+test bytea-array-elements-print-as-hex {
+    CREATE TABLE bytea_arrays (id int PRIMARY KEY, a bytea[]);
+    INSERT INTO bytea_arrays VALUES (1, ARRAY['ab'::bytea]);
+    SELECT a, a[1] FROM bytea_arrays;
+}
+expect {
+    {"\\\\x6162"}|\\x6162
+}
+
+test bytea-array-literal-elements-print-as-hex {
+    SELECT ARRAY['ab'::bytea, 'c'::bytea], ARRAY[''::bytea], ARRAY[NULL::bytea, 'a"b'::bytea];
+}
+expect {
+    {"\\\\x6162","\\\\x63"}|{"\\\\x"}|{NULL,"\\\\x612262"}
 }

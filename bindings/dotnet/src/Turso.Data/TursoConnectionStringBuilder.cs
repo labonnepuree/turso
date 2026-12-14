@@ -25,6 +25,8 @@ public sealed class TursoConnectionStringBuilder : DbConnectionStringBuilder
         ["Command Timeout"] = "Default Timeout",
         ["CommandTimeout"] = "Default Timeout",
         ["Pooling"] = "Pooling",
+        ["Binary GUID"] = "Binary GUID",
+        ["BinaryGUID"] = "Binary GUID",
         ["Vfs"] = "Vfs",
         ["Encryption Cipher"] = "Encryption Cipher",
         ["EncryptionCipher"] = "Encryption Cipher",
@@ -58,6 +60,8 @@ public sealed class TursoConnectionStringBuilder : DbConnectionStringBuilder
         ["RemoteEncryptionCipher"] = "Remote Encryption Cipher",
         ["Remote Encryption Key"] = "Remote Encryption Key",
         ["RemoteEncryptionKey"] = "Remote Encryption Key",
+        ["Local Encryption Key"] = "Local Encryption Key",
+        ["LocalEncryptionKey"] = "Local Encryption Key",
         ["Push Operations Threshold"] = "Push Operations Threshold",
         ["PushOperationsThreshold"] = "Push Operations Threshold",
         ["Pull Bytes Threshold"] = "Pull Bytes Threshold",
@@ -129,6 +133,17 @@ public sealed class TursoConnectionStringBuilder : DbConnectionStringBuilder
     {
         get => GetBool("Pooling");
         set => this["Pooling"] = value;
+    }
+
+    /// <summary>
+    /// Binds <see cref="Guid"/> parameters as 16-byte BLOBs (<see cref="Guid.ToByteArray()"/>) instead of
+    /// 36-character TEXT, the Microsoft.Data.Sqlite default. A parameter typed as <see cref="System.Data.DbType.Guid"/>
+    /// stays TEXT. Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool BinaryGuid
+    {
+        get => GetBool("Binary GUID");
+        set => this["Binary GUID"] = value;
     }
 
     public string Vfs
@@ -237,6 +252,12 @@ public sealed class TursoConnectionStringBuilder : DbConnectionStringBuilder
         set => SetString("Remote Encryption Cipher", value);
     }
 
+    public string LocalEncryptionKey
+    {
+        get => GetString("Local Encryption Key");
+        set => SetString("Local Encryption Key", value);
+    }
+
     public string RemoteEncryptionKey
     {
         get => GetString("Remote Encryption Key");
@@ -288,9 +309,10 @@ public sealed class TursoConnectionStringBuilder : DbConnectionStringBuilder
         set
         {
             var normalizedKeyword = NormalizeKeyword(keyword);
+            TursoSyncDatabaseOptions.ValidateConnectionStringKey(normalizedKeyword, value);
             if (value is null)
             {
-                Remove(normalizedKeyword);
+                base.Remove(normalizedKeyword);
                 return;
             }
 

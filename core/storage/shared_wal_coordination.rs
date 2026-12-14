@@ -129,9 +129,9 @@ struct LocalLockState {
 /// reclamation, because POSIX fcntl locks are per-process, not per-fd.
 #[derive(Debug)]
 struct ProcessLocalOwnershipState {
-    writer_owner: Option<SharedOwnerRecord>,
-    checkpoint_owner: Option<SharedOwnerRecord>,
-    reader_owners: Vec<Option<SharedOwnerRecord>>,
+    writer: ProcessLocalOwnerSlot,
+    checkpoint: ProcessLocalOwnerSlot,
+    readers: Vec<ProcessLocalOwnerSlot>,
     shared_snapshot_readers: HashMap<u64, SharedReadMarkRegistration>,
 }
 
@@ -146,82 +146,11 @@ impl ProcessLocalOwnershipState {
     /// `reader_slot_count` shared reader slots.
     fn new(reader_slot_count: u32) -> Self {
         Self {
-            writer_owner: None,
-            checkpoint_owner: None,
-            reader_owners: vec![None; reader_slot_count as usize],
+            writer: ProcessLocalOwnerSlot::default(),
+            checkpoint: ProcessLocalOwnerSlot::default(),
+            readers: vec![ProcessLocalOwnerSlot::default(); reader_slot_count as usize],
             shared_snapshot_readers: HashMap::default(),
         }
-    }
-
-    /// Record that one local connection now owns the process-local writer slot.
-    fn try_acquire_writer(&mut self, owner: SharedOwnerRecord) -> bool {
-        if self.writer_owner.is_some() {
-            return false;
-        }
-        self.writer_owner = Some(owner);
-        true
-    }
-
-    /// Release the process-local writer slot, asserting the recorded owner matches.
-    fn release_writer(&mut self, owner: SharedOwnerRecord) {
-        turso_assert!(
-            self.writer_owner == Some(owner),
-            "process-local writer released by non-owner"
-        );
-        self.writer_owner = None;
-    }
-
-    /// Return whether any sibling connection in this process currently owns the writer slot.
-    fn writer_active(&self) -> bool {
-        self.writer_owner.is_some()
-    }
-
-    /// Record that one local connection now owns the process-local checkpoint slot.
-    fn try_acquire_checkpoint(&mut self, owner: SharedOwnerRecord) -> bool {
-        if self.checkpoint_owner.is_some() {
-            return false;
-        }
-        self.checkpoint_owner = Some(owner);
-        true
-    }
-
-    /// Release the process-local checkpoint slot, asserting the recorded owner matches.
-    fn release_checkpoint(&mut self, owner: SharedOwnerRecord) {
-        turso_assert!(
-            self.checkpoint_owner == Some(owner),
-            "process-local checkpoint released by non-owner"
-        );
-        self.checkpoint_owner = None;
-    }
-
-    /// Return whether any sibling connection in this process currently owns the checkpoint slot.
-    fn checkpoint_active(&self) -> bool {
-        self.checkpoint_owner.is_some()
-    }
-
-    /// Mark one reader slot as owned by a same-process sibling connection.
-    fn try_register_reader(&mut self, slot_index: u32, owner: SharedOwnerRecord) -> bool {
-        let slot = &mut self.reader_owners[slot_index as usize];
-        if slot.is_some() {
-            return false;
-        }
-        *slot = Some(owner);
-        true
-    }
-
-    /// Clear same-process ownership for one reader slot.
-    fn unregister_reader(&mut self, slot_index: u32, owner: SharedOwnerRecord) {
-        let slot = &mut self.reader_owners[slot_index as usize];
-        turso_assert!(
-            *slot == Some(owner),
-            "process-local reader slot released by non-owner"
-        );
-        *slot = None;
-    }
-
-    /// Return the same-process owner recorded for one reader slot, if any.
-    fn reader_owner(&self, slot_index: u32) -> Option<SharedOwnerRecord> {
-        self.reader_owners[slot_index as usize]
     }
 
     /// Return the published shared-snapshot registration for `max_frame`, if any.
@@ -277,6 +206,37 @@ impl ProcessLocalOwnershipState {
         }
         self.shared_snapshot_readers.remove(&slot.max_frame);
         true
+    }
+}
+
+/// The connection of this process that owns one writer, checkpoint or reader
+/// slot, if any.
+#[derive(Debug, Clone, Default)]
+struct ProcessLocalOwnerSlot(Option<SharedOwnerRecord>);
+
+impl ProcessLocalOwnerSlot {
+    /// Record that `owner` owns this slot. Returns false if the slot already
+    /// has an owner.
+    fn try_acquire(&mut self, owner: SharedOwnerRecord) -> bool {
+        if self.0.is_some() {
+            return false;
+        }
+        self.0 = Some(owner);
+        true
+    }
+
+    /// Release this slot. Asserts that `owner` owns it.
+    fn release(&mut self, owner: SharedOwnerRecord) {
+        turso_assert!(
+            self.0 == Some(owner),
+            "process-local owner slot released by non-owner"
+        );
+        self.0 = None;
+    }
+
+    /// Return the connection of this process that owns this slot, if any.
+    fn owner(&self) -> Option<SharedOwnerRecord> {
+        self.0
     }
 }
 
@@ -686,6 +646,8 @@ pub(crate) struct MappedSharedWalCoordination {
     sanitized_backfill_proof_on_open: bool,
     /// Canonical path used as the key in `PROCESS_LOCAL_COORDINATION_OPENS`.
     registry_path: Option<PathBuf>,
+    #[cfg(any(test, feature = "test_helper"))]
+    frame_index_blocks_scanned: AtomicU64,
 }
 
 /// One lazily mapped frame-index block.
@@ -752,6 +714,11 @@ type ProcessMappingResult = (
     Arc<Mutex<ProcessLocalOwnershipState>>,
 );
 
+#[cfg(test)]
+thread_local! {
+    static FRAME_BLOCK_PROBE_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl MappedSharedWalCoordination {
     const fn default_ownership_mode() -> SharedWalOwnershipMode {
         if cfg!(target_os = "linux") {
@@ -805,6 +772,8 @@ impl MappedSharedWalCoordination {
             open_mode,
             sanitized_backfill_proof_on_open: false,
             registry_path: None,
+            #[cfg(any(test, feature = "test_helper"))]
+            frame_index_blocks_scanned: AtomicU64::new(0),
         }
     }
 
@@ -828,7 +797,7 @@ impl MappedSharedWalCoordination {
         #[cfg(test)]
         if let Some(entry) = opens.get_mut(&canonical_path) {
             turso_assert!(
-                entry.ownership.lock().reader_owners.len() == reader_slot_count as usize,
+                entry.ownership.lock().readers.len() == reader_slot_count as usize,
                 "process-local coordination slot count mismatch"
             );
             entry.open_count += 1;
@@ -912,6 +881,11 @@ impl MappedSharedWalCoordination {
             .store(1, Ordering::Release);
     }
 
+    #[cfg(any(test, feature = "test_helper"))]
+    pub(crate) fn take_frame_index_blocks_scanned_for_tests(&self) -> u64 {
+        self.frame_index_blocks_scanned.swap(0, Ordering::Relaxed)
+    }
+
     fn create_or_open_with_mode(
         io: &Arc<dyn IO>,
         path: &Path,
@@ -970,8 +944,6 @@ impl MappedSharedWalCoordination {
             region.sanitized_backfill_proof_on_open =
                 region.sanitize_backfill_proof_for_exclusive_open();
         }
-        let mapped_blocks = region.header().frame_index_blocks.load(Ordering::Acquire);
-        region.ensure_mapped_frame_index_blocks(mapped_blocks)?;
         let (registry_path, frame_index_publish_lock, process_local_ownership) =
             Self::register_process_mapping(
                 path,
@@ -1038,8 +1010,6 @@ impl MappedSharedWalCoordination {
                 .shared_wal_unlock_byte(PROCESS_LIFETIME_LOCK_OFFSET, lock_kind)?;
             return Err(err);
         }
-        let mapped_blocks = region.header().frame_index_blocks.load(Ordering::Acquire);
-        region.ensure_mapped_frame_index_blocks(mapped_blocks)?;
         let (registry_path, frame_index_publish_lock, process_local_ownership) =
             Self::register_process_mapping(
                 path,
@@ -1129,8 +1099,8 @@ impl MappedSharedWalCoordination {
                     Ordering::Acquire,
                 );
                 self.with_process_local_ownership(|entry| {
-                    if entry.writer_owner == Some(self.owner_record) {
-                        entry.writer_owner = None;
+                    if entry.writer.owner() == Some(self.owner_record) {
+                        entry.writer.release(self.owner_record);
                     }
                 });
             }
@@ -1155,8 +1125,8 @@ impl MappedSharedWalCoordination {
                     Ordering::Acquire,
                 );
                 self.with_process_local_ownership(|entry| {
-                    if entry.checkpoint_owner == Some(self.owner_record) {
-                        entry.checkpoint_owner = None;
+                    if entry.checkpoint.owner() == Some(self.owner_record) {
+                        entry.checkpoint.release(self.owner_record);
                     }
                 });
             }
@@ -1167,10 +1137,6 @@ impl MappedSharedWalCoordination {
                 continue;
             }
             let slot_index_u32 = slot_index as u32;
-            let _ = self.file.shared_wal_unlock_byte(
-                Self::process_lock_offset_for_reader(slot_index_u32),
-                self.lock_kind(),
-            );
             self.reader_frames()[slot_index].store(UNUSED_READER_FRAME, Ordering::Release);
             if self.uses_linux_ofd_locking() {
                 self.reader_owners()[slot_index].store(UNOWNED_LOCK, Ordering::Release);
@@ -1182,14 +1148,19 @@ impl MappedSharedWalCoordination {
                     Ordering::Acquire,
                 );
                 self.with_process_local_ownership(|entry| {
-                    if entry.reader_owner(slot_index_u32) == Some(self.owner_record) {
-                        entry.reader_owners[slot_index] = None;
+                    if entry.readers[slot_index].owner() == Some(self.owner_record) {
+                        entry.readers[slot_index].release(self.owner_record);
                     }
                 });
             }
             let word_idx = slot_index >> 6;
             let bit = slot_index & 63;
             self.reader_bitmap_words()[word_idx].fetch_or(1u64 << bit, Ordering::Release);
+            // Unlock last, as in `unregister_reader`.
+            let _ = self.file.shared_wal_unlock_byte(
+                Self::process_lock_offset_for_reader(slot_index_u32),
+                self.lock_kind(),
+            );
         }
     }
 
@@ -1293,6 +1264,11 @@ impl MappedSharedWalCoordination {
     /// "reader slot released by non-owner" when they try to end their read
     /// transactions, corrupting the shared WAL state.
     ///
+    /// Slots held by other connections in this process are skipped before
+    /// probing. On Linux the byte lock belongs to the open file description
+    /// that all connections in this process share, so probing it from here
+    /// would succeed and clear a slot that a live reader still uses.
+    ///
     /// Probe the slot byte lock directly on every platform. That lock is the
     /// authoritative liveness signal for this database file; relying on PID
     /// probes here is weaker and can misclassify recycled PIDs as live.
@@ -1307,10 +1283,14 @@ impl MappedSharedWalCoordination {
         // clearing: another live process may hold a slot. Blindly clearing
         // would cause that process to panic with "reader slot released by
         // non-owner" and corrupt the shared WAL state.
+        let local = self.local_lock_state.lock();
+        let process_local = self.process_local_ownership.lock();
         for slot_index in 0..header.reader_slot_count {
+            if local.reader_locks[slot_index as usize] > 0 {
+                continue;
+            }
             if !self.uses_linux_ofd_locking()
-                && self
-                    .with_process_local_ownership(|entry| entry.reader_owner(slot_index).is_some())
+                && process_local.readers[slot_index as usize].owner().is_some()
             {
                 continue;
             }
@@ -1649,7 +1629,9 @@ impl MappedSharedWalCoordination {
     /// Try to reclaim a reader slot whose lock byte is no longer held.
     /// Returns true if the slot was successfully reclaimed.
     fn try_reclaim_dead_reader_owner(&self, slot_index: u32, owner: SharedOwnerRecord) -> bool {
-        if self.with_process_local_ownership(|entry| entry.reader_owner(slot_index).is_some()) {
+        if self.with_process_local_ownership(|entry| {
+            entry.readers[slot_index as usize].owner().is_some()
+        }) {
             return false;
         }
         if !self.uses_linux_ofd_locking() {
@@ -1728,11 +1710,11 @@ impl MappedSharedWalCoordination {
                 return false;
             }
         } else {
-            if !self.with_process_local_ownership(|entry| entry.try_acquire_writer(owner)) {
+            if !self.with_process_local_ownership(|entry| entry.writer.try_acquire(owner)) {
                 return false;
             }
             if !self.try_acquire_supplemental_byte_lock(WRITER_LOCK_OFFSET) {
-                self.with_process_local_ownership(|entry| entry.release_writer(owner));
+                self.with_process_local_ownership(|entry| entry.writer.release(owner));
                 return false;
             }
             self.header()
@@ -1773,7 +1755,7 @@ impl MappedSharedWalCoordination {
             self.header()
                 .writer_owner
                 .store(UNOWNED_LOCK, Ordering::Release);
-            self.with_process_local_ownership(|entry| entry.release_writer(owner));
+            self.with_process_local_ownership(|entry| entry.writer.release(owner));
         }
         local.writer_lock_held = false;
     }
@@ -1814,7 +1796,7 @@ impl MappedSharedWalCoordination {
                 || self.byte_lock_is_held(CHECKPOINT_LOCK_OFFSET, checkpoint_held);
         }
         if self.with_process_local_ownership(|entry| {
-            entry.writer_active() || entry.checkpoint_active()
+            entry.writer.owner().is_some() || entry.checkpoint.owner().is_some()
         }) {
             return true;
         }
@@ -1828,7 +1810,7 @@ impl MappedSharedWalCoordination {
         if self.uses_linux_ofd_locking() {
             return self.byte_lock_is_held(CHECKPOINT_LOCK_OFFSET, checkpoint_held);
         }
-        if self.with_process_local_ownership(|entry| entry.checkpoint_active()) {
+        if self.with_process_local_ownership(|entry| entry.checkpoint.owner().is_some()) {
             return true;
         }
         self.byte_lock_is_held(CHECKPOINT_LOCK_OFFSET, false)
@@ -1855,11 +1837,11 @@ impl MappedSharedWalCoordination {
                 return false;
             }
         } else {
-            if !self.with_process_local_ownership(|entry| entry.try_acquire_checkpoint(owner)) {
+            if !self.with_process_local_ownership(|entry| entry.checkpoint.try_acquire(owner)) {
                 return false;
             }
             if !self.try_acquire_supplemental_byte_lock(CHECKPOINT_LOCK_OFFSET) {
-                self.with_process_local_ownership(|entry| entry.release_checkpoint(owner));
+                self.with_process_local_ownership(|entry| entry.checkpoint.release(owner));
                 return false;
             }
             self.header()
@@ -1903,7 +1885,7 @@ impl MappedSharedWalCoordination {
             self.header()
                 .checkpoint_owner
                 .store(UNOWNED_LOCK, Ordering::Release);
-            self.with_process_local_ownership(|entry| entry.release_checkpoint(owner));
+            self.with_process_local_ownership(|entry| entry.checkpoint.release(owner));
         }
         local.checkpoint_lock_held = false;
     }
@@ -1919,14 +1901,12 @@ impl MappedSharedWalCoordination {
     /// actually blocks checkpoints; shared owner metadata can be stale.
     fn try_reclaim_stale_reader_slot(&self, slot_index: u32) -> bool {
         if self.uses_linux_ofd_locking() {
-            let should_probe = self.with_local_lock_state(|entry| {
-                turso_assert!(
-                    (slot_index as usize) < entry.reader_locks.len(),
-                    "reader slot registry index out of range"
-                );
-                entry.reader_locks[slot_index as usize] == 0
-            });
-            if !should_probe {
+            let local = self.local_lock_state.lock();
+            turso_assert!(
+                (slot_index as usize) < local.reader_locks.len(),
+                "reader slot registry index out of range"
+            );
+            if local.reader_locks[slot_index as usize] > 0 {
                 return false;
             }
             let offset = Self::process_lock_offset_for_reader(slot_index);
@@ -1991,7 +1971,7 @@ impl MappedSharedWalCoordination {
                     continue;
                 }
                 if !self.uses_linux_ofd_locking()
-                    && process_local.reader_owner(slot_index).is_some()
+                    && process_local.readers[slot_index as usize].owner().is_some()
                 {
                     continue;
                 }
@@ -2036,13 +2016,13 @@ impl MappedSharedWalCoordination {
                                     }
                                 }
                             } else {
-                                if !process_local.try_register_reader(slot_index, owner) {
+                                if !process_local.readers[slot_index as usize].try_acquire(owner) {
                                     word.fetch_or(mask, Ordering::Release);
                                     break;
                                 }
                                 let offset = Self::process_lock_offset_for_reader(slot_index);
                                 if !self.try_acquire_supplemental_byte_lock(offset) {
-                                    process_local.unregister_reader(slot_index, owner);
+                                    process_local.readers[slot_index as usize].release(owner);
                                     word.fetch_or(mask, Ordering::Release);
                                     break;
                                 }
@@ -2156,34 +2136,31 @@ impl MappedSharedWalCoordination {
             "reader slot released by non-owner",
             { "slot_index": slot.slot_index, "expected_owner": slot.owner.raw(), "current_owner": current_owner, "local_reader_count": local.reader_locks[slot.slot_index as usize] }
         );
-        if self.uses_linux_ofd_locking() {
-            self.file
-                .shared_wal_unlock_byte(
-                    Self::process_lock_offset_for_reader(slot.slot_index),
-                    self.lock_kind(),
-                )
-                .expect("failed to release shared WAL reader slot lock");
-        } else {
-            self.with_process_local_ownership(|entry| {
-                entry.unregister_reader(slot.slot_index, slot.owner)
-            });
-            self.release_supplemental_byte_lock(Self::process_lock_offset_for_reader(
-                slot.slot_index,
-            ));
-            Self::release_shared_owner_slot(
-                &self.reader_owners()[slot.slot_index as usize],
-                slot.owner,
-            );
-        }
         local.reader_locks[slot.slot_index as usize] -= 1;
         self.reader_frames()[slot.slot_index as usize]
             .store(UNUSED_READER_FRAME, Ordering::Release);
         if self.uses_linux_ofd_locking() {
             self.reader_owners()[slot.slot_index as usize].store(UNOWNED_LOCK, Ordering::Release);
+        } else {
+            Self::release_shared_owner_slot(
+                &self.reader_owners()[slot.slot_index as usize],
+                slot.owner,
+            );
+            self.with_process_local_ownership(|entry| {
+                entry.readers[slot.slot_index as usize].release(slot.owner)
+            });
         }
         let word_idx = (slot.slot_index >> 6) as usize;
         let bit = slot.slot_index & 63;
         self.reader_bitmap_words()[word_idx].fetch_or(1u64 << bit, Ordering::Release);
+        // Unlock last. Once the lock byte is free, another process may reclaim
+        // the slot and register its own reader in it.
+        self.file
+            .shared_wal_unlock_byte(
+                Self::process_lock_offset_for_reader(slot.slot_index),
+                self.lock_kind(),
+            )
+            .expect("failed to release shared WAL reader slot lock");
     }
 
     /// Drop one snapshot-scoped reader reference, releasing the slot on the final ref.
@@ -2247,9 +2224,8 @@ impl MappedSharedWalCoordination {
                     if frame == UNUSED_READER_FRAME {
                         return None;
                     }
-                    let local_owner = self.with_process_local_ownership(|entry| {
-                        entry.reader_owner(slot_index as u32)
-                    });
+                    let local_owner = self
+                        .with_process_local_ownership(|entry| entry.readers[slot_index].owner());
                     if local_owner.is_some() {
                         return Some(frame);
                     }
@@ -2260,13 +2236,12 @@ impl MappedSharedWalCoordination {
                     let _ = self.try_reclaim_dead_reader_owner(slot_index as u32, owner);
                     return None;
                 }
+                let local = self.local_lock_state.lock();
                 let frame = frame.load(Ordering::Acquire);
                 if frame == UNUSED_READER_FRAME {
                     return None;
                 }
-                let local_lock_held =
-                    self.with_local_lock_state(|entry| entry.reader_locks[slot_index] > 0);
-                if local_lock_held {
+                if local.reader_locks[slot_index] > 0 {
                     return Some(frame);
                 }
                 let offset = Self::process_lock_offset_for_reader(slot_index as u32);
@@ -2381,6 +2356,18 @@ impl MappedSharedWalCoordination {
     /// clear the entire index) and by `install_snapshot` to trim stale
     /// entries from a previous WAL generation.
     pub(crate) fn rollback_frames(&self, max_frame: u64) {
+        self.rollback_frames_inner(max_frame, |_| {});
+    }
+
+    /// `after_hash_slot_write` runs after every hash slot store of the
+    /// mid-block trim, so tests can observe the table between stores. It gets
+    /// the trimmed block because `find_frame` would take the mapping lock the
+    /// trim already holds.
+    fn rollback_frames_inner(
+        &self,
+        max_frame: u64,
+        mut after_hash_slot_write: impl FnMut(&FrameIndexBlockMapping),
+    ) {
         let _publish_guard = self.frame_index_publish_lock.lock();
         let header = self.header();
         let len = header
@@ -2412,9 +2399,10 @@ impl MappedSharedWalCoordination {
         let retained_entries = new_len % FRAME_INDEX_BLOCK_CAPACITY;
         if retained_entries != 0 {
             let retained_block = (new_len - 1) / FRAME_INDEX_BLOCK_CAPACITY;
-            Self::rebuild_frame_index_block_hash(
+            Self::trim_frame_index_block_hash(
                 &mappings[retained_block as usize],
                 retained_entries,
+                &mut after_hash_slot_write,
             );
         }
     }
@@ -2436,33 +2424,51 @@ impl MappedSharedWalCoordination {
         max_frame: u64,
         frame_watermark: Option<u64>,
     ) -> Option<u64> {
+        self.try_find_frame(page_id, min_frame, max_frame, frame_watermark)
+            .expect("shared WAL lookup failed")
+    }
+
+    pub(crate) fn try_find_frame(
+        &self,
+        page_id: u64,
+        min_frame: u64,
+        max_frame: u64,
+        frame_watermark: Option<u64>,
+    ) -> Result<Option<u64>> {
         let upper_frame = frame_watermark.unwrap_or(max_frame);
         if upper_frame < min_frame {
-            return None;
+            return Ok(None);
         }
-        let range = frame_watermark
-            .map(|watermark| 0..=watermark)
-            .unwrap_or(min_frame..=max_frame);
+        let lower_frame = if frame_watermark.is_some() {
+            0
+        } else {
+            min_frame
+        };
+        let range = lower_frame..=upper_frame;
         let header = self.header();
         let len = header
             .frame_index_len
             .load(Ordering::Acquire)
             .min(header.frame_index_capacity);
         if len == 0 {
-            return None;
+            return Ok(None);
         }
         let required_blocks = len.div_ceil(FRAME_INDEX_BLOCK_CAPACITY);
-        self.ensure_mapped_frame_index_blocks(required_blocks)
-            .expect("shared WAL frame index block missing");
+        self.ensure_mapped_frame_index_blocks(required_blocks)?;
         let mappings = self.frame_index_blocks.read();
-        let visible_slots = Self::visible_frame_index_slots(&mappings, len, upper_frame);
-        if visible_slots == 0 {
-            return None;
+        let slots = Self::frame_index_slot_range(&mappings, len, lower_frame, upper_frame);
+        if slots.is_empty() {
+            return Ok(None);
         }
-        let last_block = (visible_slots - 1) / FRAME_INDEX_BLOCK_CAPACITY;
-        for block_index in (0..=last_block).rev() {
+        let first_block = slots.start / FRAME_INDEX_BLOCK_CAPACITY;
+        let last_block = (slots.end - 1) / FRAME_INDEX_BLOCK_CAPACITY;
+        for block_index in (first_block..=last_block).rev() {
+            #[cfg(any(test, feature = "test_helper"))]
+            self.frame_index_blocks_scanned
+                .fetch_add(1, Ordering::Relaxed);
             let block_start_slot = block_index * FRAME_INDEX_BLOCK_CAPACITY;
-            let visible_entries = visible_slots
+            let visible_entries = slots
+                .end
                 .saturating_sub(block_start_slot)
                 .min(FRAME_INDEX_BLOCK_CAPACITY);
             if let Some(local_entry) =
@@ -2471,11 +2477,11 @@ impl MappedSharedWalCoordination {
                 let slot = block_start_slot + local_entry;
                 let frame_id = Self::frame_index_entry(&mappings, slot).frame_id;
                 if range.contains(&frame_id) {
-                    return Some(frame_id);
+                    return Ok(Some(frame_id));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Return the latest (page_id, frame_id) for every distinct page that has
@@ -2485,28 +2491,41 @@ impl MappedSharedWalCoordination {
     /// WAL to the DB file. For each page, only the highest-numbered frame is
     /// returned (that frame contains the most recent version of the page).
     pub(crate) fn iter_latest_frames(&self, min_frame: u64, max_frame: u64) -> Vec<(u64, u64)> {
+        self.try_iter_latest_frames(min_frame, max_frame)
+            .expect("shared WAL enumeration failed")
+    }
+
+    pub(crate) fn try_iter_latest_frames(
+        &self,
+        min_frame: u64,
+        max_frame: u64,
+    ) -> Result<Vec<(u64, u64)>> {
         let header = self.header();
         let len = header
             .frame_index_len
             .load(Ordering::Acquire)
             .min(header.frame_index_capacity);
         if len == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let required_blocks = len.div_ceil(FRAME_INDEX_BLOCK_CAPACITY);
-        self.ensure_mapped_frame_index_blocks(required_blocks)
-            .expect("shared WAL frame index block missing");
+        self.ensure_mapped_frame_index_blocks(required_blocks)?;
         let mappings = self.frame_index_blocks.read();
-        let visible_slots = Self::visible_frame_index_slots(&mappings, len, max_frame);
-        if visible_slots == 0 {
-            return Vec::new();
+        let slots = Self::frame_index_slot_range(&mappings, len, min_frame, max_frame);
+        if slots.is_empty() {
+            return Ok(Vec::new());
         }
         let mut seen_pages = std::collections::BTreeSet::new();
         let mut entries = Vec::new();
-        let last_block = (visible_slots - 1) / FRAME_INDEX_BLOCK_CAPACITY;
-        for block_index in (0..=last_block).rev() {
+        let first_block = slots.start / FRAME_INDEX_BLOCK_CAPACITY;
+        let last_block = (slots.end - 1) / FRAME_INDEX_BLOCK_CAPACITY;
+        for block_index in (first_block..=last_block).rev() {
+            #[cfg(any(test, feature = "test_helper"))]
+            self.frame_index_blocks_scanned
+                .fetch_add(1, Ordering::Relaxed);
             let block_start_slot = block_index * FRAME_INDEX_BLOCK_CAPACITY;
-            let visible_entries = visible_slots
+            let visible_entries = slots
+                .end
                 .saturating_sub(block_start_slot)
                 .min(FRAME_INDEX_BLOCK_CAPACITY);
             let latest_in_block =
@@ -2523,7 +2542,16 @@ impl MappedSharedWalCoordination {
             }
         }
         entries.sort_unstable_by_key(|&(page_id, _)| page_id);
-        entries
+        Ok(entries)
+    }
+
+    pub(crate) fn has_visible_frame(&self, max_frame: u64) -> Result<bool> {
+        if max_frame == 0 || self.header().frame_index_len.load(Ordering::Acquire) == 0 {
+            return Ok(false);
+        }
+        self.ensure_mapped_frame_index_blocks(1)?;
+        let mappings = self.frame_index_blocks.read();
+        Ok(Self::frame_index_entry(&mappings, 0).frame_id <= max_frame)
     }
 
     fn base_mapped_len(reader_slot_count: u32) -> usize {
@@ -2725,15 +2753,29 @@ impl MappedSharedWalCoordination {
         panic!("shared WAL frame index block hash table is full");
     }
 
-    fn rebuild_frame_index_block_hash(mapping: &FrameIndexBlockMapping, visible_entries: u32) {
+    /// Drop hash slots whose entry index is `>= visible_entries`, never
+    /// touching a slot that points at a retained entry (sqlite walCleanupHash),
+    /// so concurrent lock-free readers always find every retained entry.
+    fn trim_frame_index_block_hash(
+        mapping: &FrameIndexBlockMapping,
+        visible_entries: u32,
+        after_slot_write: &mut impl FnMut(&FrameIndexBlockMapping),
+    ) {
         turso_assert!(
             visible_entries <= FRAME_INDEX_BLOCK_CAPACITY,
             "visible block entries out of range"
         );
-        Self::clear_frame_index_block_hash(mapping);
-        for local_index in 0..visible_entries {
-            let entry = unsafe { *mapping.entries_ptr.as_ptr().add(local_index as usize) };
-            Self::insert_frame_index_block_hash(mapping, local_index, entry.page_id);
+        let hash_ptr = Self::frame_index_block_hash_ptr(mapping);
+        for slot in 0..FRAME_INDEX_BLOCK_HASH_SLOTS as usize {
+            // SAFETY: slot is within the block's mapped hash table; u16 and
+            // AtomicU16 have the same layout.
+            let cell = unsafe { &*(hash_ptr.add(slot) as *const std::sync::atomic::AtomicU16) };
+            // Slots hold entry index + 1, so index >= visible_entries means
+            // value > visible_entries.
+            if cell.load(Ordering::Relaxed) as u32 > visible_entries {
+                cell.store(0, Ordering::Release);
+                after_slot_write(mapping);
+            }
         }
     }
 
@@ -2754,16 +2796,16 @@ impl MappedSharedWalCoordination {
         let mut slot = Self::hash_page_id(page_id);
         let mut latest = None;
         for _ in 0..FRAME_INDEX_BLOCK_HASH_SLOTS {
+            #[cfg(test)]
+            FRAME_BLOCK_PROBE_STEPS.with(|steps| steps.set(steps.get() + 1));
             let local_plus_one = hash[slot];
             if local_plus_one == 0 {
                 break;
             }
             let local_index = local_plus_one as u32 - 1;
             if local_index >= visible_entries {
-                // In a linear-probing hash table, an entry beyond visible_entries
-                // does not terminate the probe chain — valid entries may follow.
-                // (A writer may have built the hash with more entries than this
-                // reader's snapshot makes visible.)
+                // Not visible to this reader, but the probe chain goes on.
+                slot = (slot + 1) % FRAME_INDEX_BLOCK_HASH_SLOTS as usize;
                 continue;
             }
             let entry = unsafe { *mapping.entries_ptr.as_ptr().add(local_index as usize) };
@@ -2801,6 +2843,22 @@ impl MappedSharedWalCoordination {
                 .or_insert(local_index);
         }
         latest_entries
+    }
+
+    fn frame_index_slot_range(
+        mappings: &[FrameIndexBlockMapping],
+        len: u32,
+        min_frame: u64,
+        max_frame: u64,
+    ) -> std::ops::Range<u32> {
+        let end = Self::visible_frame_index_slots(mappings, len, max_frame);
+        let start = match min_frame.checked_sub(1) {
+            Some(frame_before_min) => {
+                Self::visible_frame_index_slots(mappings, len, frame_before_min)
+            }
+            None => 0,
+        };
+        start.min(end)..end
     }
 
     /// Binary-search the frame index to find how many entries have
@@ -2963,6 +3021,98 @@ impl MappedSharedWalCoordination {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct MappingFailureFile {
+        inner: Arc<dyn File>,
+    }
+
+    impl File for MappingFailureFile {
+        fn lock_file(&self, exclusive: bool) -> Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+        fn unlock_file(&self) -> Result<()> {
+            self.inner.unlock_file()
+        }
+        fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+            self.inner.pread(pos, c)
+        }
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<crate::Buffer>,
+            c: Completion,
+        ) -> Result<Completion> {
+            self.inner.pwrite(pos, buffer, c)
+        }
+        fn sync(&self, c: Completion, mode: FileSyncType) -> Result<Completion> {
+            self.inner.sync(c, mode)
+        }
+        fn size(&self) -> Result<u64> {
+            self.inner.size()
+        }
+        fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+            self.inner.truncate(len, c)
+        }
+        fn shared_wal_unlock_byte(&self, offset: u64, kind: SharedWalLockKind) -> Result<()> {
+            self.inner.shared_wal_unlock_byte(offset, kind)
+        }
+        fn shared_wal_set_len(&self, len: u64) -> Result<()> {
+            self.inner.shared_wal_set_len(len)
+        }
+        fn shared_wal_map(
+            &self,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<Box<dyn SharedWalMappedRegion>> {
+            Err(LimboError::DatabaseFull)
+        }
+    }
+
+    #[test]
+    fn deferred_mapping_failures_return_errors() {
+        let dir = tempfile::tempdir().expect("create directory");
+        let path = dir.path().join("mapping-failure.tshm");
+        {
+            let mapped = create_mapping(&path);
+            mapped.record_frame(7, 1);
+        }
+        let mut reopened = create_mapping(&path);
+        let original = reopened.file.clone();
+        reopened.file = Arc::new(MappingFailureFile {
+            inner: original.clone(),
+        });
+        assert!(reopened.has_visible_frame(1).is_err());
+        assert!(reopened.try_find_frame(7, 0, 1, None).is_err());
+        assert!(reopened.try_iter_latest_frames(0, 1).is_err());
+        reopened.file = original;
+        assert!(reopened
+            .has_visible_frame(1)
+            .expect("retry visibility lookup"));
+        assert_eq!(
+            reopened
+                .try_find_frame(7, 0, 1, None)
+                .expect("retry frame lookup"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn reopening_defers_frame_index_mappings() {
+        let dir = tempfile::tempdir().expect("create directory");
+        let path = dir.path().join("lazy.tshm");
+        {
+            let mapped = create_mapping(&path);
+            mapped.record_frame(7, 1);
+            assert!(mapped.try_grow_frame_index_blocks(4));
+        }
+        let reopened = create_mapping(&path);
+        assert_eq!(reopened.frame_index_blocks.read().len(), 0);
+        assert!(!reopened.has_visible_frame(0).expect("check empty snapshot"));
+        assert_eq!(reopened.frame_index_blocks.read().len(), 0);
+        assert!(reopened.has_visible_frame(1).expect("check visible frame"));
+        assert_eq!(reopened.frame_index_blocks.read().len(), 1);
+        assert_eq!(reopened.find_frame(7, 0, 1, None), Some(1));
+    }
+
     #[cfg(not(all(target_os = "windows", feature = "experimental_win_iocp")))]
     use crate::io::PlatformIO;
     use crate::io::IO;
@@ -3094,20 +3244,20 @@ mod tests {
         let owner_b = SharedOwnerRecord::new(11, 2);
         let mut state = ProcessLocalOwnershipState::new(64);
 
-        assert!(state.try_acquire_writer(owner_a));
-        assert!(!state.try_acquire_writer(owner_b));
-        state.release_writer(owner_a);
-        assert!(state.try_acquire_writer(owner_b));
-        state.release_writer(owner_b);
+        assert!(state.writer.try_acquire(owner_a));
+        assert!(!state.writer.try_acquire(owner_b));
+        state.writer.release(owner_a);
+        assert!(state.writer.try_acquire(owner_b));
+        state.writer.release(owner_b);
 
-        assert!(state.try_acquire_checkpoint(owner_a));
-        assert!(!state.try_acquire_checkpoint(owner_b));
-        state.release_checkpoint(owner_a);
-        assert!(state.try_register_reader(7, owner_a));
-        assert!(!state.try_register_reader(7, owner_b));
-        assert_eq!(state.reader_owner(7), Some(owner_a));
-        state.unregister_reader(7, owner_a);
-        assert_eq!(state.reader_owner(7), None);
+        assert!(state.checkpoint.try_acquire(owner_a));
+        assert!(!state.checkpoint.try_acquire(owner_b));
+        state.checkpoint.release(owner_a);
+        assert!(state.readers[7].try_acquire(owner_a));
+        assert!(!state.readers[7].try_acquire(owner_b));
+        assert_eq!(state.readers[7].owner(), Some(owner_a));
+        state.readers[7].release(owner_a);
+        assert_eq!(state.readers[7].owner(), None);
     }
 
     #[test]
@@ -3317,6 +3467,48 @@ mod tests {
         assert_eq!(mapped_a.min_active_reader_frame(), None);
         assert_eq!(mapped_a.find_frame(7, 0, 4, None), Some(2));
         assert_eq!(mapped_a.find_frame(9, 0, 4, None), Some(4));
+    }
+
+    #[test]
+    fn mapped_shared_wal_coordination_repair_preserves_reader_slots_held_by_sibling_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordination.tshm");
+        let mapped = create_mapping(&path);
+
+        let reader = mapped.register_reader(mapped.owner_record(), 4).unwrap();
+
+        mapped.repair_transient_state_for_exclusive_open();
+
+        assert_eq!(mapped.reader_owner(reader.slot_index), Some(reader.owner));
+        assert_eq!(mapped.min_active_reader_frame(), Some(4));
+
+        mapped.unregister_reader(reader);
+        assert_eq!(mapped.reader_owner(reader.slot_index), None);
+        assert_eq!(mapped.min_active_reader_frame(), None);
+    }
+
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    #[test]
+    fn reader_registered_during_repair_keeps_its_slot() {
+        reader_registered_during_probe_keeps_its_slot(|mapped| {
+            mapped.repair_transient_state_for_exclusive_open();
+        });
+    }
+
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    #[test]
+    fn reader_registered_during_stale_slot_reclamation_keeps_its_slot() {
+        reader_registered_during_probe_keeps_its_slot(|mapped| {
+            mapped.try_reclaim_stale_reader_slot(0);
+        });
+    }
+
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    #[test]
+    fn reader_registered_during_frame_scan_keeps_its_slot() {
+        reader_registered_during_probe_keeps_its_slot(|mapped| {
+            mapped.min_active_reader_frame();
+        });
     }
 
     #[test]
@@ -4000,6 +4192,130 @@ mod tests {
     }
 
     #[test]
+    fn frame_index_lookups_start_at_the_slot_of_min_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let mapped = create_mapping(&dir.path().join("slot-range.tshm"));
+        let capacity = FRAME_INDEX_BLOCK_CAPACITY;
+        let len = 3 * capacity + 10;
+        for slot in 0..len as u64 {
+            mapped.record_frame(slot % 97, 2 * slot + 1);
+        }
+        let last_frame = 2 * (len as u64 - 1) + 1;
+        let mappings = mapped.frame_index_blocks.read();
+        let slot_range = |min_frame, max_frame| {
+            MappedSharedWalCoordination::frame_index_slot_range(
+                &mappings, len, min_frame, max_frame,
+            )
+        };
+
+        assert_eq!(slot_range(0, last_frame), 0..len);
+        assert_eq!(slot_range(1, last_frame), 0..len);
+        assert_eq!(slot_range(2, last_frame), 1..len);
+        let frame_in_last_block = 2 * (3 * capacity as u64 + 4) + 1;
+        assert_eq!(
+            slot_range(frame_in_last_block, last_frame),
+            3 * capacity + 4..len
+        );
+        assert_eq!(
+            slot_range(frame_in_last_block + 1, last_frame),
+            3 * capacity + 5..len
+        );
+        assert_eq!(slot_range(5, 6), 2..3);
+        assert!(slot_range(last_frame + 1, last_frame).is_empty());
+        assert!(slot_range(last_frame, 1).is_empty());
+        assert!(slot_range(4, 4).is_empty());
+    }
+
+    #[test]
+    fn frame_index_lookups_scan_only_blocks_with_frames_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mapped = create_mapping(&dir.path().join("blocks-scanned.tshm"));
+        let block = FRAME_INDEX_BLOCK_CAPACITY as u64;
+        let last_frame = 4 * block;
+        for frame_id in 1..=last_frame {
+            mapped.record_frame(frame_id % 97, frame_id);
+        }
+        let first_frame_of_last_block = 3 * block + 1;
+        let page_not_in_wal = 1000;
+        mapped.take_frame_index_blocks_scanned_for_tests();
+
+        mapped.iter_latest_frames(first_frame_of_last_block, last_frame);
+        assert_eq!(mapped.take_frame_index_blocks_scanned_for_tests(), 1);
+        mapped.find_frame(page_not_in_wal, first_frame_of_last_block, last_frame, None);
+        assert_eq!(mapped.take_frame_index_blocks_scanned_for_tests(), 1);
+        mapped.iter_latest_frames(last_frame + 1, last_frame);
+        assert_eq!(mapped.take_frame_index_blocks_scanned_for_tests(), 0);
+        mapped.iter_latest_frames(1, last_frame);
+        assert_eq!(mapped.take_frame_index_blocks_scanned_for_tests(), 4);
+        mapped.find_frame(page_not_in_wal, 1, last_frame, None);
+        assert_eq!(mapped.take_frame_index_blocks_scanned_for_tests(), 4);
+    }
+
+    #[test]
+    fn frame_index_lookups_with_min_frame_match_a_full_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mapped = create_mapping(&dir.path().join("full-scan.tshm"));
+        let frame_count = 3 * FRAME_INDEX_BLOCK_CAPACITY as u64 + 123;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut frames = Vec::new();
+        for frame_id in 1..=frame_count {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let page_id = if frame_id % 5 == 0 { 1 } else { seed % 600 };
+            mapped.record_frame(page_id, frame_id);
+            frames.push((page_id, frame_id));
+        }
+        let latest_frames = |min_frame: u64, max_frame: u64| {
+            let mut latest = std::collections::BTreeMap::new();
+            for &(page_id, frame_id) in &frames {
+                if frame_id <= max_frame {
+                    latest.insert(page_id, frame_id);
+                }
+            }
+            latest
+                .into_iter()
+                .filter(|&(_, frame_id)| frame_id >= min_frame)
+                .collect::<Vec<_>>()
+        };
+        let block = FRAME_INDEX_BLOCK_CAPACITY as u64;
+        let bounds = [
+            0,
+            1,
+            2,
+            block - 1,
+            block,
+            block + 1,
+            2 * block,
+            2 * block + 77,
+            3 * block,
+            frame_count - 1,
+            frame_count,
+        ];
+        for &min_frame in &bounds {
+            for &max_frame in &bounds {
+                let expected = latest_frames(min_frame, max_frame);
+                assert_eq!(
+                    mapped.iter_latest_frames(min_frame, max_frame),
+                    expected,
+                    "min_frame={min_frame} max_frame={max_frame}"
+                );
+                for page_id in [1, 2, 300, 599, 600] {
+                    let expected_frame = expected
+                        .iter()
+                        .find(|&&(page, _)| page == page_id)
+                        .map(|&(_, frame_id)| frame_id);
+                    assert_eq!(
+                        mapped.find_frame(page_id, min_frame, max_frame, None),
+                        expected_frame,
+                        "page_id={page_id} min_frame={min_frame} max_frame={max_frame}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mapped_shared_wal_coordination_marks_overflow_once_reserved_space_is_full() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("coordination.tshm");
@@ -4105,6 +4421,63 @@ mod tests {
     }
 
     #[test]
+    fn find_frame_does_not_spin_on_an_entry_its_reader_cannot_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordination.tshm");
+        let mapped = create_mapping(&path);
+        let colliding = colliding_page_ids(3);
+
+        mapped.record_frame(colliding[0], 2);
+        mapped.record_frame(colliding[1], 4);
+        mapped.record_frame(colliding[0], 6);
+        mapped.record_frame(colliding[2], 8);
+        mapped.record_frame(colliding[1], 10);
+
+        FRAME_BLOCK_PROBE_STEPS.with(|steps| steps.set(0));
+        let found = mapped.find_frame(colliding[1], 0, 10, Some(9));
+        let probe_steps = FRAME_BLOCK_PROBE_STEPS.with(|steps| steps.get());
+
+        assert_eq!(found, Some(4));
+        // 5 entries in the chain plus the empty slot that ends it.
+        assert!(probe_steps <= 6, "probed {probe_steps} slots");
+    }
+
+    #[test]
+    fn mid_block_rollback_never_hides_a_retained_frame_from_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordination.tshm");
+        let mapped = create_mapping(&path);
+        let colliding = colliding_page_ids(3);
+        let (a, b, c) = (colliding[0], colliding[1], colliding[2]);
+
+        mapped.record_frame(a, 1);
+        mapped.record_frame(b, 2);
+        mapped.record_frame(a, 3);
+        mapped.record_frame(c, 4);
+        mapped.record_frame(b, 5);
+        mapped.record_frame(c, 6);
+
+        let mut slots_cleared = 0;
+        mapped.rollback_frames_inner(3, |block| {
+            slots_cleared += 1;
+            // local entry index = frame - 1 in the first block
+            assert_eq!(
+                MappedSharedWalCoordination::find_frame_in_block(block, a, 3),
+                Some(2)
+            );
+            assert_eq!(
+                MappedSharedWalCoordination::find_frame_in_block(block, b, 3),
+                Some(1)
+            );
+        });
+
+        assert_eq!(slots_cleared, 3, "exactly the dead entries are unhooked");
+        assert_eq!(mapped.find_frame(c, 0, 6, None), None);
+        assert_eq!(mapped.find_frame(a, 0, 3, None), Some(3));
+        assert_eq!(mapped.find_frame(b, 0, 3, None), Some(2));
+    }
+
+    #[test]
     fn mapped_shared_wal_coordination_reuses_block_hash_slots_after_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("coordination.tshm");
@@ -4197,5 +4570,184 @@ mod tests {
             mapped.find_frame(7, 0, boundary + 3, None),
             Some(boundary + 3)
         );
+    }
+
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    fn reader_registered_during_probe_keeps_its_slot(
+        probe: impl FnOnce(&MappedSharedWalCoordination),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordination.tshm");
+        let mut mapped = create_mapping(&path);
+        assert!(mapped.uses_linux_ofd_locking());
+        mapped.reader_bitmap_words()[0].fetch_and(!1u64, Ordering::Release);
+        mapped.reader_frames()[0].store(17, Ordering::Release);
+        mapped.reader_owners()[0].store(mapped.owner_record().raw(), Ordering::Release);
+
+        let mapping = Arc::new(std::sync::OnceLock::<
+            std::sync::Weak<MappedSharedWalCoordination>,
+        >::new());
+        let registered = Arc::new(Mutex::new(None));
+        let file = mapped.file.clone();
+        mapped.file = Arc::new(ReaderRegistrationDuringProbeFile {
+            file,
+            before_probe: Mutex::new(Some(Box::new({
+                let mapping = mapping.clone();
+                let registered = registered.clone();
+                move || {
+                    let mapped = mapping.get().unwrap().upgrade().unwrap();
+                    let Some(local) = mapped.local_lock_state.try_lock() else {
+                        return;
+                    };
+                    drop(local);
+                    assert!(mapped.try_reclaim_stale_reader_slot(0));
+                    *registered.lock() =
+                        Some(mapped.register_reader(mapped.owner_record(), 23).unwrap());
+                }
+            }))),
+            after_unlock: Mutex::new(None),
+        });
+        let mapped = Arc::new(mapped);
+        mapping.set(Arc::downgrade(&mapped)).unwrap();
+
+        probe(&mapped);
+
+        let reader = registered
+            .lock()
+            .take()
+            .unwrap_or_else(|| mapped.register_reader(mapped.owner_record(), 23).unwrap());
+        assert_eq!(reader.slot_index, 0);
+        assert_eq!(mapped.reader_owner(reader.slot_index), Some(reader.owner));
+        assert_eq!(mapped.min_active_reader_frame(), Some(23));
+        mapped.unregister_reader(reader);
+        assert_eq!(mapped.min_active_reader_frame(), None);
+    }
+
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    #[test]
+    fn reader_registered_after_unregister_unlocks_keeps_its_slot() {
+        reader_registered_after_release_unlocks_keeps_its_slot(|mapped, reader| {
+            mapped.unregister_reader(reader);
+        });
+    }
+
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    #[test]
+    fn reader_registered_after_drop_unlocks_keeps_its_slot() {
+        reader_registered_after_release_unlocks_keeps_its_slot(|mapped, _reader| {
+            drop(mapped);
+        });
+    }
+
+    /// Another process repairs and registers a reader right after `release`
+    /// unlocks the slot's lock byte. The slot must keep the new owner.
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    fn reader_registered_after_release_unlocks_keeps_its_slot(
+        release: impl FnOnce(MappedSharedWalCoordination, SharedReaderSlot),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordination.tshm");
+        let mut releasing = create_mapping(&path);
+        let other_process = Arc::new(create_mapping(&path));
+        assert!(releasing.uses_linux_ofd_locking());
+        let released = releasing
+            .register_reader(releasing.owner_record(), 17)
+            .unwrap();
+
+        let registered = Arc::new(Mutex::new(None));
+        let file = releasing.file.clone();
+        releasing.file = Arc::new(ReaderRegistrationDuringProbeFile {
+            file,
+            before_probe: Mutex::new(None),
+            after_unlock: Mutex::new(Some(Box::new({
+                let other_process = other_process.clone();
+                let registered = registered.clone();
+                move || {
+                    other_process.repair_transient_state_for_exclusive_open();
+                    *registered.lock() = Some(
+                        other_process
+                            .register_reader(other_process.owner_record(), 23)
+                            .unwrap(),
+                    );
+                }
+            }))),
+        });
+
+        release(releasing, released);
+
+        let reader = registered.lock().take().unwrap();
+        assert_eq!(reader.slot_index, released.slot_index);
+        assert_eq!(
+            other_process.reader_owner(reader.slot_index),
+            Some(reader.owner)
+        );
+        assert_eq!(other_process.min_active_reader_frame(), Some(23));
+        other_process.unregister_reader(reader);
+        assert_eq!(other_process.min_active_reader_frame(), None);
+    }
+
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    struct ReaderRegistrationDuringProbeFile {
+        file: Arc<dyn File>,
+        before_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_unlock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[cfg(all(target_os = "linux", not(shuttle)))]
+    impl File for ReaderRegistrationDuringProbeFile {
+        fn lock_file(&self, exclusive: bool) -> Result<()> {
+            self.file.lock_file(exclusive)
+        }
+
+        fn unlock_file(&self) -> Result<()> {
+            self.file.unlock_file()
+        }
+
+        fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+            self.file.pread(pos, c)
+        }
+
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<crate::Buffer>,
+            c: Completion,
+        ) -> Result<Completion> {
+            self.file.pwrite(pos, buffer, c)
+        }
+
+        fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
+            self.file.sync(c, sync_type)
+        }
+
+        fn size(&self) -> Result<u64> {
+            self.file.size()
+        }
+
+        fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+            self.file.truncate(len, c)
+        }
+
+        fn shared_wal_try_lock_byte(
+            &self,
+            offset: u64,
+            exclusive: bool,
+            kind: SharedWalLockKind,
+        ) -> Result<bool> {
+            let before_probe = self.before_probe.lock().take();
+            if let Some(before_probe) = before_probe {
+                before_probe();
+            }
+            self.file.shared_wal_try_lock_byte(offset, exclusive, kind)
+        }
+
+        fn shared_wal_unlock_byte(&self, offset: u64, kind: SharedWalLockKind) -> Result<()> {
+            self.file.shared_wal_unlock_byte(offset, kind)?;
+            let after_unlock = self.after_unlock.lock().take();
+            if let Some(after_unlock) = after_unlock {
+                after_unlock();
+            }
+            Ok(())
+        }
     }
 }

@@ -1,4 +1,5 @@
-import { statSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { rmSync, statSync } from "node:fs";
 import { test as baseTest, expect } from 'vitest'
 import { connect, Database, DatabaseRowMutation, DatabaseRowTransformResult, retryFetch } from './promise.js'
 import { TursoServer } from './turso-server.js'
@@ -14,11 +15,9 @@ const test = baseTest.extend<{ server: TursoServer }>({
 });
 
 function cleanup(path: string) {
-    unlinkSync(path);
-    unlinkSync(`${path}-wal`);
-    unlinkSync(`${path}-info`);
-    unlinkSync(`${path}-changes`);
-    try { unlinkSync(`${path}-wal-revert`) } catch (e) { }
+    for (const suffix of ['', '-wal', '-info', '-changes', '-wal-revert']) {
+        rmSync(`${path}${suffix}`, { force: true });
+    }
 }
 
 test.skipIf(process.env.LOCAL_SYNC_SERVER)('partial sync concurrency', async ({ server }) => {
@@ -35,24 +34,33 @@ test.skipIf(process.env.LOCAL_SYNC_SERVER)('partial sync concurrency', async ({ 
         await db.close();
     }
 
-    const dbs = [];
-    for (let i = 0; i < 16; i++) {
-        dbs.push(await connect({
-            path: 'partial-1.db',
-            url: server.dbUrl(),
-            longPollTimeoutMs: 100,
-            partialSyncExperimental: {
-                bootstrapStrategy: { kind: 'prefix', length: 128 * 1024 },
-                segmentSize: 128 * 1024,
-            },
-        }));
+    const path = `partial-1-${randomUUID()}.db`;
+    const dbs: Database[] = [];
+    try {
+        for (let i = 0; i < 16; i++) {
+            dbs.push(await connect({
+                path,
+                url: server.dbUrl(),
+                longPollTimeoutMs: 100,
+                partialSyncExperimental: {
+                    bootstrapStrategy: { kind: 'prefix', length: 128 * 1024 },
+                    segmentSize: 128 * 1024,
+                },
+            }));
+        }
+        const qs = [];
+        for (const db of dbs) {
+            qs.push((await db.prepare("SELECT COUNT(*) as cnt FROM partial")).all());
+        }
+        const values = await Promise.all(qs);
+        expect(values).toEqual(new Array(16).fill([{ cnt: 2000 }]))
+    } finally {
+        try {
+            await Promise.all(dbs.map(db => db.close()));
+        } finally {
+            cleanup(path);
+        }
     }
-    const qs = [];
-    for (const db of dbs) {
-        qs.push((await db.prepare("SELECT COUNT(*) as cnt FROM partial")).all());
-    }
-    const values = await Promise.all(qs);
-    expect(values).toEqual(new Array(16).fill([{ cnt: 2000 }]))
 })
 
 test.skipIf(process.env.LOCAL_SYNC_SERVER)('partial sync (prefix bootstrap strategy)', { timeout: 300_000 }, async ({ server }) => {
@@ -241,7 +249,7 @@ test.runIf(process.platform === 'linux')('partial sync (checkpoint with empty WA
         await db.close();
     }
 
-    const path = `partial-checkpoint-${(Math.random() * 10000) | 0}.db`;
+    const path = `partial-checkpoint-${randomUUID()}.db`;
     try {
         const db = await connect({
             path,
@@ -329,21 +337,20 @@ test('simple-db', async () => {
 })
 
 test('experimental features are propagated to the local database', async () => {
-    // Generated columns are gated behind the `generated_columns` experimental
+    // WITHOUT ROWID tables are gated behind the `without_rowid` experimental
     // feature. A synced database opened without the `experimental` option must
     // reject the DDL, proving the feature is off by default.
     const dbDefault = new Database({ path: ':memory:' });
     await dbDefault.connect();
-    await expect(async () => await dbDefault.exec("CREATE TABLE t(x INTEGER, y INTEGER AS (x * 2))"))
-        .rejects.toThrowError(/Generated columns require/);
+    await expect(async () => await dbDefault.exec("CREATE TABLE t(x INTEGER PRIMARY KEY, y) WITHOUT ROWID"))
+        .rejects.toThrowError(/WITHOUT ROWID tables are an experimental feature/);
 
     // The same statement succeeds once the feature is enabled, which only works
     // if `experimental` is threaded through the sync engine to the local engine.
-    const dbExperimental = new Database({ path: ':memory:', experimental: ['generated_columns'] });
+    const dbExperimental = new Database({ path: ':memory:', experimental: ['without_rowid'] });
     await dbExperimental.connect();
-    await dbExperimental.exec("CREATE TABLE t(x INTEGER, y INTEGER AS (x * 2))");
-    await dbExperimental.exec("INSERT INTO t(x) VALUES (1), (2), (3)");
-    expect(await (await dbExperimental.prepare("SELECT y FROM t ORDER BY x")).all()).toEqual([{ y: 2 }, { y: 4 }, { y: 6 }]);
+    await dbExperimental.exec("CREATE TABLE t(x INTEGER PRIMARY KEY, y) WITHOUT ROWID");
+    expect(await (await dbExperimental.prepare("SELECT name FROM sqlite_schema WHERE name = 't'")).all()).toEqual([{ name: 't' }]);
 })
 
 test('experimental features are propagated to the synced database', async ({ server }) => {
@@ -351,21 +358,26 @@ test('experimental features are propagated to the synced database', async ({ ser
     // feature must be threaded through SyncEngine -> the local engine that the
     // sync engine opens internally.
     const dbDefault = await connect({ path: ':memory:', url: server.dbUrl() });
-    await expect(async () => await dbDefault.exec("CREATE TABLE g(x INTEGER, y INTEGER AS (x * 2))"))
-        .rejects.toThrowError(/Generated columns require/);
+    await expect(async () => await dbDefault.exec("CREATE TABLE w(x INTEGER PRIMARY KEY, y) WITHOUT ROWID"))
+        .rejects.toThrowError(/WITHOUT ROWID tables are an experimental feature/);
     await dbDefault.close();
 
-    // With the feature enabled the gated DDL succeeds and the change pushes to
-    // the remote...
-    const writer = await connect({ path: ':memory:', url: server.dbUrl(), experimental: ['generated_columns'] });
+    const dbExperimental = await connect({ path: ':memory:', url: server.dbUrl(), experimental: ['without_rowid'] });
+    await dbExperimental.exec("CREATE TABLE w(x INTEGER PRIMARY KEY, y) WITHOUT ROWID");
+    expect(await (await dbExperimental.prepare("SELECT name FROM sqlite_schema WHERE name = 'w'")).all()).toEqual([{ name: 'w' }]);
+    await dbExperimental.close();
+})
+
+test('generated columns sync without an experimental option', async ({ server }) => {
+    const writer = await connect({ path: ':memory:', url: server.dbUrl() });
     await writer.exec("CREATE TABLE g(x INTEGER, y INTEGER AS (x * 2))");
     await writer.exec("INSERT INTO g(x) VALUES (1), (2), (3)");
     expect(await (await writer.prepare("SELECT y FROM g ORDER BY x")).all()).toEqual([{ y: 2 }, { y: 4 }, { y: 6 }]);
     await writer.push();
     await writer.close();
 
-    // ...and a fresh client bootstraps the generated-columns schema from the remote.
-    const reader = await connect({ path: ':memory:', url: server.dbUrl(), experimental: ['generated_columns'] });
+    // A fresh client bootstraps the generated-columns schema from the remote.
+    const reader = await connect({ path: ':memory:', url: server.dbUrl() });
     expect(await (await reader.prepare("SELECT y FROM g ORDER BY x")).all()).toEqual([{ y: 2 }, { y: 4 }, { y: 6 }]);
     await reader.close();
 })
@@ -666,7 +678,7 @@ test('persistence-push', async ({ server }) => {
         await db.push();
         await db.close();
     }
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${randomUUID()}.db`;
     try {
         {
             const db1 = await connect({ path: path, url: server.dbUrl() });
@@ -714,7 +726,7 @@ test('persistence-offline', async ({ server }) => {
         await db.push();
         await db.close();
     }
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${randomUUID()}.db`;
     try {
         {
             const db = await connect({ path: path, url: server.dbUrl() });
@@ -735,6 +747,28 @@ test('persistence-offline', async ({ server }) => {
     }
 })
 
+test('close releases the connection, so the next open of the same path can write', { timeout: 30_000 }, async ({ server }) => {
+    const path = `test-${randomUUID()}.db`;
+    try {
+        {
+            const db = await connect({ path: path, url: server.dbUrl() });
+            await db.exec("CREATE TABLE t(x)");
+            await db.exec("BEGIN");
+            await db.exec("INSERT INTO t VALUES (1)");
+            await db.close();
+        }
+        {
+            const db = await connect({ path: path, url: server.dbUrl() });
+            await db.exec("INSERT INTO t VALUES (2)");
+            const rows = await (await db.prepare("SELECT x FROM t")).all();
+            expect(rows).toEqual([{ x: 2 }]);
+            await db.close();
+        }
+    } finally {
+        cleanup(path);
+    }
+})
+
 test('persistence-pull-push', async ({ server }) => {
     {
         const db = await connect({ path: ':memory:', url: server.dbUrl() });
@@ -743,15 +777,17 @@ test('persistence-pull-push', async ({ server }) => {
         await db.push();
         await db.close();
     }
-    const path1 = `test-${(Math.random() * 10000) | 0}.db`;
-    const path2 = `test-${(Math.random() * 10000) | 0}.db`;
+    const path1 = `test-${randomUUID()}.db`;
+    const path2 = `test-${randomUUID()}.db`;
+    let db1: Database | undefined;
+    let db2: Database | undefined;
     try {
-        const db1 = await connect({ path: path1, url: server.dbUrl() });
+        db1 = await connect({ path: path1, url: server.dbUrl() });
         await db1.exec(`INSERT INTO q VALUES ('k1', 'v1')`);
         await db1.exec(`INSERT INTO q VALUES ('k2', 'v2')`);
         const stats1 = await db1.stats();
 
-        const db2 = await connect({ path: path2, url: server.dbUrl() });
+        db2 = await connect({ path: path2, url: server.dbUrl() });
         await db2.exec(`INSERT INTO q VALUES ('k3', 'v3')`);
         await db2.exec(`INSERT INTO q VALUES ('k4', 'v4')`);
 
@@ -767,8 +803,12 @@ test('persistence-pull-push', async ({ server }) => {
         expect(rows1.sort(localeCompare)).toEqual(expected.sort(localeCompare))
         expect(rows2.sort(localeCompare)).toEqual(expected.sort(localeCompare))
     } finally {
-        cleanup(path1);
-        cleanup(path2);
+        try {
+            await Promise.all([db1?.close(), db2?.close()]);
+        } finally {
+            cleanup(path1);
+            cleanup(path2);
+        }
     }
 })
 

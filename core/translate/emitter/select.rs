@@ -1,36 +1,42 @@
+use crate::ast::{self, Expr};
 use crate::{
     alloc::{TursoFromIterator, TursoIteratorExt},
     emit_explain,
     schema::{BTreeCharacteristics, BTreeTable},
     sync::Arc,
     translate::{
-        aggregation::emit_ungrouped_aggregation,
+        aggregation::{columns_read_after_ungrouped_aggregation, emit_ungrouped_aggregation},
         emitter::{
             build_rowid_column, init_exists_result_regs, init_limit, Column, CursorID, CursorType,
             MaterializedBuildInput, MaterializedBuildInputMode, MaterializedColumnRef,
             OperationMode, ResultSetColumn, TableMask, TranslateCtx,
         },
+        expr::expr_references_subquery_id,
         group_by::{group_by_agg_phase, group_by_emit_row_phase, EmitGroupBy, GroupByRowSource},
         main_loop::{init_distinct, CloseLoop, InitLoop, LoopBodyEmitter, OpenLoop},
+        optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
         order_by::EmitOrderBy,
         plan::{
-            BitSet, Distinctness, EphemeralRowidMode, EvalAt, IndexMethodQuery, JoinOrderMember,
-            Operation, QueryDestination, Scan, Search, SeekKeyComponent, SelectPlan,
-            SimpleAggregate,
+            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
+            IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
+            Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate, SubqueryEvalPhase,
+            SubqueryOrigin, SubqueryState, TableReferences,
         },
         planner::table_mask_from_expr,
         select::emit_simple_count,
-        subquery::{emit_from_clause_subqueries, emit_non_from_clause_subqueries_for_eval_at},
+        subquery::{
+            emit_from_clause_subqueries, emit_non_from_clause_subqueries_for_eval_at,
+            emit_non_from_clause_subqueries_for_phase,
+        },
         values::emit_values,
         window::{emit_window_flush, EmitWindow},
         ProgramBuilder, Resolver,
     },
-    vdbe::insn::Insn,
+    vdbe::{insn::Insn, BranchOffset},
     HashMap, HashSet, Result,
 };
 use tracing::{instrument, Level};
 use turso_macros::turso_assert;
-use turso_parser::ast::Expr;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 pub fn emit_program_for_select(
@@ -58,12 +64,12 @@ fn emit_program_for_select_with_inputs(
 ) -> Result<()> {
     let result_cols_start = program.with_scoped_result_cols_start(|program| {
         // Boxed to keep ~960 B off the prepare-path stack; see TranslateCtx size.
-        let mut t_ctx = Box::new(TranslateCtx::new(
+        let mut t_ctx = TranslateCtx::new_boxed(
             program,
             resolver.fork_with_expr_cache(),
             plan.table_references.joined_tables().len(),
             false,
-        ));
+        );
         t_ctx.materialized_build_inputs = materialized_build_inputs;
         emit_query(program, &mut plan, &mut t_ctx)
     })?;
@@ -74,22 +80,46 @@ fn emit_program_for_select_with_inputs(
     Ok(())
 }
 
+/// Emits a SELECT query.
+///
+/// This function is on the stack one time for each level of nested FROM
+/// clause subqueries. The work after the subqueries is in [emit_query_loops],
+/// which is not inlined, so that its values are not in this frame while the
+/// subqueries are emitted.
 #[instrument(skip_all, level = Level::DEBUG)]
 pub fn emit_query<'a>(
     program: &mut ProgramBuilder,
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> Result<usize> {
+    if let Some(error) = plan.codegen_error.take() {
+        return Err(error);
+    }
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
-    // Register parameters from EXISTS subquery result columns that were dropped
-    // during semi/anti-join unnesting. No code is emitted for these, but the
-    // parameter slots must exist for bind-time validation to succeed.
-    for variable in &plan.phantom_params {
-        program.register_variable(variable);
+    emit_before_loop_subqueries(program, plan, t_ctx)?;
+
+    // Handle VALUES clause - emit values after subqueries are prepared
+    if !plan.values.is_empty() {
+        return emit_values_query(program, plan, t_ctx, after_main_loop_label);
     }
 
+    // Emit FROM clause subqueries first so the results can be read in the main query loop.
+    emit_from_clause_subqueries(program, t_ctx, &mut plan.table_references, &plan.join_order)?;
+
+    emit_query_loops(program, plan, t_ctx, after_main_loop_label)
+}
+
+/// Emits the subqueries that are evaluated before the loops of a query. This
+/// function is not inlined, so that its values are not in the frame of
+/// [emit_query] while the FROM clause subqueries are emitted.
+#[inline(never)]
+fn emit_before_loop_subqueries<'a>(
+    program: &mut ProgramBuilder,
+    plan: &'a mut SelectPlan,
+    t_ctx: &TranslateCtx<'a>,
+) -> Result<()> {
     // Evaluate uncorrelated subqueries as early as possible, because even LIMIT can reference a subquery.
     // This must happen before VALUES emission since VALUES expressions may contain scalar subqueries.
     emit_non_from_clause_subqueries_for_eval_at(
@@ -100,25 +130,72 @@ pub fn emit_query<'a>(
         Some(&plan.table_references),
         EvalAt::BeforeLoop,
         |_| true,
-    )?;
+    )
+}
 
-    // Handle VALUES clause - emit values after subqueries are prepared
-    if !plan.values.is_empty() {
-        init_limit(program, t_ctx, &plan.limit, &plan.offset)?;
-        let reg_result_cols_start = emit_values(program, plan, t_ctx)?;
-        program.preassign_label_to_next_insn(after_main_loop_label);
-        return Ok(reg_result_cols_start);
+/// Emits a query that has a VALUES clause.
+#[inline(never)]
+fn emit_values_query<'a>(
+    program: &mut ProgramBuilder,
+    plan: &'a mut SelectPlan,
+    t_ctx: &mut TranslateCtx<'a>,
+    after_main_loop_label: BranchOffset,
+) -> Result<usize> {
+    init_limit(
+        program,
+        t_ctx,
+        &plan.limit,
+        &plan.offset,
+        after_main_loop_label,
+    )?;
+    let reg_result_cols_start = emit_values(program, plan, t_ctx)?;
+    program.preassign_label_to_next_insn(after_main_loop_label);
+    Ok(reg_result_cols_start)
+}
+
+/// Emits the loops of a query and the work after them, after the FROM clause
+/// subqueries of the query are emitted.
+///
+/// [emit_query] is on the stack one time for each level of nested FROM clause
+/// subqueries. This function is not inlined, so that its values are not in
+/// that frame while the subqueries are emitted.
+#[inline(never)]
+fn emit_query_loops<'a>(
+    program: &mut ProgramBuilder,
+    plan: &'a mut SelectPlan,
+    t_ctx: &mut TranslateCtx<'a>,
+    after_main_loop_label: BranchOffset,
+) -> Result<usize> {
+    let has_group_by_exprs = plan
+        .group_by
+        .as_ref()
+        .is_some_and(|gb| !gb.exprs.is_empty());
+    let is_ungrouped_aggregation = !plan.aggregates.is_empty() && !has_group_by_exprs;
+    if is_ungrouped_aggregation {
+        let columns = columns_read_after_ungrouped_aggregation(plan)?;
+        if !columns.is_empty() {
+            // NULL at the start of each run, so that a run where no row
+            // reaches the aggregates does not read an earlier run's values.
+            let start_reg = program.alloc_registers_and_init_w_null(columns.len());
+            t_ctx.ungrouped_agg_bare_columns = columns.into_iter().zip(start_reg..).collect();
+        }
     }
 
-    // Emit FROM clause subqueries first so the results can be read in the main query loop.
-    emit_from_clause_subqueries(program, t_ctx, &mut plan.table_references, &plan.join_order)?;
-
     // For non-grouped aggregation queries that also have non-aggregate columns,
-    // we need to ensure non-aggregate columns are only emitted once.
-    // This flag helps track whether we've already emitted these columns.
-    let has_ungrouped_nonagg_cols = !plan.aggregates.is_empty()
-        && plan.group_by.is_none()
-        && plan.result_columns.iter().any(|c| !c.contains_aggregates);
+    // we need to ensure non-aggregate columns are only emitted once, or once
+    // per new minimum or maximum (see `BareColumnRowCheck`).
+    // This flag tracks whether we've already emitted these columns and saved
+    // the columns that are read after the loop.
+    // It also tells whether any row reached the aggregate, which a correlated
+    // subquery in the result columns needs even when every column contains an
+    // aggregate: if no row did, the subquery runs again against the NULL row.
+    let has_ungrouped_nonagg_cols = is_ungrouped_aggregation
+        && (plan.result_columns.iter().any(|c| !c.contains_aggregates)
+            || !t_ctx.ungrouped_agg_bare_columns.is_empty()
+            || plan
+                .non_from_clause_subqueries
+                .iter()
+                .any(|s| s.correlated && s.origin == SubqueryOrigin::SelectList));
 
     if has_ungrouped_nonagg_cols {
         let flag = program.alloc_register();
@@ -145,11 +222,6 @@ pub fn emit_query<'a>(
         }
     }
 
-    let has_group_by_exprs = plan
-        .group_by
-        .as_ref()
-        .is_some_and(|gb| !gb.exprs.is_empty());
-
     // Initialize cursors and other resources needed for query execution
     if !plan.order_by.is_empty() {
         EmitOrderBy::init(
@@ -160,6 +232,7 @@ pub fn emit_query<'a>(
             &plan.table_references,
             has_group_by_exprs,
             plan.distinctness != Distinctness::NonDistinct,
+            plan.limit.is_some(),
             &plan.aggregates,
         )?;
     }
@@ -196,17 +269,42 @@ pub fn emit_query<'a>(
     } else {
         None
     };
-    if let Distinctness::Distinct { ctx } = &mut plan.distinctness {
+    if let Distinctness::Distinct { ctx, .. } = &mut plan.distinctness {
         *ctx = distinct_ctx
     }
-    if let Distinctness::Distinct { ctx: Some(ctx) } = &plan.distinctness {
-        program.emit_insn(Insn::HashClear {
-            hash_table_id: ctx.hash_table_id,
-        });
-        emit_explain!(program, false, crate::translate::eqp::EqpDetail::Distinct);
+    if let Distinctness::Distinct { ctx: Some(ctx), .. } = &plan.distinctness {
+        ctx.emit_reset(program);
+        if !ctx.is_ordered() {
+            emit_explain!(program, false, crate::translate::eqp::EqpDetail::Distinct);
+        }
     }
 
-    init_limit(program, t_ctx, &plan.limit, &plan.offset)?;
+    if let Distinctness::DistinctOn { key_count } = plan.distinctness {
+        turso_assert!(
+            plan.order_by.len() >= key_count,
+            "the DISTINCT ON keys are the first ORDER BY terms"
+        );
+    }
+    if let Distinctness::DistinctOnRowsInOrder { keys, registers } = &mut plan.distinctness {
+        *registers = Some(DistinctOnRegisters::alloc(program, keys.len()));
+        emit_explain!(program, false, crate::translate::eqp::EqpDetail::DistinctOn);
+    }
+
+    let end_label = program.allocate_label();
+    init_limit(program, t_ctx, &plan.limit, &plan.offset, end_label)?;
+
+    for aggregate in &mut plan.aggregates {
+        if aggregate.order_by().is_empty() {
+            continue;
+        }
+        aggregate.order_cursor = Some(program.alloc_cursor_id(CursorType::Sorter));
+        crate::translate::aggregation::open_aggregate_sorter(
+            program,
+            &plan.table_references,
+            &t_ctx.resolver,
+            aggregate,
+        )?;
+    }
 
     // No rows will be read from source table loops if there is a constant false condition eg. WHERE 0
     // however an aggregation might still happen,
@@ -232,11 +330,12 @@ pub fn emit_query<'a>(
     if matches!(plan.simple_aggregate, Some(SimpleAggregate::Count))
         && emit_simple_count(program, t_ctx, plan)?
     {
-        // Keep LIMIT's early-exit jump target valid even on the simple_count fast path.
-        // init_limit may emit an IfNot to after_main_loop_label (e.g. scalar subquery injects LIMIT 1).
-        // Without resolving this label before the early return, bytecode assembly fails
-        // with an unresolved IfNot target.
+        if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
+            let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
+            program.preassign_label_to_next_insn(distinct_ctx.label_on_conflict);
+        }
         program.preassign_label_to_next_insn(after_main_loop_label);
+        program.preassign_label_to_next_insn(end_label);
         return Ok(t_ctx.reg_result_cols_start.unwrap());
     }
 
@@ -250,6 +349,18 @@ pub fn emit_query<'a>(
         None,
         OperationMode::SELECT,
         &mut plan.non_from_clause_subqueries,
+    )?;
+
+    // A RIGHT or FULL JOIN can call this row body after the main loops finish.
+    // Output subqueries must read the NULL-row state set by that later call.
+    emit_non_from_clause_subqueries_for_phase(
+        program,
+        &t_ctx.resolver,
+        &mut plan.non_from_clause_subqueries,
+        &plan.join_order,
+        Some(&plan.table_references),
+        SubqueryEvalPhase::RowOutput,
+        |_| true,
     )?;
 
     // Process result columns and expressions in the inner loop
@@ -294,6 +405,7 @@ pub fn emit_query<'a>(
         EmitOrderBy::emit(program, t_ctx, plan)?;
     }
 
+    program.preassign_label_to_next_insn(end_label);
     Ok(t_ctx.reg_result_cols_start.unwrap())
 }
 
@@ -527,8 +639,13 @@ pub(crate) fn emit_materialized_build_inputs(
         );
     }
 
-    for build_table_idx in build_inputs.keys() {
-        plan.table_references.joined_tables_mut()[*build_table_idx].clear_expression_index_usages();
+    // The main plan reads the build table and the other tables of a materialized
+    // join prefix from the ephemeral table, not through their access methods, so an
+    // index cursor of those access methods is not positioned on the current row.
+    for (build_table_idx, input) in build_inputs.iter() {
+        for table_idx in std::iter::once(*build_table_idx).chain(input.prefix_tables.iter()) {
+            plan.table_references.joined_tables_mut()[table_idx].clear_expression_index_usages();
+        }
     }
 
     // Drop any join-prefix tables already captured by key+payload materializations.
@@ -611,9 +728,9 @@ fn prune_join_order_for_materialized_inputs(
         if term.consumed {
             continue;
         }
-        if term.from_outer_join.is_some() {
+        if term.origin.is_outer_join() {
             // OUTER JOIN terms still belong to the right-table loop recorded in
-            // `from_outer_join`. Materializing and pruning the build-side prefix
+            // `origin`. Materializing and pruning the build-side prefix
             // does not make those terms safe to consume here, because the
             // materialization subplan does not include the probe table that
             // determines the null-extension boundary.
@@ -630,6 +747,57 @@ fn prune_join_order_for_materialized_inputs(
     }
     plan.join_order
         .retain(|member| !tables_to_remove.get(member.original_idx));
+
+    // The columns of the removed tables are read from the hash payload, so a
+    // correlated subquery that reads one of them must run in the probe loop.
+    // A WHERE subquery whose terms the build input already applied is not
+    // needed by the probe loop.
+    let payload_loop = plan
+        .join_order
+        .iter()
+        .position(|member| {
+            matches!(
+                &plan.table_references.joined_tables()[member.original_idx].op,
+                Operation::HashJoin(hash_join_op)
+                    if build_inputs
+                        .get(&hash_join_op.build_table_idx)
+                        .is_some_and(|input| !input.requires_build_table())
+            )
+        })
+        .expect("a materialized build input removed tables, so its probe loop remains");
+    let payload_probe_table_id = plan.join_order[payload_loop].table_id;
+    for subquery in plan.non_from_clause_subqueries.iter_mut() {
+        let SubqueryState::Unevaluated {
+            plan: Some(subquery_plan),
+        } = &subquery.state
+        else {
+            continue;
+        };
+        let reads_removed_table =
+            subquery_plan
+                .used_outer_query_ref_ids()
+                .iter()
+                .any(|outer_ref_id| {
+                    plan.table_references
+                        .joined_tables()
+                        .iter()
+                        .position(|table| table.internal_id == *outer_ref_id)
+                        .is_some_and(|table_idx| tables_to_remove.get(table_idx))
+                });
+        let only_used_by_applied_where_terms = subquery.origin == SubqueryOrigin::SelectWhere
+            && plan
+                .where_clause
+                .iter()
+                .filter(|term| expr_references_subquery_id(&term.expr, subquery.internal_id))
+                .all(|term| term.consumed);
+        if reads_removed_table
+            && !only_used_by_applied_where_terms
+            && subquery.get_eval_at(&plan.join_order, Some(&plan.table_references))?
+                < EvalAt::Loop(payload_loop)
+        {
+            subquery.preferred_eval_after_table = Some(payload_probe_table_id);
+        }
+    }
     Ok(())
 }
 
@@ -765,7 +933,7 @@ fn build_materialized_input_columns(
 /// The join order is the original prefix up to (but excluding) the probe table, plus
 /// the build table itself. This filters build rows using only prior join constraints
 /// and then prunes any tables already captured by earlier key+payload materializations.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_materialized_build_input_plan(
     plan: &SelectPlan,
     build_table_idx: usize,
@@ -793,6 +961,8 @@ fn build_materialized_build_input_plan(
     // terms for access methods (e.g. ephemeral autoindex seeks) that get
     // overwritten to scans inside the subplan. Reset each term's consumed
     // flag: only terms referencing tables outside the prefix are consumed.
+    // Terms implied by a partial index that the subplan still reads are
+    // consumed again below, after the access methods are checked.
     let mut where_clause = plan.where_clause.clone();
     for term in where_clause.iter_mut() {
         let mask = table_mask_from_expr(
@@ -804,6 +974,12 @@ fn build_materialized_build_input_plan(
         // because those tables are available during probe loops. Use the broader "included"
         // set when deciding which WHERE terms can be evaluated inside the materialization.
         term.consumed = !included_tables.contains_all_set_bits_of(&mask);
+        // A literal true replaces each term that the subplan cannot evaluate. Such a term
+        // can use a subquery that is left out of the subplan below, and looking it up
+        // there would fail.
+        if term.consumed {
+            term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
+        }
     }
 
     // Clone table references and then "sanitize" each access method so that
@@ -919,6 +1095,19 @@ fn build_materialized_build_input_plan(
             // access paths that are valid within the prefix join order.
             joined_table.op = Operation::default_scan_for(&joined_table.table);
         }
+
+        if let Some(index) = partial_index(joined_table.op.index()) {
+            let is_outer_join = joined_table
+                .join_info
+                .as_ref()
+                .is_some_and(|join_info| join_info.is_outer());
+            mark_partial_index_predicate_terms_consumed(
+                index,
+                joined_table,
+                &mut where_clause,
+                is_outer_join,
+            );
+        }
     }
 
     let build_internal_id = plan.table_references.joined_tables()[build_table_idx].internal_id;
@@ -930,7 +1119,9 @@ fn build_materialized_build_input_plan(
             },
             alias: None,
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
+            values_condition_type: None,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
             turso_assert!(
@@ -943,7 +1134,9 @@ fn build_materialized_build_input_plan(
                     expr: expr.clone(),
                     alias: None,
                     implicit_column_name: None,
+                    written_name: None,
                     contains_aggregates: false,
+                    values_condition_type: None,
                 });
             }
             for payload in payload_columns.iter() {
@@ -967,12 +1160,25 @@ fn build_materialized_build_input_plan(
                     expr,
                     alias: None,
                     implicit_column_name: None,
+                    written_name: None,
                     contains_aggregates: false,
+                    values_condition_type: None,
                 });
             }
             result_columns
         }
     };
+
+    // The WHERE terms that use a subquery reading tables outside the prefix are
+    // replaced above, so the subquery must not be emitted in this subplan either.
+    let non_from_clause_subqueries = plan
+        .non_from_clause_subqueries
+        .iter()
+        .filter(|subquery| {
+            subquery_reads_only_tables_in(subquery, &plan.table_references, &included_tables)
+        })
+        .cloned()
+        .collect();
 
     let mut materialize_plan = SelectPlan {
         table_references,
@@ -989,22 +1195,47 @@ fn build_materialized_build_input_plan(
             cursor_id,
             table,
             rowid_mode: match mode {
-                MaterializedBuildInputMode::RowidOnly => EphemeralRowidMode::FromResultColumns,
+                MaterializedBuildInputMode::RowidOnly => EphemeralRowidMode::FromResultColumns {
+                    skip_null_key: false,
+                },
                 MaterializedBuildInputMode::KeyPayload { .. } => EphemeralRowidMode::Auto,
             },
         },
         distinctness: Distinctness::NonDistinct,
         values: vec![],
         window: None,
-        non_from_clause_subqueries: plan.non_from_clause_subqueries.clone(),
+        non_from_clause_subqueries,
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
-        phantom_params: vec![],
+        codegen_error: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;
 
     Ok(materialize_plan)
+}
+
+fn subquery_reads_only_tables_in(
+    subquery: &NonFromClauseSubquery,
+    table_references: &TableReferences,
+    tables: &TableMask,
+) -> bool {
+    let SubqueryState::Unevaluated {
+        plan: Some(subquery_plan),
+    } = &subquery.state
+    else {
+        return true;
+    };
+    subquery_plan
+        .used_outer_query_ref_ids()
+        .iter()
+        .all(|outer_ref_id| {
+            table_references
+                .joined_tables()
+                .iter()
+                .position(|table| table.internal_id == *outer_ref_id)
+                .is_none_or(|table_idx| tables.get(table_idx))
+        })
 }

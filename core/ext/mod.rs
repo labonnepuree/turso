@@ -1,5 +1,7 @@
 #[cfg(feature = "fs")]
 mod dynamic;
+mod function;
+mod vtab;
 mod vtab_xconnect;
 use crate::index_method::backing_btree::BackingBtreeIndexMethod;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -8,6 +10,7 @@ use crate::index_method::toy_vector_sparse_ivf::VectorSparseInvertedIndexMethod;
 use crate::index_method::{
     BACKING_BTREE_INDEX_METHOD_NAME, TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME,
 };
+use crate::namespace::NamespaceId;
 use crate::schema::{Schema, Table};
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::Mutex;
@@ -15,8 +18,14 @@ use crate::sync::Mutex;
 use crate::UringIO;
 #[cfg(all(target_os = "windows", feature = "experimental_win_iocp", not(miri)))]
 use crate::WindowsIOCP;
+pub(crate) use vtab::{
+    create_virtual_table, ExtensionCursor, ExtensionTable, ModuleImplementation,
+};
 
-use crate::{function::ExternalFunc, Connection, Database};
+use crate::{
+    function::{ExternalFunc, ReturnType},
+    Connection, Database,
+};
 use crate::{vtab::VirtualTable, SymbolTable};
 #[cfg(feature = "fs")]
 use crate::{LimboError, IO};
@@ -42,6 +51,9 @@ pub struct ExtensionCtx {
     /// We must bump the prepare context generation so prepared statements
     /// know they need to be reprepared after extension registration.
     prepare_context_generation: *const AtomicU64,
+    /// The dialect of the database, which parses the schema that a
+    /// table-valued function module declares.
+    dialect: Arc<dyn crate::dialect::Dialect>,
 }
 
 pub(crate) unsafe extern "C" fn register_vtab_module(
@@ -64,7 +76,7 @@ pub(crate) unsafe extern "C" fn register_vtab_module(
     let module = Arc::new(module);
     let vmodule = VTabImpl {
         module_kind: kind,
-        implementation: module,
+        implementation: ModuleImplementation::C(module),
     };
 
     unsafe {
@@ -75,14 +87,14 @@ pub(crate) unsafe extern "C" fn register_vtab_module(
         }
 
         if kind == VTabKind::TableValuedFunction {
-            if let Ok(vtab) = VirtualTable::function(&name_str, syms) {
+            if let Ok(vtab) = VirtualTable::function(ext_ctx.dialect.as_ref(), &name_str, syms) {
                 let table = Arc::new(Table::Virtual(vtab));
                 let mutex = &*(ext_ctx.schema as *mut Mutex<Arc<Schema>>);
                 let mut guard = mutex.lock();
                 let Ok(schema) = Schema::try_make_mut(&mut guard) else {
                     return ResultCode::Error;
                 };
-                schema.tables.insert(name_str, table);
+                schema.insert_table(NamespaceId::ROOT, name_str, table);
             } else {
                 return ResultCode::Error;
             }
@@ -94,15 +106,20 @@ pub(crate) unsafe extern "C" fn register_vtab_module(
 #[derive(Clone)]
 pub struct VTabImpl {
     pub module_kind: VTabKind,
-    pub implementation: Arc<VTabModuleImpl>,
+    pub implementation: ModuleImplementation,
 }
 
+/// Registers a function that core implements through the extension API.
+/// Unlike a loaded extension's function, it states the type it returns, so
+/// expressions that call it have a known type. `None` means the type depends
+/// on the arguments: `time_get(t, 'second')` is a REAL, other fields INTEGERs.
 pub(crate) unsafe fn register_scalar_function(
     ctx: *mut c_void,
     name: *const c_char,
     func: ScalarFunction,
+    return_type: Option<ReturnType>,
 ) -> ResultCode {
-    unsafe { register_scalar_function_with_options(ctx, name, -1, false, 0, func, None, None) }
+    unsafe { add_scalar_function(ctx, name, -1, false, 0, func, None, None, return_type) }
 }
 
 pub(crate) unsafe extern "C" fn register_scalar_function_with_options(
@@ -115,7 +132,34 @@ pub(crate) unsafe extern "C" fn register_scalar_function_with_options(
     context_destructor: Option<ContextDestructor>,
     value_destructor: Option<ValueDestructor>,
 ) -> ResultCode {
-    if ctx.is_null() || name.is_null() || argc < -1 {
+    unsafe {
+        add_scalar_function(
+            ctx,
+            name,
+            argc,
+            deterministic,
+            context,
+            callback,
+            context_destructor,
+            value_destructor,
+            None,
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+unsafe fn add_scalar_function(
+    ctx: *mut c_void,
+    name: *const c_char,
+    argc: i32,
+    deterministic: bool,
+    context: usize,
+    callback: ScalarFunction,
+    context_destructor: Option<ContextDestructor>,
+    value_destructor: Option<ValueDestructor>,
+    return_type: Option<ReturnType>,
+) -> ResultCode {
+    if ctx.is_null() || name.is_null() {
         return ResultCode::InvalidArgs;
     }
     let c_str = unsafe { CStr::from_ptr(name) };
@@ -123,20 +167,24 @@ pub(crate) unsafe extern "C" fn register_scalar_function_with_options(
         Ok(s) => crate::util::normalize_ident(s),
         Err(_) => return ResultCode::InvalidArgs,
     };
+    let function = match ExternalFunc::new_scalar(
+        name_str.clone(),
+        argc,
+        deterministic,
+        context,
+        callback,
+        context_destructor,
+        value_destructor,
+        return_type,
+    ) {
+        Ok(function) => function,
+        Err(_) => return ResultCode::InvalidArgs,
+    };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        (*ext_ctx.syms).functions.insert(
-            name_str.clone(),
-            Arc::new(ExternalFunc::new_scalar(
-                name_str,
-                argc,
-                deterministic,
-                context,
-                callback,
-                context_destructor,
-                value_destructor,
-            )),
-        );
+        (*ext_ctx.syms)
+            .functions
+            .insert(name_str, Arc::new(function));
         if !ext_ctx.prepare_context_generation.is_null() {
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
@@ -180,7 +228,7 @@ pub(crate) unsafe extern "C" fn register_aggregate_function(
     aggregate_destructor: Option<ContextDestructor>,
     value_destructor: Option<ValueDestructor>,
 ) -> ResultCode {
-    if ctx.is_null() || name.is_null() || args < -1 {
+    if ctx.is_null() || name.is_null() {
         return ResultCode::InvalidArgs;
     }
     let c_str = unsafe { CStr::from_ptr(name) };
@@ -188,20 +236,23 @@ pub(crate) unsafe extern "C" fn register_aggregate_function(
         Ok(s) => crate::util::normalize_ident(s),
         Err(_) => return ResultCode::InvalidArgs,
     };
+    let function = match ExternalFunc::new_aggregate(
+        name_str.clone(),
+        args,
+        context,
+        (init_func, step_func, finalize_func),
+        context_destructor,
+        aggregate_destructor,
+        value_destructor,
+    ) {
+        Ok(function) => function,
+        Err(_) => return ResultCode::InvalidArgs,
+    };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        (*ext_ctx.syms).functions.insert(
-            name_str.clone(),
-            Arc::new(ExternalFunc::new_aggregate(
-                name_str,
-                args,
-                context,
-                (init_func, step_func, finalize_func),
-                context_destructor,
-                aggregate_destructor,
-                value_destructor,
-            )),
-        );
+        (*ext_ctx.syms)
+            .functions
+            .insert(name_str, Arc::new(function));
         if !ext_ctx.prepare_context_generation.is_null() {
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
@@ -266,6 +317,7 @@ impl Database {
             syms,
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: std::ptr::null(),
+            dialect: self.dialect(),
         }));
         #[allow(unused)]
         let mut ext_api = ExtensionApi {
@@ -341,6 +393,7 @@ impl Connection {
             syms: self.syms.data_ptr(),
             schema: schema_mutex_ptr as *mut c_void,
             prepare_context_generation: &self.prepare_context_generation as *const _,
+            dialect: self.dialect(),
         };
         let ctx = Box::into_raw(Box::new(ctx)) as *mut c_void;
         ExtensionApi {

@@ -1,10 +1,6 @@
 use crate::translate::plan::Operation::HashJoin;
 use crate::translate::plan::SimpleAggregate;
-use crate::translate::{
-    aggregation::agg_arg_collation,
-    order_by::{custom_type_comparator, EmitOrderBy},
-    window::EmitWindow,
-};
+use crate::translate::{order_by::EmitOrderBy, window::EmitWindow};
 use crate::vdbe::insn::AggStepData;
 
 use super::*;
@@ -203,6 +199,9 @@ fn emit_loop_source<'a>(
                         for expr in agg.args.iter() {
                             let agg_reg = cur_reg;
                             cur_reg += 1;
+                            if !agg.order_by().is_empty() {
+                                continue;
+                            }
                             translate_expr(
                                 program,
                                 Some(&plan.table_references),
@@ -221,7 +220,7 @@ fn emit_loop_source<'a>(
         LoopEmitTarget::OrderBySorter => {
             EmitOrderBy::sorter_insert(program, t_ctx, plan)?;
 
-            if let Distinctness::Distinct { ctx } = &plan.distinctness {
+            if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
                 let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
                 program.preassign_label_to_next_insn(distinct_ctx.label_on_conflict);
             }
@@ -244,43 +243,30 @@ fn emit_loop_source<'a>(
                 let loop_end = t_ctx
                     .label_main_loop_end
                     .expect("simple min/max requires the main-loop end label");
-                let label_on_null = if matches!(min_max.func, crate::function::AggFunc::Min) {
-                    // Ascending index order places NULLs first. Keep scanning until
-                    // the first non-NULL value, then jump straight to AggFinal.
-                    let label_on_null = program.allocate_label();
-                    program.emit_insn(Insn::IsNull {
-                        reg: expr_reg,
-                        target_pc: label_on_null,
-                    });
-                    Some(label_on_null)
-                } else {
-                    None
-                };
+                // MIN and MAX ignore NULLs, and the scan can reach NULLs before any value: where
+                // they are depends on the NULL order of the index and on the scan direction. Keep
+                // scanning until the first non-NULL value, then jump straight to AggFinal.
+                let label_on_null = program.allocate_label();
+                program.emit_insn(Insn::IsNull {
+                    reg: expr_reg,
+                    target_pc: label_on_null,
+                });
 
-                let arg_collation =
-                    agg_arg_collation(&plan.table_references, &min_max.argument, &t_ctx.resolver);
-                let comparator = custom_type_comparator(
-                    &min_max.argument,
-                    &plan.table_references,
-                    t_ctx.resolver.schema(),
-                );
                 program.emit_insn(Insn::AggStep {
                     data: Box::new(AggStepData {
                         acc_reg: start_reg,
                         col: expr_reg,
                         delimiter: 0,
                         func: crate::function::AccumulatorFunc::Agg(min_max.func.clone()),
-                        comparator,
-                        collation: Some(arg_collation),
+                        collation: min_max.collation.clone(),
+                        minmax_keeps_best_reg: None,
                     }),
                 });
                 program.emit_insn(Insn::Goto {
                     target_pc: loop_end,
                 });
 
-                if let Some(label_on_null) = label_on_null {
-                    program.preassign_label_to_next_insn(label_on_null);
-                }
+                program.preassign_label_to_next_insn(label_on_null);
                 return Ok(());
             }
 
@@ -288,8 +274,14 @@ fn emit_loop_source<'a>(
             // a more complex expression. Some examples: length(sum(x)), sum(x) + avg(y), sum(x) + 1, etc.
             // The result of those more complex expressions depends on the final result of the aggregate, so we don't translate the complete expressions here.
             // Instead, we accumulate the intermediate results of all aggreagates, and evaluate any expressions that do not contain aggregates.
+            let bare_column_row_check = t_ctx
+                .reg_nonagg_emit_once_flag
+                .map(|flag| BareColumnRowCheck::new(program, &plan.aggregates, flag, false));
             for (i, agg) in plan.aggregates.iter().enumerate() {
                 let reg = start_reg + i;
+                let minmax_keeps_best_reg = bare_column_row_check
+                    .as_ref()
+                    .and_then(|check| check.emit_before_step(program, agg));
 
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
@@ -312,15 +304,16 @@ fn emit_loop_source<'a>(
                     None
                 };
 
-                translate_aggregation_step(
+                emit_aggregate_step(
                     program,
                     &plan.table_references,
+                    agg,
                     AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness),
                     reg,
                     &t_ctx.resolver,
-                    agg.fraction_reg,
+                    minmax_keeps_best_reg,
                 )?;
-                if let Distinctness::Distinct { ctx } = &agg.distinctness {
+                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
                     let ctx = ctx
                         .as_ref()
                         .expect("distinct aggregate context not populated");
@@ -332,10 +325,10 @@ fn emit_loop_source<'a>(
                 }
             }
 
-            let label_emit_nonagg_only_once = if let Some(flag) = t_ctx.reg_nonagg_emit_once_flag {
+            let label_emit_nonagg_only_once = if let Some(check) = &bare_column_row_check {
                 let if_label = program.allocate_label();
                 program.emit_insn(Insn::If {
-                    reg: flag,
+                    reg: check.skip_reg(),
                     target_pc: if_label,
                     jump_if_null: false,
                 });
@@ -369,44 +362,19 @@ fn emit_loop_source<'a>(
                 )?;
             }
 
-            // For result columns that contain aggregates but also reference
-            // non-aggregate columns (e.g. CASE WHEN SUM(1) THEN a ELSE b END),
-            // pre-read those column references while the cursor is still valid.
-            // They are cached in expr_to_reg_cache so that when the full
-            // expression is evaluated after AggFinal, translate_expr finds
-            // the cached values instead of reading from the exhausted cursor.
-            for rc in plan
-                .result_columns
-                .iter()
-                .filter(|rc| rc.contains_aggregates)
-            {
-                walk_expr(&rc.expr, &mut |expr: &Expr| -> Result<WalkControl> {
-                    match expr {
-                        Expr::Column { .. } | Expr::RowId { .. } => {
-                            let reg = program.alloc_register();
-                            translate_expr(
-                                program,
-                                Some(&plan.table_references),
-                                expr,
-                                reg,
-                                &t_ctx.resolver,
-                            )?;
-                            t_ctx.resolver.cache_scalar_expr_reg(
-                                Cow::Owned(expr.clone()),
-                                reg,
-                                false,
-                                &plan.table_references,
-                            )?;
-                            Ok(WalkControl::SkipChildren)
-                        }
-                        _ => {
-                            if plan.aggregates.iter().any(|a| a.original_expr == *expr) {
-                                return Ok(WalkControl::SkipChildren);
-                            }
-                            Ok(WalkControl::Continue)
-                        }
-                    }
-                })?;
+            // Save the values of the columns that are read after the loop,
+            // where the cursors no longer point at this row.
+            for (column, reg) in &t_ctx.ungrouped_agg_bare_columns {
+                translate_expr(
+                    program,
+                    Some(&plan.table_references),
+                    column,
+                    *reg,
+                    &t_ctx.resolver,
+                )?;
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(Cow::Owned(column.clone()), *reg);
             }
 
             if let Some(label) = label_emit_nonagg_only_once {
@@ -438,7 +406,7 @@ fn emit_loop_source<'a>(
                 t_ctx.limit_ctx,
             )?;
 
-            if let Distinctness::Distinct { ctx } = &plan.distinctness {
+            if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
                 let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
                 program.preassign_label_to_next_insn(distinct_ctx.label_on_conflict);
             }
@@ -491,21 +459,36 @@ fn offset_continue_label(t_ctx: &TranslateCtx<'_>, plan: &SelectPlan) -> Option<
 /// by anything else are stale here: nothing refills them once the probe loop has
 /// exited. Skipping a condition whose columns are all readable silently drops it
 /// from the null-extended rows, letting through rows the query filtered out.
+///
+/// A correlated subquery result is readable only if every table the subquery
+/// reads is one of `allowed`. Otherwise the subquery runs inside the inner
+/// loop, and its result register still holds the value from an earlier row.
 fn condition_operands_are_available(
     expr: &Expr,
     table_references: &TableReferences,
+    subqueries: &[NonFromClauseSubquery],
     allowed: &TableMask,
     resolver: &Resolver,
     payload_regs: Range<usize>,
-) -> bool {
+) -> Result<bool> {
     let mut ok = true;
-    let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if let Expr::SubqueryResult { .. } = e {
+            if !allowed.contains_all_set_bits_of(&table_mask_from_expr(
+                e,
+                table_references,
+                subqueries,
+            )?) {
+                ok = false;
+            }
+            return Ok(WalkControl::SkipChildren);
+        }
         let (Expr::Column { table, .. } | Expr::RowId { table, .. }) = e else {
             return Ok(WalkControl::Continue);
         };
         if resolver
             .resolve_cached_expr_reg(e)
-            .is_some_and(|(reg, ..)| payload_regs.contains(&reg))
+            .is_some_and(|reg| payload_regs.contains(&reg))
         {
             return Ok(WalkControl::SkipChildren);
         }
@@ -521,8 +504,8 @@ fn condition_operands_are_available(
         }
         // Outer query references are already in scope — allow them.
         Ok(WalkControl::Continue)
-    });
-    ok
+    })?;
+    Ok(ok)
 }
 
 /// Emit WHERE conditions and inner-loop entry for an unmatched hash build row.
@@ -530,7 +513,7 @@ fn condition_operands_are_available(
 /// Filters applicable WHERE terms (non-ON, non-consumed), optionally restricted to
 /// the ones whose columns are readable here when a Gosub wraps inner tables. Then
 /// either enters the inner-loop subroutine via Gosub or calls `emit_loop` directly.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'a>,
@@ -547,6 +530,13 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
         let mut m = TableMask::default();
         m.set(build_table_idx)?;
         m.set(probe_table_idx)?;
+        // The unmatched scan also reloads the payload columns of the tables
+        // stored in a materialized build input.
+        if let Some(input) = t_ctx.materialized_build_inputs.get(&build_table_idx) {
+            for table_idx in input.prefix_tables.iter() {
+                m.set(table_idx)?;
+            }
+        }
         // When there's a gosub wrapping inner tables, we must also allow
         // conditions that reference outer tables (those appearing before the
         // hash join probe in the join order), since their cursors are valid
@@ -572,6 +562,23 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
         .iter()
         .position(|member| member.original_idx == probe_table_idx)
         .expect("probe table must be in join order");
+    // A correlated subquery that runs in the probe loop last ran for a matched
+    // row. Run it again so that it reads this unmatched row.
+    for subquery in plan.non_from_clause_subqueries.iter() {
+        if let SubqueryState::Evaluated {
+            evaluated_at: EvalAt::Loop(loop_index),
+            subroutine: Some(subroutine),
+            ..
+        } = &subquery.state
+        {
+            if *loop_index == probe_join_index {
+                program.emit_insn(Insn::Gosub {
+                    target_pc: subroutine.label,
+                    return_reg: subroutine.return_reg,
+                });
+            }
+        }
+    }
     // Terms the hash build already applied hold for every row in the hash
     // table, so the unmatched scan does not repeat them.
     let prefiltered_terms = super::conditions::hash_build_prefilter_where_terms(
@@ -587,7 +594,7 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
         .where_clause
         .iter()
         .enumerate()
-        .filter(|(_, condition)| !condition.consumed && condition.from_outer_join.is_none())
+        .filter(|(_, condition)| !condition.consumed && !condition.origin.is_outer_join())
     {
         if prefiltered_terms.contains(&condition_idx) {
             continue;
@@ -606,10 +613,11 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
             && !condition_operands_are_available(
                 &condition.expr,
                 &plan.table_references,
+                &plan.non_from_clause_subqueries,
                 &allowed_tables,
                 &t_ctx.resolver,
                 payload_regs.clone(),
-            )
+            )?
         {
             continue;
         }
@@ -621,6 +629,7 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
             &plan.table_references,
             cond,
             skip_label,
+            true,
             &t_ctx.resolver,
         )?;
     }

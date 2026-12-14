@@ -5,6 +5,7 @@ use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use smallvec::SmallVec;
 use tracing::{instrument, Level};
+use turso_macros::spec;
 
 use super::{
     pager::PageRef,
@@ -197,6 +198,7 @@ enum DestroyState {
 
 struct DestroyInfo {
     state: DestroyState,
+    removed_entries: u64,
 }
 
 #[derive(Debug)]
@@ -382,12 +384,14 @@ enum WriteState {
 #[cfg(any(test, injected_yields))]
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
-pub(crate) enum BTreeWriteYieldPoint {
+pub enum BTreeWriteYieldPoint {
     AfterInsertOverflowCellBeforeBalance,
 }
 
 #[cfg(any(test, injected_yields))]
-pub(crate) const BTREE_WRITE_YIELD_FAMILY: u64 = 0x4254_5245_5752_4954;
+/// The yield plan family of B-tree writes. A cursor's selection key is
+/// this family XOR its root page.
+pub const BTREE_WRITE_YIELD_FAMILY: u64 = 0x4254_5245_5752_4954;
 
 #[cfg(any(test, injected_yields))]
 impl YieldPointMarker for BTreeWriteYieldPoint {
@@ -397,6 +401,11 @@ impl YieldPointMarker for BTreeWriteYieldPoint {
         self as u8
     }
 }
+
+/// The largest buffer that an overflow read reserves before it reads the
+/// overflow pages. A larger payload grows the buffer while the read copies the
+/// pages.
+const OVERFLOW_READ_MAX_RESERVE: usize = 16 * 1024 * 1024;
 
 struct ReadPayloadOverflow {
     payload: crate::alloc::Vec<u8>,
@@ -815,7 +824,8 @@ pub trait CursorTrait: Any + Send + Sync {
     fn get_null_flag(&self) -> bool;
     /// Check if a key exists.
     fn exists(&mut self, key: &Value) -> IOResultOr<bool>;
-    fn clear_btree(&mut self) -> IOResultOr<Option<usize>>;
+    /// Remove every entry but keep the root page. Returns the number of entries removed.
+    fn clear_btree(&mut self) -> IOResultOr<u64>;
     fn btree_destroy(&mut self) -> IOResultOr<Option<usize>>;
     /// Count the number of entries in the b-tree
     ///
@@ -943,13 +953,15 @@ pub struct BTreeCursor {
     /// Reusable buffer for cell payloads during insert/update operations.
     /// This avoids allocating a new Vec for each write operation.
     reusable_cell_payload: crate::alloc::Vec<u8>,
-    /// Per-cell access cache for incremental blob I/O. Caches the leaf cell's payload
-    /// layout, the overflow-page-number array (Turso's runtime reconstruction of
-    /// SQLite's `aOverflow`), and the byte range of the most recently accessed column,
-    /// so repeated byte accesses to the same row avoid re-parsing the cell and record
-    /// header and re-walking the overflow chain — turning each access into an O(1)
-    /// page lookup. Invalidated when the cursor moves to a different (page, cell). The
-    /// on-disk format is unchanged; this index lives only in RAM.
+    /// Per-cell access cache for reads of overflowing records and for incremental
+    /// blob I/O. Caches the cell's payload layout, the overflow-page-number array
+    /// (Turso's runtime reconstruction of SQLite's `aOverflow`), and, for blob I/O,
+    /// the byte range of the most recently accessed column, so repeated byte accesses
+    /// to the same row avoid re-parsing the cell and record header and re-walking the
+    /// overflow chain — turning each access into an O(1) page lookup. Marked
+    /// invalid on every cursor move, like SQLite's BTCF_ValidOvfl, and reset before
+    /// every write through the cursor and when its position is saved. The on-disk
+    /// format is unchanged; this index lives only in RAM.
     blob_cache: BlobCellCache,
     /// Rowid the incremental-blob machinery last addressed. Unlike `blob_cache` it
     /// survives position saves: it is what `note_external_row_write` compares against
@@ -1009,7 +1021,8 @@ enum IterationPendingDescent {
     Backwards(i64),
 }
 
-/// Cache backing the incremental-blob-I/O fast path (see [`BTreeCursor::blob_cache`]).
+/// Cache backing reads of overflowing records and incremental blob I/O (see
+/// [`BTreeCursor::blob_cache`]).
 /// `valid`/`col_valid` gate the two tiers: the cell payload layout and the parsed byte
 /// range of the last-accessed column. `overflow_pages[i]` is the i-th overflow page
 /// number (`overflow_pages[0]` == the value's first overflow page); it grows lazily as
@@ -1049,6 +1062,39 @@ struct BlobCellCache {
     /// Serial type of column `col`, kept so every access can re-assert the value is
     /// TEXT or BLOB (byte-addressable) without re-parsing the record header.
     col_serial: u64,
+    /// The record header, when it does not fit on the page, read for column reads.
+    kept_header: KeptPayloadRead,
+    /// The bytes of the column values a column read needs from the overflow pages.
+    kept_values: KeptPayloadRead,
+}
+
+/// Bytes of the record under the cursor, read from `offset` into a buffer the
+/// cursor keeps. A page read can yield for IO, which makes the instruction
+/// start again; the bytes read so far stay here, so the next read of the
+/// same range continues where it stopped instead of starting over.
+struct KeptPayloadRead {
+    valid: bool,
+    offset: usize,
+    len: usize,
+    bytes: crate::alloc::Vec<u8>,
+}
+
+impl Default for KeptPayloadRead {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            offset: 0,
+            len: 0,
+            bytes: crate::alloc::vec![],
+        }
+    }
+}
+
+/// Which of the cursor's [`KeptPayloadRead`] buffers a read uses.
+#[derive(Clone, Copy)]
+pub(crate) enum KeptRead {
+    Header,
+    Values,
 }
 
 impl Default for BlobCellCache {
@@ -1070,6 +1116,8 @@ impl Default for BlobCellCache {
             col_body_off: 0,
             col_len: 0,
             col_serial: 0,
+            kept_header: KeptPayloadRead::default(),
+            kept_values: KeptPayloadRead::default(),
         }
     }
 }
@@ -1080,10 +1128,25 @@ impl BlobCellCache {
     /// so no stale offset or page number can ever back a byte-level read or write.
     fn reset(&mut self) {
         self.valid = false;
-        self.col_valid = false;
+        self.forget_column_reads();
         self.first_overflow = None;
         self.overflow_pages.clear();
         self.release_pinned_overflow();
+    }
+
+    /// Forget what was read from the cell's record: the blob column's place and
+    /// the kept header and value bytes.
+    fn forget_column_reads(&mut self) {
+        self.col_valid = false;
+        self.kept_header.valid = false;
+        self.kept_values.valid = false;
+    }
+
+    fn kept_read_mut(&mut self, which: KeptRead) -> &mut KeptPayloadRead {
+        match which {
+            KeptRead::Header => &mut self.kept_header,
+            KeptRead::Values => &mut self.kept_values,
+        }
     }
 
     /// Pin `page` and remember it as the spatial-locality overflow page for `idx`,
@@ -1127,43 +1190,76 @@ enum BlobSpan {
     },
 }
 
-/// Walk the serial types of a record header and locate `column`'s value. `header`
-/// must be exactly the header bytes (so a varint can never stray into the body) and
-/// `hpos0` the offset of the first serial type, i.e. the width of the header-size
-/// varint. Returns the value's payload-relative byte offset, its byte length, and
-/// its serial type, after checking the range lies inside `payload_size`.
+/// Locate `column`'s value among `columns`.
 fn blob_locate_column_in_header(
-    header: &[u8],
-    hpos0: usize,
-    payload_size: usize,
+    columns: HeaderColumns<'_>,
     column: usize,
 ) -> Result<(usize, usize, u64)> {
-    let header_size = header.len();
-    let mut hpos = hpos0;
-    let mut body = header_size;
-    let mut col = 0usize;
-    loop {
-        if hpos >= header_size {
-            return Err(LimboError::InternalError(format!(
-                "blob column {column} out of range for row with {col} columns"
-            )));
+    let mut col = 0;
+    for located in columns {
+        let located = located?;
+        if col == column {
+            return Ok(located);
         }
-        let (serial, n) = crate::storage::sqlite3_ondisk::read_varint(&header[hpos..])?;
-        hpos += n;
+        col += 1;
+    }
+    Err(LimboError::InternalError(format!(
+        "blob column {column} out of range for row with {col} columns"
+    )))
+}
+
+/// The columns of a record header in order, each as its value's payload-relative
+/// byte offset, byte length and serial type, after checking that the value lies
+/// inside `payload_size`.
+pub(crate) struct HeaderColumns<'a> {
+    header: &'a [u8],
+    hpos: usize,
+    body: usize,
+    column: usize,
+    payload_size: usize,
+}
+
+impl<'a> HeaderColumns<'a> {
+    /// `header` must be exactly the header bytes (so a varint can never stray into
+    /// the body) and `hpos0` the offset of the first serial type, i.e. the width of
+    /// the header-size varint.
+    fn new(header: &'a [u8], hpos0: usize, payload_size: usize) -> Self {
+        Self {
+            header,
+            hpos: hpos0,
+            body: header.len(),
+            column: 0,
+            payload_size,
+        }
+    }
+}
+
+impl Iterator for HeaderColumns<'_> {
+    type Item = Result<(usize, usize, u64)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        (self.hpos < self.header.len()).then(|| self.read_column())
+    }
+}
+
+impl HeaderColumns<'_> {
+    fn read_column(&mut self) -> Result<(usize, usize, u64)> {
+        let (serial, n) = crate::storage::sqlite3_ondisk::read_varint(&self.header[self.hpos..])?;
+        self.hpos += n;
         let size = crate::types::get_serial_type_size(serial)?;
+        let body = self.body;
         let end = body
             .checked_add(size)
             .ok_or_else(|| LimboError::Corrupt("record body offsets overflow usize".to_string()))?;
-        if end > payload_size {
+        if end > self.payload_size {
             return Err(LimboError::Corrupt(format!(
-                "column {col} claims bytes {body}..{end} beyond payload size {payload_size}"
+                "column {} claims bytes {body}..{end} beyond payload size {}",
+                self.column, self.payload_size
             )));
         }
-        if col == column {
-            return Ok((body, size, serial));
-        }
-        body = end;
-        col += 1;
+        self.body = end;
+        self.column += 1;
+        Ok((body, size, serial))
     }
 }
 
@@ -1267,13 +1363,9 @@ impl BTreeCursor {
         Self::new(pager, root_page, num_columns)
     }
 
-    /// Moves the cursor to the heap, into an allocation retired by an earlier
-    /// cursor on the same pager when the pool has one.
-    pub fn into_boxed(self) -> Box<Self> {
-        match self.pager.take_cursor_allocation() {
-            Some(allocation) => Box::write(allocation, self),
-            None => Box::new(self),
-        }
+    /// Like [Self::new_table], but on the heap (see [Self::new_boxed_with_index_info]).
+    pub fn new_table_boxed(pager: Arc<Pager>, root_page: i64, num_columns: usize) -> Box<Self> {
+        Self::new_boxed_with_index_info(pager, root_page, num_columns, None)
     }
 
     pub fn new_without_rowid_table(
@@ -1282,21 +1374,38 @@ impl BTreeCursor {
         table: &BTreeTable,
         num_columns: usize,
     ) -> Self {
+        let index_info = Self::without_rowid_index_info(table);
+        Self::new_with_index_info(pager, root_page, num_columns, Some(index_info))
+    }
+
+    /// Like [Self::new_without_rowid_table], but on the heap (see
+    /// [Self::new_boxed_with_index_info]).
+    pub fn new_without_rowid_table_boxed(
+        pager: Arc<Pager>,
+        root_page: i64,
+        table: &BTreeTable,
+        num_columns: usize,
+    ) -> Box<Self> {
+        let index_info = Self::without_rowid_index_info(table);
+        Self::new_boxed_with_index_info(pager, root_page, num_columns, Some(index_info))
+    }
+
+    /// The key of a WITHOUT ROWID table: its primary key columns.
+    fn without_rowid_index_info(table: &BTreeTable) -> Arc<IndexInfo> {
         let key_info = table.primary_key_columns.iter().map(|(col_name, order)| {
             let (_, column) = table
                 .get_column(col_name)
                 .expect("WITHOUT ROWID primary key column should exist");
             crate::types::KeyInfo {
                 sort_order: *order,
-                collation: column.collation_opt().unwrap_or_default(),
+                collation: column.collation(),
                 nulls_order: None,
             }
         });
-        let index_info = Arc::new(
+        Arc::new(
             IndexInfo::new(key_info, false, table.primary_key_columns.len(), true)
                 .expect(crate::alloc::ALLOC_ERR_MSG),
-        );
-        Self::new_with_index_info(pager, root_page, num_columns, Some(index_info))
+        )
     }
 
     pub fn new_index(
@@ -1321,7 +1430,31 @@ impl BTreeCursor {
         num_columns: usize,
     ) -> Result<Box<Self>> {
         let index_info = Arc::new(IndexInfo::new_from_index(index)?);
-        Ok(Self::new_with_index_info(pager, root_page, num_columns, Some(index_info)).into_boxed())
+        Ok(Self::new_boxed_with_index_info(
+            pager,
+            root_page,
+            num_columns,
+            Some(index_info),
+        ))
+    }
+
+    /// Builds the cursor on the heap, in an allocation retired by an earlier
+    /// cursor on the same pager when the pool has one. The allocation is
+    /// taken before the cursor is built, so that the cursor is written into
+    /// it and is not built on the stack and copied.
+    fn new_boxed_with_index_info(
+        pager: Arc<Pager>,
+        root_page: i64,
+        num_columns: usize,
+        index_info: Option<Arc<IndexInfo>>,
+    ) -> Box<Self> {
+        let allocation = pager
+            .take_cursor_allocation()
+            .unwrap_or_else(Box::new_uninit);
+        Box::write(
+            allocation,
+            Self::new_with_index_info(pager, root_page, num_columns, index_info),
+        )
     }
 
     /// Resets the cached count state so the next `count()` call re-traverses the
@@ -1375,7 +1508,7 @@ impl BTreeCursor {
                 {
                     let (mem_page, c) = return_if_io!(self.pager.read_page(target));
                     self.iteration_pending_descent = None;
-                    self.descend_backwards(mem_page);
+                    self.descend_backwards(mem_page)?;
                     if let Some(c) = c {
                         io_yield_one!(c);
                     }
@@ -1408,7 +1541,7 @@ impl BTreeCursor {
                         // had moved us past it.
                         let (page, c) = return_if_io!(self.read_page(rightmost_pointer as i64));
                         self.stack.set_cell_index(past_rightmost_pointer);
-                        self.descend_backwards(page);
+                        self.descend_backwards(page)?;
                         if let Some(c) = c {
                             io_yield_one!(c);
                         }
@@ -1439,7 +1572,25 @@ impl BTreeCursor {
                             break;
                         }
                         if self.stack.has_parent() {
+                            let child_page_id = self.stack.top_ref().get().id();
                             self.pop_upwards();
+                            // A forward seek, such as the one in restore_context, leaves an
+                            // index interior page at the cell whose left child we came from.
+                            // That cell sorts after the child, so step back to the one before it.
+                            let came_from_left_child_of_current_cell = {
+                                let contents = self.stack.top_ref().get_contents();
+                                let cell_idx = self.stack.current_cell_index();
+                                contents.page_type()? == PageType::IndexInterior
+                                    && cell_idx >= 0
+                                    && (cell_idx as usize) < contents.cell_count()
+                                    && contents
+                                        .cell_interior_read_left_child_page(cell_idx as usize)?
+                                        as usize
+                                        == child_page_id
+                            };
+                            if came_from_left_child_of_current_cell {
+                                self.stack.retreat();
+                            }
                         } else {
                             // moved to begin of btree
                             return Ok(IOResult::Done(false));
@@ -1484,7 +1635,7 @@ impl BTreeCursor {
                 // of the loop replays only the read+descend on re-entry.
                 match self.pager.read_page(left_child_page as i64)? {
                     IOResult::Done((mem_page, c)) => {
-                        self.descend_backwards(mem_page);
+                        self.descend_backwards(mem_page)?;
                         if let Some(c) = c {
                             io_yield_one!(c);
                         }
@@ -1530,8 +1681,19 @@ impl BTreeCursor {
                 // page that doesn't exist yet, and re-entry would skip the
                 // `is_none()` branch entirely.
                 let (page, c) = return_if_io!(self.read_page(start_next_page as i64));
-                let payload =
-                    crate::with_btree_allocation_site!(OverflowRead, payload.try_to_vec())?;
+                // Reserve the whole payload, so that the copies of the overflow
+                // pages do not grow the buffer, which copies all the bytes read
+                // before. The size comes from the cell, which can be corrupt,
+                // so the reservation has a limit.
+                let capacity = (payload_size.min(OVERFLOW_READ_MAX_RESERVE as u64) as usize)
+                    .max(payload.len());
+                let mut payload_buf = crate::alloc::vec![];
+                crate::with_btree_allocation_site!(
+                    OverflowRead,
+                    payload_buf.try_reserve_exact(capacity)
+                )?;
+                payload_buf.extend_from_slice(payload);
+                let payload = payload_buf;
                 self.read_overflow_state.replace(ReadPayloadOverflow {
                     payload,
                     next_page: start_next_page,
@@ -1577,10 +1739,10 @@ impl BTreeCursor {
                 page,
             } = self.read_overflow_state.as_mut().unwrap();
             let buf = page.get_contents().as_ptr();
-            crate::with_btree_allocation_site!(
-                OverflowRead,
-                payload.try_extend(buf[4..4 + to_read].iter().copied())
-            )?;
+            // The buffer usually has the capacity already. `extend_from_slice`
+            // copies with `memcpy`, where the iterator could copy byte by byte.
+            crate::with_btree_allocation_site!(OverflowRead, payload.try_reserve(to_read))?;
+            payload.extend_from_slice(&buf[4..4 + to_read]);
             *remaining_to_read -= to_read;
 
             if let Some((new_page, c)) = new_page_and_c {
@@ -1623,16 +1785,9 @@ impl BTreeCursor {
                 .expect("read_overflow_state was checked above")
                 .payload;
 
+            // The record takes the buffer, so the payload is not copied again.
             let mut reuse_immutable = self.get_immutable_record_or_create()?;
-            reuse_immutable.as_mut().unwrap().invalidate();
-
-            crate::with_btree_allocation_site!(
-                RecordPayload,
-                reuse_immutable
-                    .as_mut()
-                    .unwrap()
-                    .start_serialization(&payload_swap)
-            )?;
+            reuse_immutable.as_mut().unwrap().set_payload(payload_swap);
 
             break Ok(IOResult::Done(()));
         }
@@ -1640,11 +1795,29 @@ impl BTreeCursor {
 
     /// Check if any ancestor pages still have cells to iterate.
     /// If not, traversing back up to parent is of no use because we are at the end of the tree.
+    #[spec(requires: self.ancestor_cell_counts_are_current())]
     fn ancestor_pages_have_more_children(&self) -> bool {
         self.stack.node_states[..self.stack.current()]
             .iter()
             .rev()
             .any(|node_state| !node_state.is_at_end())
+    }
+
+    /// Returns true when the cell count that the page stack keeps for each loaded ancestor page
+    /// is equal to the cell count of that page now. Only the specs use this function.
+    #[cfg(anodized_panic)]
+    fn ancestor_cell_counts_are_current(&self) -> bool {
+        (0..self.stack.current()).all(|level| {
+            let Some(page) = self.stack.stack[level].as_ref() else {
+                return true;
+            };
+            if !page.is_loaded() {
+                return true;
+            }
+            self.stack.node_states[level]
+                .cell_count
+                .is_none_or(|count| count == page.get_contents().cell_count() as i32)
+        })
     }
 
     /// Move the cursor to the next record and return it.
@@ -1669,7 +1842,7 @@ impl BTreeCursor {
                 {
                     let (mem_page, c) = return_if_io!(self.pager.read_page(target));
                     self.iteration_pending_descent = None;
-                    self.descend(mem_page);
+                    self.descend(mem_page)?;
                     if let Some(c) = c {
                         io_yield_one!(c);
                     }
@@ -1729,7 +1902,7 @@ impl BTreeCursor {
                             // above skips the loop-top advances on re-entry.
                             match self.pager.read_page(right_most_pointer as i64)? {
                                 IOResult::Done((mem_page, c)) => {
-                                    self.descend(mem_page);
+                                    self.descend(mem_page)?;
                                     if let Some(c) = c {
                                         io_yield_one!(c);
                                     }
@@ -1780,7 +1953,7 @@ impl BTreeCursor {
                 // `iteration_pending_descent`.
                 match self.pager.read_page(left_child_page as i64)? {
                     IOResult::Done((mem_page, c)) => {
-                        self.descend(mem_page);
+                        self.descend(mem_page)?;
                         if let Some(c) = c {
                             io_yield_one!(c);
                         }
@@ -1829,16 +2002,16 @@ impl BTreeCursor {
 
     /// Descend into a child page during forward iteration.
     /// Clears the `going_upwards` flag — once we descend, we are no longer going upwards.
-    fn descend(&mut self, page: PageRef) {
+    fn descend(&mut self, page: PageRef) -> Result<()> {
         self.going_upwards = false;
-        self.stack.push(page);
+        self.stack.push(page)
     }
 
     /// Descend into a child page during backward iteration.
     /// Clears the `going_upwards` flag — once we descend, we are no longer going upwards.
-    fn descend_backwards(&mut self, page: PageRef) {
+    fn descend_backwards(&mut self, page: PageRef) -> Result<()> {
         self.going_upwards = false;
-        self.stack.push_backwards(page);
+        self.stack.push_backwards(page)
     }
 
     /// Move the cursor to the root page of the btree.
@@ -1876,7 +2049,7 @@ impl BTreeCursor {
         }
         let (mem_page, c) = return_if_io!(self.read_page(self.root_page));
         self.stack.clear();
-        self.stack.push(mem_page);
+        self.stack.push(mem_page)?;
         Ok(IOResult::Done(c))
     }
 
@@ -1929,7 +2102,7 @@ impl BTreeCursor {
                             let (mem_page, c) =
                                 return_if_io!(self.read_page(right_most_pointer as i64));
                             self.stack.set_cell_index(contents.cell_count() as i32 + 1);
-                            self.stack.push(mem_page);
+                            self.stack.push(mem_page)?;
                             if let Some(c) = c {
                                 io_yield_one!(c);
                             }
@@ -2075,7 +2248,7 @@ impl BTreeCursor {
             match self.read_page(left_child_page as i64)? {
                 IOResult::Done((mem_page, c)) => {
                     self.stack.set_cell_index(nearest_matching_cell as i32);
-                    self.stack.push(mem_page);
+                    self.stack.push(mem_page)?;
                     self.seek_state = CursorSeekState::MovingBetweenPages {
                         eq_seen: state.eq_seen,
                     };
@@ -2098,7 +2271,7 @@ impl BTreeCursor {
             Some(right_most_pointer) => match self.read_page(right_most_pointer as i64)? {
                 IOResult::Done((mem_page, c)) => {
                     self.stack.set_cell_index(cell_count as i32 + 1);
-                    self.stack.push(mem_page);
+                    self.stack.push(mem_page)?;
                     self.seek_state = CursorSeekState::MovingBetweenPages {
                         eq_seen: state.eq_seen,
                     };
@@ -2124,7 +2297,7 @@ impl BTreeCursor {
         index_key: &ImmutableRecordRef<'_>,
         cmp: SeekOp,
     ) -> IOResultOr<()> {
-        let key_values = index_key.get_values()?;
+        let key_values = index_key.get_values_inline()?;
         let record_comparer = {
             let index_info = self
                 .index_info
@@ -2392,7 +2565,7 @@ impl BTreeCursor {
                     match self.read_page(right_most_pointer as i64)? {
                         IOResult::Done((mem_page, c)) => {
                             self.stack.set_cell_index(cell_count as i32 + 1);
-                            self.stack.push(mem_page);
+                            self.stack.push(mem_page)?;
                             self.seek_state = CursorSeekState::MovingBetweenPages {
                                 eq_seen: state.eq_seen,
                             };
@@ -2442,7 +2615,7 @@ impl BTreeCursor {
                 if iter_dir == IterationDirection::Backwards {
                     self.stack.retreat();
                 }
-                self.stack.push(mem_page);
+                self.stack.push(mem_page)?;
                 self.seek_state = CursorSeekState::MovingBetweenPages {
                     eq_seen: state.eq_seen,
                 };
@@ -2488,6 +2661,10 @@ impl BTreeCursor {
             let cell_count = contents.cell_count();
             if cell_count == 0 {
                 self.stack.set_cell_index(0);
+                // Deleting the final row can leave this cursor carrying its
+                // old position while the cell bytes remain physically intact.
+                // A seek into the now-empty tree must invalidate that position.
+                self.set_has_record(false);
                 return Ok(IOResult::Done(SeekResult::NotFound));
             }
             self.start_table_leaf_search(cell_count, seek_op);
@@ -2512,7 +2689,7 @@ impl BTreeCursor {
         Ok(IOResult::Done(outcome.result))
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn try_start_seek_on_current_table_leaf(
         &mut self,
         rowid: i64,
@@ -2526,7 +2703,21 @@ impl BTreeCursor {
         {
             return Ok(CurrentTableLeafSeek::SearchFromRoot);
         }
+        self.start_seek_on_current_table_leaf(rowid, seek_op)
+    }
 
+    /// The part of [Self::try_start_seek_on_current_table_leaf] after the
+    /// checks of the cursor state: it reads the cells of the current leaf.
+    ///
+    /// This function is not inlined, so that `seek` stays small. The checks
+    /// before it are inlined: a cursor that is not on a row fails them, and
+    /// a call for each such seek costs more than the checks.
+    #[inline(never)]
+    fn start_seek_on_current_table_leaf(
+        &mut self,
+        rowid: i64,
+        seek_op: SeekOp,
+    ) -> Result<CurrentTableLeafSeek> {
         let (seek, cell_count) = {
             let page = self.stack.top_ref();
             turso_debug_assert!(page.is_loaded(), "the current table leaf must be loaded");
@@ -2719,7 +2910,7 @@ impl BTreeCursor {
         key: &ImmutableRecordRef<'_>,
         seek_op: SeekOp,
     ) -> IOResultOr<SeekResult> {
-        let key_values = key.get_values()?;
+        let key_values = key.get_values_inline()?;
         let record_comparer = {
             let index_info = self
                 .index_info
@@ -2792,6 +2983,8 @@ impl BTreeCursor {
             let contents = page.get_contents();
             let cell_count = contents.cell_count();
             if cell_count == 0 {
+                // Match table seeks: an empty leaf never has a current record.
+                self.set_has_record(false);
                 return Ok(IOResult::Done(SeekResult::NotFound));
             }
 
@@ -3091,6 +3284,10 @@ impl BTreeCursor {
     /// Insert a record into the btree.
     /// If the insert operation overflows the page, it will be split and the btree will be balanced.
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
+    #[spec(
+        requires: !matches!(self.state, CursorState::None) || self.index_insert_slot_fits(bkey),
+        ensures: |out| !matches!(out, Ok(IOResult::Done(_))) || self.index_insert_landed(bkey),
+    )]
     fn insert_into_page(&mut self, bkey: &BTreeKey) -> IOResultOr<()> {
         let record = bkey
             .get_record()
@@ -3316,6 +3513,86 @@ impl BTreeCursor {
             self.state = CursorState::None;
         }
         ret
+    }
+
+    /// The loaded index page at the top of the stack, the key info of the index, and the cell
+    /// index of the cursor. Returns None for a table B-tree or when the top page is not loaded.
+    /// Only the specs use this function.
+    #[cfg(anodized_panic)]
+    fn spec_top_index_page(&self) -> Option<(&PageContent, &[crate::types::KeyInfo], i32)> {
+        let key_info = &self.index_info.as_ref()?.key_info;
+        let level = usize::try_from(self.stack.current_page).ok()?;
+        let page = self.stack.stack[level].as_ref()?;
+        if !page.is_loaded() || !page.is_index().ok()? {
+            return None;
+        }
+        Some((
+            page.get_contents(),
+            key_info,
+            self.stack.node_states[level].cell_idx,
+        ))
+    }
+
+    /// Returns true when an index key can go into the slot of the cursor: the cell before the
+    /// slot is less than the key and the cell at the slot is not less than the key. The insert
+    /// code puts the new cell at the slot and does not seek, so the slot must be correct.
+    /// A cell with overflow pages is not compared. Only the specs use this function.
+    #[cfg(anodized_panic)]
+    fn index_insert_slot_fits(&self, bkey: &BTreeKey) -> bool {
+        let (BTreeKey::IndexKey(record), Some((page, key_info, cell_idx))) =
+            (bkey, self.spec_top_index_page())
+        else {
+            return true;
+        };
+        let usable_space = self.usable_space();
+        let key = record.get_payload();
+        let slot = cell_idx.max(0) as usize;
+        let cmp_at = |idx: usize| {
+            index_cell_local_payload(page, idx, usable_space)
+                .and_then(|cell| cmp_index_payloads(key, cell, key_info))
+        };
+        slot <= page.cell_count()
+            && (slot == 0 || cmp_at(slot - 1).is_none_or(|ord| ord == Ordering::Greater))
+            && (slot == page.cell_count()
+                || cmp_at(slot).is_none_or(|ord| ord != Ordering::Greater))
+    }
+
+    /// Returns true when, after an index insert, the cursor points at a cell equal to the key
+    /// and the cells of its page are in strictly increasing key order. A cell with overflow
+    /// pages is not compared. Only the specs use this function.
+    ///
+    /// The function does not check uniqueness: the VDBE checks it before the insert, and an
+    /// MVCC checkpoint writes index rows in key order, so it can insert a key of a unique index
+    /// before it deletes the old row with the same key columns.
+    #[cfg(anodized_panic)]
+    fn index_insert_landed(&self, bkey: &BTreeKey) -> bool {
+        let BTreeKey::IndexKey(record) = bkey else {
+            return true;
+        };
+        let Some((page, key_info, cell_idx)) = self.spec_top_index_page() else {
+            return true;
+        };
+        let usable_space = self.usable_space();
+        let key = record.get_payload();
+        let Ok(idx) = usize::try_from(cell_idx) else {
+            return false;
+        };
+        if idx >= page.cell_count() {
+            return false;
+        }
+        let cells: Vec<Option<&[u8]>> = (0..page.cell_count())
+            .map(|i| index_cell_local_payload(page, i, usable_space))
+            .collect();
+        let sorted = cells.windows(2).all(|pair| match (pair[0], pair[1]) {
+            (Some(a), Some(b)) => {
+                cmp_index_payloads(a, b, key_info).is_none_or(|ord| ord == Ordering::Less)
+            }
+            _ => true,
+        });
+        let at_key = cells[idx]
+            .and_then(|cell| cmp_index_payloads(key, cell, key_info))
+            .is_none_or(|ord| ord == Ordering::Equal);
+        sorted && at_key
     }
 
     /// Balance a leaf page.
@@ -3974,13 +4251,17 @@ impl BTreeCursor {
                         let max_local = payload_overflow_threshold_max(page_type, usable_space);
                         let min_local = payload_overflow_threshold_min(page_type, usable_space);
                         let cell_count = old_page_contents.cell_count();
+                        let cell_pointer_array_offset =
+                            old_page_contents.cell_pointer_array_offset();
                         debug_validate_cells!(&old_page_contents, usable_space);
                         for cell_idx in 0..cell_count {
+                            let cell_pointer = old_page_contents.read_u16_no_offset(
+                                cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
+                            );
                             let (cell_start, cell_len, _) = old_page_contents
-                                ._cell_get_raw_region_faster(
-                                    cell_idx,
+                                .cell_get_raw_region_at(
+                                    cell_pointer as usize,
                                     usable_space,
-                                    cell_count,
                                     max_local,
                                     min_local,
                                     page_type,
@@ -4089,7 +4370,7 @@ impl BTreeCursor {
                     #[cfg(debug_assertions)]
                     validate_cells_after_insertion(&cell_array, is_table_leaf);
 
-                    /* 3. Initiliaze current size of every page including overflow cells and divider cells that might be included. */
+                    /* 3. Initiliaze current size of every page including overflow cells. Divider cells are not counted because they are stored in the parent page, not in the sibling. */
                     let mut new_page_sizes: [i64; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE] =
                         [0; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE];
                     let header_size = if is_leaf {
@@ -4111,13 +4392,6 @@ impl BTreeCursor {
                         for overflow in &page_contents.overflow_cells {
                             // 2 to account of pointer
                             new_page_sizes[i] += 2 + overflow.payload.len() as i64;
-                        }
-                        let is_last_sibling = i == balance_info.sibling_count - 1;
-                        if !is_leaf && !is_last_sibling {
-                            // Account for divider cell which is included in this page.
-                            new_page_sizes[i] += cell_array.cell_payloads
-                                [cell_array.cell_count_up_to_page(i)]
-                            .len() as i64;
                         }
                     }
 
@@ -4919,7 +5193,7 @@ impl BTreeCursor {
     }
 
     #[cfg(debug_assertions)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn post_balance_non_root_validation(
         parent_page: &PageRef,
         balance_info: &BalanceInfo,
@@ -5414,9 +5688,9 @@ impl BTreeCursor {
         root_contents.overflow_cells.clear();
         self.root_page = root.get().id() as i64;
         self.stack.clear();
-        self.stack.push(root);
+        self.stack.push(root)?;
         self.stack.set_cell_index(0); // leave parent pointing at the rightmost pointer (in this case 0, as there are no cells), since we will be balancing the rightmost child page.
-        self.stack.push(child);
+        self.stack.push(child)?;
         Ok(IOResult::Done(()))
     }
 
@@ -5428,10 +5702,22 @@ impl BTreeCursor {
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
+    #[inline(always)]
     fn clear_overflow_pages(&mut self, first_overflow_page: Option<u32>) -> IOResultOr<()> {
         if first_overflow_page.is_none() && matches!(self.overflow_state, OverflowState::Start) {
             return Ok(IOResult::Done(()));
         }
+        self.free_overflow_pages(first_overflow_page)
+    }
+
+    /// The part of [Self::clear_overflow_pages] for a cell with overflow pages,
+    /// or for a free of overflow pages that is in progress.
+    ///
+    /// This function is not inlined. Most cells have no overflow pages, and
+    /// with this code inlined, each overwrite or delete of a cell saved and
+    /// restored the registers that only this code uses.
+    #[inline(never)]
+    fn free_overflow_pages(&mut self, first_overflow_page: Option<u32>) -> IOResultOr<()> {
         // `database_size` is invariant for the duration of this invocation, so
         // read the page-1 header at most once and reuse it for every overflow
         // page validation below instead of re-reading it per `ReadNext`.
@@ -5533,11 +5819,14 @@ impl BTreeCursor {
     /// ```
     ///
     /// The destruction order would be: [4',4,5,2,6,7,3,1]
-    fn destroy_btree_contents(&mut self, keep_root: bool) -> IOResultOr<Option<usize>> {
+    ///
+    /// Returns the number of entries removed: every leaf cell, plus every index interior cell.
+    fn destroy_btree_contents(&mut self, keep_root: bool) -> IOResultOr<u64> {
         if let CursorState::None = &self.state {
             let c = return_if_io!(self.move_to_root_nonblock());
             self.state = CursorState::Destroy(DestroyInfo {
                 state: DestroyState::Start,
+                removed_entries: 0,
             });
             if let Some(c) = c {
                 io_yield_one!(c);
@@ -5597,7 +5886,7 @@ impl BTreeCursor {
                                     // there.
                                     match self.pager.read_page(rightmost as i64)? {
                                         IOResult::Done((rightmost_page, c)) => {
-                                            self.stack.push(rightmost_page);
+                                            self.stack.push(rightmost_page)?;
                                             let destroy_info =
                                                 self.state.mut_destroy_info().expect(
                                                     "unable to get a mut reference to destroy state in cursor",
@@ -5645,11 +5934,20 @@ impl BTreeCursor {
                     match contents.is_leaf() {
                         //  For a leaf cell, clear the overflow pages associated with this cell
                         true => {
+                            // For a leaf cell without overflow pages, the
+                            // ClearOverflowPages and LoadPage states only
+                            // come back to ProcessPage. The loop stays in
+                            // ProcessPage, which moves to the next cell.
+                            let no_overflow = cell.first_overflow_page().is_none()
+                                && matches!(self.overflow_state, OverflowState::Start);
                             let destroy_info = self
                                 .state
                                 .mut_destroy_info()
                                 .expect("unable to get a mut reference to destroy state in cursor");
-                            destroy_info.state = DestroyState::ClearOverflowPages { cell };
+                            destroy_info.removed_entries += 1;
+                            if !no_overflow {
+                                destroy_info.state = DestroyState::ClearOverflowPages { cell };
+                            }
                             continue;
                         }
                         //  For interior cells, check the type of cell to determine what to do
@@ -5659,6 +5957,7 @@ impl BTreeCursor {
                                 let destroy_info = self.state.mut_destroy_info().expect(
                                     "unable to get a mut reference to destroy state in cursor",
                                 );
+                                destroy_info.removed_entries += 1;
                                 destroy_info.state = DestroyState::ClearOverflowPages { cell };
                                 continue;
                             }
@@ -5673,7 +5972,7 @@ impl BTreeCursor {
                                 // — see the rightmost branch comment above.
                                 match self.pager.read_page(child_page_id as i64)? {
                                     IOResult::Done((child_page, c)) => {
-                                        self.stack.push(child_page);
+                                        self.stack.push(child_page)?;
                                         let destroy_info =
                                             self.state.mut_destroy_info().expect(
                                                 "unable to get a mut reference to destroy state in cursor",
@@ -5713,7 +6012,7 @@ impl BTreeCursor {
                             let target = index_int_cell.left_child_page as i64;
                             match self.pager.read_page(target)? {
                                 IOResult::Done((child_page, c)) => {
-                                    self.stack.push(child_page);
+                                    self.stack.push(child_page)?;
                                     let destroy_info = self.state.mut_destroy_info().expect(
                                         "unable to get a mut reference to destroy state in cursor",
                                     );
@@ -5744,7 +6043,7 @@ impl BTreeCursor {
                 }
                 DestroyState::PendingDescent { target } => {
                     let (child_page, c) = return_if_io!(self.pager.read_page(target));
-                    self.stack.push(child_page);
+                    self.stack.push(child_page)?;
                     let destroy_info = self
                         .state
                         .mut_destroy_info()
@@ -5774,10 +6073,13 @@ impl BTreeCursor {
                             return_if_io!(self.pager.free_page(Some(page), page_id));
                         }
 
+                        let removed_entries = self
+                            .state
+                            .destroy_info()
+                            .expect("unable to get a reference to destroy state in cursor")
+                            .removed_entries;
                         self.state = CursorState::None;
-                        //  TODO: For now, no-op the result return None always. This will change once [AUTO_VACUUM](https://www.sqlite.org/lang_vacuum.html) is introduced
-                        //  At that point, the last root page(call this x) will be moved into the position of the root page of this table and the value returned will be x
-                        return Ok(IOResult::Done(None));
+                        return Ok(IOResult::Done(removed_entries));
                     }
                 }
             }
@@ -5834,52 +6136,59 @@ impl BTreeCursor {
         Ok(IOResult::Done(()))
     }
 
-    /// Populate the cell-layout tier of `blob_cache` for the cursor's current
-    /// table-leaf cell, unless it is already cached for this (page, cell), and pin
-    /// the cell's rowid for expiry tracking. Restoring a disturbed position may
-    /// yield IO; the layout parse itself reads only the resident leaf page.
+    /// Check that the cursor is on a table row, cache its layout, and remember its
+    /// rowid for expiry tracking. Restoring a disturbed position may yield IO.
     fn blob_ensure_layout(&mut self) -> IOResultOr<()> {
         return_if_io!(self.blob_ensure_position());
-        let usable = self.pager.usable_space();
-        turso_assert!(usable > 4, "usable space must exceed overflow header");
         let cell_idx = self.stack.current_cell_index();
         if cell_idx < 0 {
             return Err(LimboError::BlobHandleExpired.into());
         }
+        let contents = self.stack.top_ref().get_contents();
+        if contents.page_type()? != PageType::TableLeaf {
+            return Err(LimboError::InternalError(
+                "incremental blob I/O requires a table (rowid) row".to_string(),
+            )
+            .into());
+        }
+        let rowid = contents
+            .cell_table_leaf_read_header(cell_idx as usize)?
+            .rowid;
+        self.ensure_payload_layout()?;
+        self.blob_pinned_rowid = Some(rowid);
+        Ok(IOResult::Done(()))
+    }
+
+    /// Populate the cell-layout tier of `blob_cache` for the cell under the
+    /// cursor, in a table or an index b-tree, unless it is already cached for
+    /// this (page, cell). This and `overflow_pages` are SQLite's BtCursor.info
+    /// and BtCursor.aOverflow, which accessPayload (btree.c) uses for both
+    /// column reads and incremental blob I/O.
+    fn ensure_payload_layout(&mut self) -> Result<()> {
+        let usable = self.usable_space();
+        turso_assert!(usable > 4, "usable space must exceed overflow header");
+        let cell_idx = self.stack.current_cell_index();
+        turso_assert!(
+            cell_idx >= 0,
+            "cursor must be on a cell to read its payload"
+        );
         let cell_idx = cell_idx as usize;
         let leaf_id = self.stack.top_ref().get().id();
         if self.blob_cache.valid
             && self.blob_cache.leaf_id == leaf_id
             && self.blob_cache.cell_idx == cell_idx
         {
-            return Ok(IOResult::Done(()));
+            return Ok(());
         }
-        // Extract owned scalars from the cell before mutating the cache (the cell borrows
-        // the page, which borrows `self`).
-        let (rowid, local_off, local_len, payload_size, first_overflow) = {
-            let page = self.stack.top_ref();
-            let contents = page.get_contents();
-            let base = contents.as_ptr().as_ptr() as usize;
-            let BTreeCell::TableLeafCell(cell) = contents.cell_get(cell_idx, usable)? else {
-                return Err(LimboError::InternalError(
-                    "incremental blob I/O requires a table (rowid) row".to_string(),
-                )
-                .into());
-            };
-            (
-                cell.rowid,
-                cell.payload.as_ptr() as usize - base,
-                cell.payload.len(),
-                cell.payload_size as usize,
-                cell.first_overflow_page,
-            )
-        };
-        if local_len > payload_size {
-            return Err(LimboError::Corrupt(format!(
-                "cell claims {payload_size} payload bytes but holds {local_len} locally"
-            ))
-            .into());
-        }
+        let contents = self.stack.top_ref().get_contents();
+        let (local, local_off, payload_size, first_overflow) =
+            contents.cell_read_payload_at(cell_idx, self.payload_limits)?;
+        let local_len = local.len();
+        let payload_size = payload_size as usize;
+        turso_debug_assert!(
+            local_len <= payload_size,
+            "a cell holds no more payload bytes on the page than the payload has"
+        );
         let c = &mut self.blob_cache;
         c.valid = false;
         c.leaf_id = leaf_id;
@@ -5893,12 +6202,11 @@ impl BTreeCursor {
         if let Some(fo) = first_overflow {
             crate::with_btree_allocation_site!(OverflowRead, c.overflow_pages.try_push(fo))?;
         }
-        self.blob_pinned_rowid = Some(rowid);
         c.valid = true;
         // Moving to a different cell: unpin the previous cell's cached overflow page.
         c.release_pinned_overflow();
-        c.col_valid = false;
-        Ok(IOResult::Done(()))
+        c.forget_column_reads();
+        Ok(())
     }
 
     /// Fetch the `idx`-th overflow page, reusing the pinned last page on a spatial-
@@ -5940,45 +6248,8 @@ impl BTreeCursor {
         if self.blob_cache.col_valid && self.blob_cache.col == column {
             return Ok(IOResult::Done(()));
         }
-        let local_off = self.blob_cache.local_off;
-        let local_len = self.blob_cache.local_len;
-        let payload_size = self.blob_cache.payload_size;
-        // The header-size varint itself is always local: either the record fits
-        // entirely in the local payload, or SQLite's minimum-local formula keeps
-        // well over 9 bytes (one max-size varint) on the leaf. A truncated varint
-        // here therefore means a corrupt cell, and read_varint reports it as such.
-        let (header_size, hpos0) = {
-            let page = self.stack.top_ref();
-            let contents = page.get_contents();
-            let local = &contents.as_ptr()[local_off..local_off + local_len];
-            crate::storage::sqlite3_ondisk::read_varint(local)?
-        };
-        let header_size = usize::try_from(header_size)
-            .map_err(|_| LimboError::Corrupt("record header size does not fit".to_string()))?;
-        if header_size < hpos0 || header_size > payload_size || header_size > MAX_RECORD_HEADER_SIZE
-        {
-            return Err(LimboError::Corrupt(format!(
-                "record header size {header_size} out of bounds (payload {payload_size})"
-            ))
-            .into());
-        }
-        let (body_off, len, serial) = if header_size <= local_len {
-            let page = self.stack.top_ref();
-            let contents = page.get_contents();
-            let local = &contents.as_ptr()[local_off..local_off + local_len];
-            blob_locate_column_in_header(&local[..header_size], hpos0, payload_size, column)?
-        } else {
-            // Header spills into the overflow chain: materialize exactly the header
-            // bytes (bounded above by MAX_RECORD_HEADER_SIZE) and parse those. On an
-            // IO yield the whole function restarts; every step up to here is a pure
-            // cached read, so the restart is cheap and idempotent.
-            let mut header = crate::with_btree_allocation_site!(
-                BlobRecordHeader,
-                crate::alloc::try_vec![0u8; header_size]
-            )?;
-            return_if_io!(self.blob_read_range(0, &mut header));
-            blob_locate_column_in_header(&header, hpos0, payload_size, column)?
-        };
+        let (columns, _) = return_if_io!(self.record_columns());
+        let (body_off, len, serial) = blob_locate_column_in_header(columns, column)?;
         let c = &mut self.blob_cache;
         c.col = column;
         c.col_body_off = body_off;
@@ -6029,7 +6300,7 @@ impl BTreeCursor {
                     Some(p) => *p,
                     None => {
                         return Err(LimboError::Corrupt(
-                            "blob value needs overflow pages but has none".to_string(),
+                            "record needs overflow pages but has none".to_string(),
                         )
                         .into())
                     }
@@ -6061,10 +6332,10 @@ impl BTreeCursor {
     /// Map payload offset `pos` (0 = first payload byte) to the physical span that
     /// begins there, yielding at most `remaining` bytes. Pure arithmetic over the
     /// cached cell layout; the caller fetches the page and copies. Requires
-    /// `blob_ensure_layout` to have populated the layout tier.
+    /// `ensure_payload_layout` to have populated the layout tier.
     fn blob_span(&self, pos: usize, remaining: usize) -> BlobSpan {
         // Overflow spans divide by `per` (bytes per overflow page); it is `usable - 4`,
-        // established > 0 by blob_ensure_layout. Assert it so the invariant is explicit.
+        // established > 0 by ensure_payload_layout. Assert it so the invariant is explicit.
         turso_debug_assert!(
             self.blob_cache.per > 0,
             "overflow bytes-per-page must be > 0"
@@ -6089,24 +6360,31 @@ impl BTreeCursor {
         }
     }
 
-    /// Copy `buf.len()` bytes starting at payload offset `off` (0 = first byte of the
-    /// value) into `buf`, spanning the leaf-local payload and the overflow chain. Uses
-    /// the O(1) overflow cache to locate each page. Requires `blob_ensure_layout` first.
-    fn blob_read_range(&mut self, off: usize, buf: &mut [u8]) -> IOResultOr<()> {
-        let len = buf.len();
+    /// Pass the `len` payload bytes starting at payload offset `off` to `sink`, in
+    /// order, one page's worth at a time. Uses the O(1) overflow cache to locate each
+    /// page, and reads the overflow pages before the range only for their next-page
+    /// pointers, as SQLite's accessPayload (btree.c) does. When a page read yields
+    /// for IO, `sink` has received every byte before that page. Requires
+    /// `ensure_payload_layout` first.
+    fn copy_payload_range(
+        &mut self,
+        off: usize,
+        len: usize,
+        mut sink: impl FnMut(&[u8]),
+    ) -> IOResultOr<()> {
         let mut done = 0usize;
         while done < len {
             match self.blob_span(off + done, len - done) {
                 // Local bytes are on the resident leaf page — no IO.
                 BlobSpan::Local { page_off, take } => {
                     let src = self.stack.top_ref().get_contents().as_ptr();
-                    buf[done..done + take].copy_from_slice(&src[page_off..page_off + take]);
+                    sink(&src[page_off..page_off + take]);
                     done += take;
                 }
                 BlobSpan::Overflow { idx, within, take } => {
                     let page = return_if_io!(self.blob_overflow_page(idx));
                     let src = page.get_contents().as_ptr();
-                    buf[done..done + take].copy_from_slice(&src[4 + within..4 + within + take]);
+                    sink(&src[4 + within..4 + within + take]);
                     done += take;
                 }
             }
@@ -6152,7 +6430,7 @@ impl BTreeCursor {
     }
 
     /// Validate the byte range `[off, off+len)` against column `column`'s value and
-    /// return its payload-relative start offset (for `blob_read_range` /
+    /// return its payload-relative start offset (for `copy_payload_range` /
     /// `blob_write_range`). One bounds check backs both read and write.
     fn blob_resolve_range(&mut self, column: usize, off: usize, len: usize) -> IOResultOr<usize> {
         return_if_io!(self.blob_typed_column(column));
@@ -6194,8 +6472,9 @@ impl BTreeCursor {
         if len == 0 {
             return Ok(IOResult::Done(()));
         }
-        out.resize(len, 0);
-        return_if_io!(self.blob_read_range(payload_off, out));
+        return_if_io!(
+            self.copy_payload_range(payload_off, len, |chunk| { out.extend_from_slice(chunk) })
+        );
         Ok(IOResult::Done(()))
     }
 
@@ -6430,12 +6709,30 @@ impl BTreeCursor {
     /// written (`None` when unknown); peers backing incremental blob handles use it
     /// to expire exactly when their own row is hit (sqlite3's
     /// invalidateIncrblobCursors, btree.c:672).
+    #[inline(always)]
     fn drive_pending_peer_save(&mut self, written_rowid: Option<i64>) -> IOResultOr<()> {
+        // BTCF_Multiple fast path (sqlite3 btree.c:9348).
+        if self.pending_peer_save.is_none()
+            && matches!(self.state, CursorState::None)
+            && !self.has_peers.load(crate::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(IOResult::Done(()));
+        }
+        self.save_peer_positions(written_rowid)
+    }
+
+    /// The part of [Self::drive_pending_peer_save] after its fast check: the
+    /// cursor has peers, a save is in progress, or the cursor is in an
+    /// operation.
+    ///
+    /// This function is not inlined. Most cursors have no peers, and with this
+    /// code inlined, each write saved and restored the registers that only this
+    /// code uses.
+    #[inline(never)]
+    fn save_peer_positions(&mut self, written_rowid: Option<i64>) -> IOResultOr<()> {
         if self.pending_peer_save.is_none() && matches!(self.state, CursorState::None) {
-            // BTCF_Multiple fast path (sqlite3 btree.c:9348).
-            if !self.has_peers.load(crate::sync::atomic::Ordering::Relaxed) {
-                return Ok(IOResult::Done(()));
-            }
+            // In this state, `drive_pending_peer_save` calls this function only
+            // when the cursor has peers.
             let dyn_ref: &dyn CursorTrait = self;
             let peers = self.pager.snapshot_peers_for_root(dyn_ref);
             if peers.is_empty() {
@@ -6479,10 +6776,20 @@ impl BTreeCursor {
 
     /// Drop any pending saved seek-context; used by callers that re-navigate
     /// from the root and don't want restore_context to clobber them.
+    ///
+    /// Also drops skip_advance. That flag says "the next next() must return
+    /// the cell the cursor already sits on" and only describes the position a
+    /// delete or restore left behind. Once the cursor moves somewhere else,
+    /// the flag is wrong: after seek_to_last() it would stop the next() in
+    /// NewRowid from stepping past the last row, and the following insert
+    /// would land before that row. SQLite keeps this "skip" state in eState,
+    /// and moveToRoot() resets eState (btree.c:5619), so sqlite3BtreeFirst()
+    /// and sqlite3BtreeLast() always discard it.
     #[inline]
     fn clear_saved_seek(&mut self) {
         self.context = None;
         self.valid_state = CursorValidState::Valid;
+        self.skip_advance = false;
     }
 
     #[inline]
@@ -6496,18 +6803,32 @@ impl BTreeCursor {
     /// peer-deleted cursor is still recoverable via Rewind/Seek, whereas our
     /// Invalid is reserved for cursors that can never be repositioned.
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
+    #[inline(always)]
     fn restore_context(&mut self) -> IOResultOr<()> {
         if !self.needs_restore() {
             return Ok(IOResult::Done(()));
         }
+        self.restore_saved_context()
+    }
+
+    /// The part of [Self::restore_context] for a cursor that has a saved
+    /// position to restore.
+    ///
+    /// This function is not inlined. The cursor operations call
+    /// [Self::restore_context] each time, and in most calls there is nothing to
+    /// restore. With this code inlined, each of these calls saved and restored
+    /// the registers that only this code uses.
+    #[inline(never)]
+    fn restore_saved_context(&mut self) -> IOResultOr<()> {
         if let CursorValidState::RequireAdvance(direction) = self.valid_state {
             return_if_io!(match direction {
                 // Avoid calling next()/prev() directly because they immediately call restore_context()
                 IterationDirection::Forwards => self.get_next_record(),
                 IterationDirection::Backwards => self.get_prev_record(),
             });
-            self.context = None;
+            let ctx = self.context.take().unwrap();
             self.valid_state = CursorValidState::Valid;
+            self.stay_before_entry_if_saved_in_gap(ctx.seek_op);
             return Ok(IOResult::Done(()));
         }
         let ctx = self.context.take().unwrap();
@@ -6521,6 +6842,7 @@ impl BTreeCursor {
                 match res {
                     SeekResult::Found => {
                         self.valid_state = CursorValidState::Valid;
+                        self.stay_before_entry_if_saved_in_gap(ctx.seek_op);
                         Ok(IOResult::Done(()))
                     }
                     SeekResult::TryAdvance => {
@@ -6547,6 +6869,17 @@ impl BTreeCursor {
                 self.context = Some(ctx);
                 Ok(IOResult::IO(io))
             }
+        }
+    }
+
+    /// A non-exact seek op (GE { eq_only: false } or GT) means the cursor was
+    /// saved in a gap by try_save_position_for_external_balance. The seek
+    /// landed on the row after the gap; put the cursor back in the gap so the
+    /// next next() returns that row instead of skipping it.
+    fn stay_before_entry_if_saved_in_gap(&mut self, seek_op: SeekOp) {
+        if !seek_op.eq_only() {
+            self.set_has_record(false);
+            self.skip_advance = true;
         }
     }
 
@@ -6779,6 +7112,12 @@ impl CursorTrait for BTreeCursor {
             match self.advance_state {
                 AdvanceState::Start => {
                     return_if_io!(self.restore_context());
+                    // skip_advance only tells a forward step to stay put. A
+                    // backward step from the cell after a deleted row is
+                    // already right, and it must consume the flag so a later
+                    // next() advances normally. Matches btreePrevious(),
+                    // which clears CURSOR_SKIPNEXT (btree.c:6439-6442).
+                    self.skip_advance = false;
                     self.advance_state = AdvanceState::Advance;
                 }
                 AdvanceState::Advance => {
@@ -6916,51 +7255,23 @@ impl CursorTrait for BTreeCursor {
 
     #[inline(always)]
     fn record_payload(&mut self) -> IOResultOr<Option<&[u8]>> {
-        if self.needs_restore() {
-            return restore_record_payload(self);
-        }
-        if self.null_flag || !self.has_record() {
+        let Some((local, payload_size)) = return_if_io!(self.fetch_payload_static()) else {
             return Ok(IOResult::Done(None));
+        };
+        if local.len() == payload_size {
+            return Ok(IOResult::Done(Some(local)));
         }
-        let noted = self.noted_payload;
-        if noted.size != 0 {
-            let size = noted.size as usize;
-            // A cell that keeps its whole payload on the page: the rowid
-            // read already found where it starts.
-            if size <= self.payload_limits.max_local_table {
-                let start = noted.start as usize;
-                let contents = self.stack.top_ref().get_contents();
-                if let Some(payload) = contents.payload_on_page(start, size) {
-                    return Ok(IOResult::Done(Some(payload)));
-                }
-            }
-        }
-        let contents = self.stack.top_ref().get_contents();
-        let cell_idx = self.stack.current_cell_index();
-        // Optimistically use a faster decoder that only handles leaf cells without overflow pages.
-        // If this fails, we'll degrade to the slower path.
-        if let Some((payload, start)) =
-            contents.decode_leaf_cell_without_overflow(cell_idx as usize, &self.payload_limits)
-        {
-            self.noted_payload = NotedPayload {
-                start: start as u32,
-                size: payload.len() as u32,
-            };
-            return Ok(IOResult::Done(Some(payload)));
-        }
-        return self.record_payload_general();
-
-        #[inline(never)]
-        fn restore_record_payload(cursor: &mut BTreeCursor) -> IOResultOr<Option<&[u8]>> {
-            return_if_io!(cursor.restore_context());
-            cursor.record_payload()
-        }
+        let record = return_if_io!(self.record());
+        Ok(IOResult::Done(record.map(ImmutableRecord::get_payload)))
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         tracing::debug!(valid_state = ?self.valid_state, cursor_state = ?self.state, is_write_in_progress = self.is_write_in_progress());
         self.noted_payload = NotedPayload::NONE;
+        // invalidateOverflowCache in sqlite3BtreeInsert and sqlite3BtreeDelete:
+        // the write may change the cells under the cursor.
+        self.blob_cache.reset();
         // saveAllCursors at the head of sqlite3BtreeInsert (btree.c:9348).
         return_if_io!(self.drive_pending_peer_save(key.maybe_rowid()));
         return_if_io!(self.insert_into_page(key));
@@ -6986,6 +7297,7 @@ impl CursorTrait for BTreeCursor {
     /// 10. Finish -> Delete operation is done. Return CursorResult(Ok())
     fn delete(&mut self) -> IOResultOr<()> {
         self.noted_payload = NotedPayload::NONE;
+        self.blob_cache.reset();
         if let CursorState::None = &self.state {
             // saveAllCursors at the head of sqlite3BtreeDelete (btree.c:9841). The
             // cursor is positioned on the row being deleted, so its rowid tells peer
@@ -7025,10 +7337,14 @@ impl CursorTrait for BTreeCursor {
                 }
 
                 DeleteState::DeterminePostBalancingSeekKey => {
-                    // FIXME: skip this work if we determine deletion wont result in balancing
-                    // Right now we calculate the key every time for simplicity/debugging
-                    // since it won't affect correctness which is more important
                     let page = self.stack.top_ref();
+                    let cell_idx = self.stack.current_cell_index() as usize;
+                    if !delete_may_need_balancing(page.get_contents(), cell_idx, usable_space)? {
+                        self.state = CursorState::Delete(DeleteState::LoadPage {
+                            post_balancing_seek_key: None,
+                        });
+                        continue;
+                    }
                     let target_key = if page.is_index()? {
                         let record = match return_if_io!(self.record()) {
                             Some(record) => record.clone(),
@@ -7393,7 +7709,7 @@ impl CursorTrait for BTreeCursor {
     /// Unlike [`btree_destroy`], which frees all pages including the root,
     /// this method only clears the tree’s contents. The root page remains
     /// allocated and is reset to an empty leaf page.
-    fn clear_btree(&mut self) -> IOResultOr<Option<usize>> {
+    fn clear_btree(&mut self) -> IOResultOr<u64> {
         // First entry only — destroy_btree_contents yields IO and resumes
         // through this method, so guard with the same state==None gate it
         // uses for its own state machine. Every page in this btree is about
@@ -7423,7 +7739,10 @@ impl CursorTrait for BTreeCursor {
         if matches!(self.state, CursorState::None) {
             self.pager.invalidate_peer_cursors(self);
         }
-        self.destroy_btree_contents(false)
+        let destroyed = self.destroy_btree_contents(false)?;
+        //  TODO: For now, no-op the result return None always. This will change once [AUTO_VACUUM](https://www.sqlite.org/lang_vacuum.html) is introduced
+        //  At that point, the last root page(call this x) will be moved into the position of the root page of this table and the value returned will be x
+        Ok(destroyed.map(|_| None))
     }
 
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
@@ -7507,7 +7826,7 @@ impl CursorTrait for BTreeCursor {
                         match self.pager.read_page(right_most_pointer as i64)? {
                             IOResult::Done((child, c)) => {
                                 self.stack.advance();
-                                self.stack.push(child);
+                                self.stack.push(child)?;
                                 if let Some(c) = c {
                                     io_yield_one!(c);
                                 }
@@ -7520,37 +7839,28 @@ impl CursorTrait for BTreeCursor {
                             }
                         }
                     } else {
-                        // Move to child left page
-                        let cell = contents.cell_get(cell_idx, self.usable_space())?;
+                        // Move to child left page.
+                        // Avoid full cell decoding (transmute, varint parsing, record building)
+                        // by directly reading the 4-byte left child pointer.
+                        let left_child_page =
+                            contents.cell_interior_read_left_child_page(cell_idx)?;
 
-                        match cell {
-                            BTreeCell::TableInteriorCell(TableInteriorCell {
-                                left_child_page,
-                                ..
-                            })
-                            | BTreeCell::IndexInteriorCell(IndexInteriorCell {
-                                left_child_page,
-                                ..
-                            }) => {
-                                // Same re-entry handling as the rightmost
-                                // branch above.
-                                match self.pager.read_page(left_child_page as i64)? {
-                                    IOResult::Done((child, c)) => {
-                                        self.stack.advance();
-                                        self.stack.push(child);
-                                        if let Some(c) = c {
-                                            io_yield_one!(c);
-                                        }
-                                    }
-                                    IOResult::IO(IOCompletions(spill_c)) => {
-                                        self.count_state = CountState::Descend {
-                                            target: left_child_page as i64,
-                                        };
-                                        io_yield_one!(spill_c);
-                                    }
+                        // Same re-entry handling as the rightmost
+                        // branch above.
+                        match self.pager.read_page(left_child_page as i64)? {
+                            IOResult::Done((child, c)) => {
+                                self.stack.advance();
+                                self.stack.push(child)?;
+                                if let Some(c) = c {
+                                    io_yield_one!(c);
                                 }
                             }
-                            _ => unreachable!(),
+                            IOResult::IO(IOCompletions(spill_c)) => {
+                                self.count_state = CountState::Descend {
+                                    target: left_child_page as i64,
+                                };
+                                io_yield_one!(spill_c);
+                            }
                         }
                     }
                 }
@@ -7560,7 +7870,7 @@ impl CursorTrait for BTreeCursor {
                     // this step; finish the descent and return to `Loop`.
                     let (child, c) = return_if_io!(self.pager.read_page(target));
                     self.stack.advance();
-                    self.stack.push(child);
+                    self.stack.push(child)?;
                     self.count_state = CountState::Loop;
                     if let Some(c) = c {
                         io_yield_one!(c);
@@ -7599,7 +7909,6 @@ impl CursorTrait for BTreeCursor {
             return Ok(IOResult::Done(()));
         }
         self.clear_saved_seek();
-        self.skip_advance = false;
         loop {
             match self.rewind_state {
                 RewindState::Start => {
@@ -7630,6 +7939,10 @@ impl CursorTrait for BTreeCursor {
     #[inline]
     fn invalidate_record(&mut self) {
         self.noted_payload = NotedPayload::NONE;
+        // SQLite clears BTCF_ValidOvfl on every cursor move: the next row
+        // read parses the cell again and drops the overflow page list and
+        // the kept bytes, which may belong to an earlier version of the row.
+        self.blob_cache.valid = false;
         if let Some(record) = self.reusable_immutable_record.as_mut() {
             record.invalidate();
         }
@@ -7653,6 +7966,8 @@ impl CursorTrait for BTreeCursor {
     /// next; next/prev land on `current_page == -1` and return Done(false).
     fn invalidate_btree_cache(&mut self) {
         self.stack.clear();
+        self.balance_state.sub_state = BalanceSubState::Start;
+        self.balance_state.balance_info = None;
         self.has_record = false;
         self.noted_payload = NotedPayload::NONE;
         self.move_to_right_state.1 = None;
@@ -7713,7 +8028,8 @@ impl CursorTrait for BTreeCursor {
         // Idempotent, so safe across IO re-entry into this function.
         self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
-        if self.valid_state != CursorValidState::Valid || !self.has_record() {
+        if self.valid_state != CursorValidState::Valid || !(self.has_record() || self.skip_advance)
+        {
             // Nothing to save: cursor has no live position. No invalidation
             // needed either — the stack is already in a state where the next
             // entry point will re-navigate from the root.
@@ -7735,48 +8051,67 @@ impl CursorTrait for BTreeCursor {
         if cell_idx < 0 {
             return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
         }
-        let (is_table, cell_count) = {
+        let (is_table, is_leaf, cell_count) = {
             let page = self.stack.top_ref();
             let contents = page.get_contents();
-            (contents.page_type()?.is_table(), contents.cell_count())
+            (
+                contents.page_type()?.is_table(),
+                contents.is_leaf(),
+                contents.cell_count(),
+            )
         };
-        if (cell_idx as usize) >= cell_count {
+        // With skip_advance, the next next() returns the cell at cell_idx
+        // without advancing, i.e. the cursor is in a gap (e.g. its row was
+        // deleted). Save the gap, not a row:
+        //   gap before cell K:                SeekTo(K, GE { eq_only: false })
+        //   gap after the leaf's last cell K: SeekTo(K, GT)
+        // restore_context sees the non-exact op and puts the cursor back in
+        // the gap. Without skip_advance, save the exact row as before.
+        let (key_cell, seek_op) = if !self.skip_advance {
+            if (cell_idx as usize) >= cell_count {
+                return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
+            }
+            (cell_idx as usize, SeekOp::GE { eq_only: true })
+        } else if (cell_idx as usize) < cell_count {
+            (cell_idx as usize, SeekOp::GE { eq_only: false })
+        } else if is_leaf && cell_count > 0 && cell_idx as usize == cell_count {
+            (cell_count - 1, SeekOp::GT)
+        } else {
             return Ok(IOResult::Done(SavePositionResult::MustInvalidate));
-        }
+        };
         if is_table {
             let page = self.stack.top_ref();
             let contents = page.get_contents();
             debug_assert!(
                 matches!(contents.page_type(), Ok(PageType::TableLeaf)),
-                "save_position: table cursor with has_record=true must be on a leaf"
+                "save_position: table cursor with a saved position must be on a leaf"
             );
-            let rowid = contents.cell_table_leaf_read_rowid(cell_idx as usize)?;
+            let rowid = contents.cell_table_leaf_read_rowid(key_cell)?;
             self.save_context(CursorContext {
                 key: CursorContextKey::TableRowId(rowid),
-                seek_op: SeekOp::GE { eq_only: true },
+                seek_op,
             });
             return Ok(IOResult::Done(SavePositionResult::Saved));
         }
-        // Index btree: yield IO for overflow chains. Allocate to the actual
-        // payload size so wide-key indexes don't keep a page-sized buffer
-        // per saved cursor.
-        let cloned = {
-            let record = return_if_io!(self.record());
-            let record = record.expect("has_record=true but record() returned None");
-            let payload = record.get_payload();
-            let mut owned = crate::with_btree_allocation_site!(
-                SavedCursorRecord,
-                ImmutableRecord::new(payload.len())
-            )?;
-            crate::with_btree_allocation_site!(
-                SavedCursorRecord,
-                owned.start_serialization(payload)
-            )?;
-            owned
-        };
+        // record() only reads the cell when has_record is set. A cursor in a
+        // gap has no record, so point it at key_cell to copy the key, then
+        // move it back (also when the read yields IO).
+        let in_gap = !self.has_record();
+        if in_gap {
+            self.stack.set_cell_index(key_cell as i32);
+            self.set_has_record(true);
+            self.invalidate_record();
+        }
+        let cloned = self.copy_current_index_record();
+        if in_gap {
+            self.stack.set_cell_index(cell_idx);
+            self.set_has_record(false);
+            self.invalidate_record();
+        }
+        let cloned = return_if_io!(cloned);
         self.save_context(CursorContext {
             key: CursorContextKey::IndexKeyRowId(ImmutableRecordRef::from_owned_record(cloned)),
-            seek_op: SeekOp::GE { eq_only: true },
+            seek_op,
         });
         Ok(IOResult::Done(SavePositionResult::Saved))
     }
@@ -7825,7 +8160,7 @@ impl CursorTrait for BTreeCursor {
                             let (child, c) =
                                 return_if_io!(self.read_page(right_most_pointer as i64));
                             self.stack.set_cell_index(contents.cell_count() as i32 + 1); // invalid on interior
-                            self.stack.push(child);
+                            self.stack.push(child)?;
                             if let Some(c) = c {
                                 io_yield_one!(c);
                             }
@@ -7868,22 +8203,195 @@ impl CursorTrait for BTreeCursor {
 }
 
 impl BTreeCursor {
-    #[inline(never)]
-    fn record_payload_general(&mut self) -> IOResultOr<Option<&[u8]>> {
-        let page = self.stack.top_ref();
-        let contents = page.get_contents();
+    /// Index btree: yields IO for overflow chains. Allocates to the actual
+    /// payload size so wide-key indexes don't keep a page-sized buffer per
+    /// saved cursor.
+    fn copy_current_index_record(&mut self) -> IOResultOr<ImmutableRecord> {
+        let record = return_if_io!(self.record());
+        let record = record.expect("has_record=true but record() returned None");
+        let payload = record.get_payload();
+        let mut owned = crate::with_btree_allocation_site!(
+            SavedCursorRecord,
+            ImmutableRecord::new(payload.len())
+        )?;
+        crate::with_btree_allocation_site!(SavedCursorRecord, owned.start_serialization(payload))?;
+        Ok(IOResult::Done(owned))
+    }
+
+    /// The bytes of the current record that are stored on the b-tree page,
+    /// and the size of the whole record. The two differ when the record
+    /// spills into overflow pages; `read_payload` reads any part of it.
+    /// Like SQLite's sqlite3BtreePayloadFetch and sqlite3BtreePayloadSize.
+    #[inline(always)]
+    pub(crate) fn payload_fetch(&mut self) -> IOResultOr<Option<(&[u8], usize)>> {
+        self.fetch_payload_static()
+    }
+
+    /// The columns of the current record's header, and the record bytes stored
+    /// on the b-tree page. Like SQLite's OP_Column, a header that does not fit
+    /// on the page is read on its own, and the page bytes then come back empty
+    /// so that every value is read through `read_payload`.
+    pub(crate) fn record_columns(&mut self) -> IOResultOr<(HeaderColumns<'_>, &[u8])> {
+        let Some((local, payload_size)) = return_if_io!(self.fetch_payload_static()) else {
+            return Err(LimboError::InternalError(
+                "reading a record header needs a row under the cursor".to_string(),
+            )
+            .into());
+        };
+        // The header-size varint itself is always local: either the record fits
+        // entirely in the local payload, or SQLite's minimum-local formula keeps
+        // well over 9 bytes (one max-size varint) on the leaf. A truncated varint
+        // here therefore means a corrupt cell, and read_varint reports it as such.
+        let (header_size, hpos0) = read_varint(local)?;
+        let header_size = usize::try_from(header_size)
+            .ok()
+            .filter(|&size| size >= hpos0 && size <= payload_size && size <= MAX_RECORD_HEADER_SIZE)
+            .ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "record header size {header_size} out of bounds (payload {payload_size})"
+                ))
+            })?;
+        if header_size <= local.len() {
+            let columns = HeaderColumns::new(&local[..header_size], hpos0, payload_size);
+            return Ok(IOResult::Done((columns, local)));
+        }
+        let header = return_if_io!(self.read_payload(KeptRead::Header, 0, header_size));
+        Ok(IOResult::Done((
+            HeaderColumns::new(header, hpos0, payload_size),
+            &[],
+        )))
+    }
+
+    /// The `len` bytes of the current record that start at byte `offset`, like
+    /// SQLite's sqlite3BtreePayload, read into the cursor's `which` buffer (see
+    /// [`KeptPayloadRead`]).
+    pub(crate) fn read_payload(
+        &mut self,
+        which: KeptRead,
+        offset: usize,
+        len: usize,
+    ) -> IOResultOr<&[u8]> {
+        self.ensure_payload_layout()?;
+        let mut kept = std::mem::take(self.blob_cache.kept_read_mut(which));
+        if !(kept.valid && kept.offset == offset && kept.len == len) {
+            // Growing the buffer copies its old bytes, which this read
+            // replaces. So a buffer that is too small is replaced by a new
+            // one with the capacity that growing gives.
+            let capacity = if kept.bytes.capacity() < len {
+                let capacity = len.max(kept.bytes.capacity() * 2);
+                kept.bytes = crate::alloc::vec![];
+                capacity
+            } else {
+                kept.bytes.clear();
+                len
+            };
+            match which {
+                KeptRead::Header => crate::with_btree_allocation_site!(
+                    BlobRecordHeader,
+                    kept.bytes.try_reserve(capacity)
+                )?,
+                KeptRead::Values => crate::with_btree_allocation_site!(
+                    OverflowRead,
+                    kept.bytes.try_reserve(capacity)
+                )?,
+            }
+            kept.valid = true;
+            kept.offset = offset;
+            kept.len = len;
+        }
+        let read = kept.bytes.len();
+        let copied = self.copy_payload_range(offset + read, len - read, |chunk| {
+            kept.bytes.extend_from_slice(chunk)
+        });
+        *self.blob_cache.kept_read_mut(which) = kept;
+        return_if_io!(copied);
+        Ok(IOResult::Done(&self.blob_cache.kept_read_mut(which).bytes))
+    }
+
+    /// Takes the bytes that the last `read_payload(KeptRead::Values, ..)` read
+    /// and keeps `buffer`, emptied, in their place. The cursor forgets that
+    /// read, so the next read of these values reads them from the pages again.
+    pub(crate) fn take_kept_values(
+        &mut self,
+        mut buffer: crate::alloc::Vec<u8>,
+    ) -> crate::alloc::Vec<u8> {
+        buffer.clear();
+        let kept = &mut self.blob_cache.kept_values;
+        kept.valid = false;
+        std::mem::replace(&mut kept.bytes, buffer)
+    }
+
+    /// `payload_fetch` with the page bytes typed as `'static`. `record_payload`
+    /// needs that: it either returns these bytes or goes on to call
+    /// `self.record()`, and with the bytes borrowing `self` the borrow checker
+    /// rejects the second branch.
+    #[inline(always)]
+    fn fetch_payload_static(&mut self) -> IOResultOr<Option<(&'static [u8], usize)>> {
+        if self.needs_restore() {
+            return restore_and_fetch_payload(self);
+        }
+        if self.null_flag || !self.has_record() {
+            return Ok(IOResult::Done(None));
+        }
+        let noted = self.noted_payload;
+        if noted.size != 0 {
+            let size = noted.size as usize;
+            // A cell that keeps its whole payload on the page: the rowid
+            // read already found where it starts.
+            if size <= self.payload_limits.max_local_table {
+                let start = noted.start as usize;
+                let contents = self.stack.top_ref().get_contents();
+                if let Some(payload) = contents.payload_on_page(start, size) {
+                    return Ok(IOResult::Done(Some((payload, size))));
+                }
+            }
+        }
+        let contents = self.stack.top_ref().get_contents();
         let cell_idx = self.stack.current_cell_index();
-        let (payload, payload_start, _payload_size, first_overflow_page) =
-            contents.cell_read_payload_at(cell_idx as usize, self.payload_limits)?;
-        if first_overflow_page.is_none() {
+        // Optimistically use a faster decoder that only handles leaf cells without overflow pages.
+        // If this fails, we'll degrade to the slower path.
+        if let Some((payload, start)) =
+            contents.decode_leaf_cell_without_overflow(cell_idx as usize, &self.payload_limits)
+        {
             self.noted_payload = NotedPayload {
-                start: payload_start as u32,
+                start: start as u32,
                 size: payload.len() as u32,
             };
-            return Ok(IOResult::Done(Some(payload)));
+            return Ok(IOResult::Done(Some((payload, payload.len()))));
         }
-        let record = return_if_io!(self.record());
-        Ok(IOResult::Done(record.map(ImmutableRecord::get_payload)))
+        return self.fetch_payload_general();
+
+        #[inline(never)]
+        fn restore_and_fetch_payload(
+            cursor: &mut BTreeCursor,
+        ) -> IOResultOr<Option<(&'static [u8], usize)>> {
+            return_if_io!(cursor.restore_context());
+            cursor.fetch_payload_static()
+        }
+    }
+
+    /// Parses the cell once into `blob_cache`, so the further reads of an
+    /// overflowing row find its layout there, as SQLite keeps BtCursor.info.
+    #[inline(never)]
+    fn fetch_payload_general(&mut self) -> IOResultOr<Option<(&'static [u8], usize)>> {
+        self.ensure_payload_layout()?;
+        let c = &self.blob_cache;
+        let contents = self.stack.top_ref().get_contents();
+        let Some(payload) = contents.payload_on_page(c.local_off, c.local_len) else {
+            return Err(LimboError::Corrupt(format!(
+                "cell payload {}..{} is outside the page",
+                c.local_off,
+                c.local_off + c.local_len
+            ))
+            .into());
+        };
+        if c.first_overflow.is_none() {
+            self.noted_payload = NotedPayload {
+                start: c.local_off as u32,
+                size: c.local_len as u32,
+            };
+        }
+        Ok(IOResult::Done(Some((payload, c.payload_size))))
     }
 
     /// True when the next cell is on the same leaf page and no resumable
@@ -7971,6 +8479,15 @@ pub enum IntegrityCheckError {
         page_id: i64,
         start: usize,
         end: usize,
+    },
+    #[error(
+        "Page {page_id} freeblock list not in ascending order at pc={pc} size={size} next={next}"
+    )]
+    FreeBlockOutOfOrder {
+        page_id: i64,
+        pc: usize,
+        size: usize,
+        next: usize,
     },
     #[error("Page {page_id} cell overlap detected at position={start} with previous_end={prev_end}. content_area={content_area}, is_free_block={is_free_block}")]
     CellOverlap {
@@ -8602,6 +9119,18 @@ pub fn integrity_check(
                     break;
                 }
                 coverage_checker.add_free_block(pc, pc + size);
+                if next != 0 && next <= pc + size + 3 {
+                    push_integrity_error(
+                        errors,
+                        IntegrityCheckError::FreeBlockOutOfOrder {
+                            page_id: page.get().id() as i64,
+                            pc,
+                            size,
+                            next,
+                        },
+                    )?;
+                    break;
+                }
                 pc = next;
             }
         }
@@ -8640,11 +9169,13 @@ impl PartialOrd for IntegrityCheckCellRange {
 /// MINIMUM_CELL_SIZE bytes, the least space any cell takes on a page (a freed cell must be
 /// able to hold a 4-byte freeblock header).
 ///
-/// Only index cells can be smaller: a one-column record of 0, 1, '' or X'' is 2 bytes, so
-/// its cell is 3. A leaf page stores such a cell padded and cell_get_raw_region reports the
-/// padded size, while a divider in the parent stores the cell's real size after its child
-/// pointer. Padding the cell whenever it is headed for a leaf keeps balancing working with
-/// one size; the record's own length prefix keeps readers from ever looking at the padding.
+/// Only leaf cells can be smaller. An index cell holding a one-column record of NULL, 0, 1, ''
+/// or X'' is 3 bytes (the record is 2), and so is a table cell with a rowid from 0 to 127 and an
+/// empty record (the temporary table of rowids an upsert wrote). A leaf page stores such a cell in
+/// a MINIMUM_CELL_SIZE slot and cell_get_raw_region reports the padded size, while an index
+/// divider in the parent stores the cell's real size after its child pointer. Padding the cell
+/// whenever it is headed for a leaf keeps balancing working with one size; the cell's own length
+/// prefix keeps readers from ever looking at the padding.
 fn ensure_min_cell_size(buf: &mut crate::alloc::Vec<u8>, cell_start: usize) {
     const ZEROS: [u8; MINIMUM_CELL_SIZE] = [0; MINIMUM_CELL_SIZE];
     let padding = (cell_start + MINIMUM_CELL_SIZE).saturating_sub(buf.len());
@@ -8759,21 +9290,18 @@ impl PageStack {
     /// Push a new page onto the stack.
     /// This effectively means traversing to a child page.
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG, name = "pagestack::push"))]
-    fn _push(&mut self, page: PageRef, starting_cell_idx: i32) {
+    fn _push(&mut self, page: PageRef, starting_cell_idx: i32) -> Result<()> {
         tracing::trace!(current = self.current_page, new_page_id = page.get().id(),);
-        'validate: {
-            let current = self.current_page;
-            if current == -1 {
-                break 'validate;
-            }
-            let current_top = self.stack[current as usize].as_ref();
-            if let Some(current_top) = current_top {
-                turso_assert!(
-                    current_top.get().id() != page.get().id(),
-                    "about to push page twice",
-                    { "page_id": page.get().id() }
-                );
-            }
+        // A child pointer that leads back to a page already on the path
+        // from the root makes the tree a loop. That only happens in a
+        // corrupt file, so report it instead of descending forever.
+        let page_id = page.get().id();
+        let on_path = self.stack[..(self.current_page + 1) as usize]
+            .iter()
+            .flatten()
+            .any(|ancestor| ancestor.get().id() == page_id);
+        if on_path {
+            crate::bail_corrupt_error!("page {page_id} is its own ancestor in the b-tree");
         }
         self.populate_parent_cell_count();
         self.current_page += 1;
@@ -8793,6 +9321,7 @@ impl PageStack {
             cell_idx: starting_cell_idx,
             cell_count: None, // we don't know the cell count yet, so we set it to None. any code pushing a child page onto the stack MUST set the parent page's cell_count.
         };
+        Ok(())
     }
 
     /// Populate the parent page's cell count.
@@ -8823,12 +9352,12 @@ impl PageStack {
         self.node_states[current].cell_count = Some(cell_count);
     }
 
-    fn push(&mut self, page: PageRef) {
-        self._push(page, -1);
+    fn push(&mut self, page: PageRef) -> Result<()> {
+        self._push(page, -1)
     }
 
-    fn push_backwards(&mut self, page: PageRef) {
-        self._push(page, i32::MAX);
+    fn push_backwards(&mut self, page: PageRef) -> Result<()> {
+        self._push(page, i32::MAX)
     }
 
     /// Pop a page off the stack.
@@ -9039,6 +9568,18 @@ impl CellArray {
 /// Try to find a freeblock inside the cell content area that is large enough to fit the given amount of bytes.
 /// Used to check if a cell can be inserted into a freeblock to reduce fragmentation.
 /// Returns the absolute byte offset of the freeblock if found.
+#[spec(
+    captures: [
+        compute_free_space(page_ref, usable_space).ok() as free0,
+        page_layout_consistent(page_ref, usable_space, None) as ok0,
+    ],
+    ensures: |out| !ok0 || !matches!(out, Ok(Some(_))) || {
+        let pc = out.as_ref().ok().copied().flatten().unwrap_or_default();
+        pc + amount <= usable_space
+            && compute_free_space(page_ref, usable_space).ok() == free0.map(|f| f - amount)
+            && page_layout_consistent(page_ref, usable_space, Some((pc, amount)))
+    },
+)]
 fn find_free_slot(
     page_ref: &PageContent,
     usable_space: usize,
@@ -9139,7 +9680,11 @@ fn find_free_slot(
 pub fn btree_init_page(page: &PageRef, page_type: PageType, offset: usize, usable_space: usize) {
     // setup btree page
     let contents = page.get_contents();
-    contents.overflow_cells.clear();
+    turso_assert!(
+        contents.overflow_cells.is_empty(),
+        "btree_init_page: page still has overflow cells from an earlier insert or balance",
+        { "page_id": page.get().id(), "overflow_count": contents.overflow_cells.len() }
+    );
     tracing::debug!(
         "btree_init_page(id={}, offset={}, usable_space={})",
         page.get().id(),
@@ -9183,6 +9728,19 @@ fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
     unsafe { std::mem::transmute::<&mut [u8], &'static mut [u8]>(buf) }
 }
 
+#[spec(
+    // Only balance_non_root calls this function, and page 1 is always a root page.
+    requires: page.offset() == 0,
+    captures: [
+        cell_array_copies(cell_array, start_new_cells, number_new_cells) as expected,
+        page_layout_consistent(page, usable_space, None) as ok0,
+    ],
+    ensures: [
+        |out| out.is_err() || page.cell_count() == number_new_cells,
+        |out| out.is_err() || page_cells_match(page, 0, &expected, usable_space),
+        |out| !ok0 || out.is_err() || page_layout_consistent(page, usable_space, None),
+    ],
+)]
 fn edit_page(
     page: &mut PageContent,
     start_old_cells: usize,
@@ -9299,6 +9857,9 @@ fn shift_cells_left(page: &mut PageContent, count_cells: usize, number_to_shift:
     );
 }
 
+// The cell offsets below are relative to page.offset(), and free_cell_range expects offsets
+// from the start of the page. They are the same only when page.offset() is 0.
+#[spec(requires: page.offset() == 0)]
 fn page_free_array(
     page: &mut PageContent,
     first: usize,
@@ -9413,6 +9974,18 @@ impl std::ops::DerefMut for DefragmentedPage<'_> {
 /// 4. Shifting existing cell pointers once
 /// 5. Writing all new cell pointers in one pass
 /// 6. Updating cell count once
+#[spec(
+    captures: [
+        page.cell_count() as count0,
+        cell_array_copies(cell_array, first, count) as expected,
+        page_layout_consistent(page, _usable_space, None) as ok0,
+    ],
+    ensures: [
+        |out| out.is_err() || page.cell_count() == count0 + count,
+        |out| out.is_err() || page_cells_match(page, start_insert, &expected, _usable_space),
+        |out| !ok0 || out.is_err() || page_layout_consistent(page, _usable_space, None),
+    ],
+)]
 fn page_insert_array(
     page: &mut DefragmentedPage,
     first: usize,
@@ -9872,6 +10445,20 @@ fn defragment_page_for_insert(
 }
 
 /// Defragment a page. This means packing all the cells to the end of the page.
+#[spec(
+    captures: [
+        compute_free_space(page, usable_space).ok() as free0,
+        page_cell_bytes(page, usable_space) as cells0,
+        page_layout_consistent(page, usable_space, None) as ok0,
+    ],
+    ensures: [
+        |out| !ok0 || out.is_err() || page.first_freeblock() == 0,
+        |out| !ok0 || out.is_err() || compute_free_space(page, usable_space).ok() == free0,
+        |out| !ok0 || out.is_err() || page_cell_bytes(page, usable_space) == cells0,
+        |out| !ok0 || out.is_err() || page_layout_consistent(page, usable_space, None),
+        |out| !ok0 || out.is_err() || max_frag_bytes >= 0 || page.num_frag_free_bytes() == 0,
+    ],
+)]
 fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isize) -> Result<()> {
     debug_validate_cells!(page, usable_space);
     tracing::debug!("defragment_page (optimized in-place)");
@@ -9902,19 +10489,45 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
         }
     }
 
-    // A small struct to hold cell metadata for sorting.
-    // Size: 2 + 2 + 8 = 12 bytes, with alignment likely 16 bytes.
+    /// The old offset, the size and the cell pointer index of a cell, in one
+    /// u64: bits 32..48 hold the old offset, bits 16..32 the size and bits
+    /// 0..16 the index. The order of two values is the order of their old
+    /// offsets, because two cells never have the same offset, so the sort
+    /// compares plain integers. A cell count is a u16 in the page header, so
+    /// each index fits in 16 bits.
     #[derive(Clone, Copy)]
-    struct CellInfo {
-        old_offset: u16,
-        size: u16,
-        pointer_index: usize,
+    struct CellInfo(u64);
+
+    impl CellInfo {
+        #[inline(always)]
+        fn new(old_offset: u16, size: u16, pointer_index: usize) -> Self {
+            Self(
+                (u64::from(old_offset) << 32)
+                    | (u64::from(size) << 16)
+                    | (pointer_index as u64 & 0xFFFF),
+            )
+        }
+
+        #[inline(always)]
+        fn old_offset(self) -> u16 {
+            (self.0 >> 32) as u16
+        }
+
+        #[inline(always)]
+        fn size(self) -> u16 {
+            (self.0 >> 16) as u16
+        }
+
+        #[inline(always)]
+        fn pointer_index(self) -> usize {
+            usize::from(self.0 as u16)
+        }
     }
 
-    // Use stack allocation for the common case (most pages have <256 cells).
+    // Use stack allocation for the common case (most pages have <512 cells).
     // This avoids heap allocation in the hot path.
-    // MAX_STACK_CELLS * 16 bytes = 4KB of stack space.
-    const MAX_STACK_CELLS: usize = 256;
+    // MAX_STACK_CELLS * 8 bytes = 4KB of stack space.
+    const MAX_STACK_CELLS: usize = 512;
 
     // Helper function to process cells and defragment the page.
     // This is generic over the slice type to work with both stack and heap storage.
@@ -9928,27 +10541,28 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
 
         // Move data and update pointers.
         let mut cbrk = usable_space;
-        for cell in cells.iter() {
-            cbrk -= cell.size as usize;
+        for &cell in cells.iter() {
+            let size = cell.size() as usize;
+            cbrk -= size;
             let new_offset = cbrk;
-            let old_offset = cell.old_offset as usize;
+            let old_offset = cell.old_offset() as usize;
 
             // Basic corruption check
             turso_assert!(
-                new_offset >= first_cell_content_byte && old_offset + cell.size as usize <= usable_space,
+                new_offset >= first_cell_content_byte && old_offset + size <= usable_space,
                 "corrupt page detected during defragmentation",
-                { "new_offset": new_offset, "first_cell_content_byte": first_cell_content_byte, "old_offset": old_offset, "cell_size": cell.size, "usable_space": usable_space }
+                { "new_offset": new_offset, "first_cell_content_byte": first_cell_content_byte, "old_offset": old_offset, "cell_size": size, "usable_space": usable_space }
             );
 
             // Move the cell data. `copy_within` is the idiomatic and safe
             // way to perform a `memmove` operation on a slice.
             if new_offset != old_offset {
-                let src_range = old_offset..(old_offset + cell.size as usize);
+                let src_range = old_offset..(old_offset + size);
                 buffer.copy_within(src_range, new_offset);
             }
 
             // Update the pointer in the cell pointer array to the new offset.
-            let pointer_location = cell_pointer_area_offset + (cell.pointer_index * 2);
+            let pointer_location = cell_pointer_area_offset + (cell.pointer_index() * 2);
             turso_assert!(
                 new_offset < PageSize::MAX as usize,
                 "new_offset exceeds PageSize::MAX",
@@ -9978,10 +10592,9 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     let mut cells = SmallVec::<[CellInfo; MAX_STACK_CELLS]>::with_capacity(cell_count);
     for i in 0..cell_count {
         let pc = page.read_u16_no_offset(cell_offset + (i * 2));
-        let (_, size, _) = page._cell_get_raw_region_faster(
-            i,
+        let (_, size, _) = page.cell_get_raw_region_at(
+            pc as usize,
             usable_space,
-            cell_count,
             max_local,
             min_local,
             page_type,
@@ -9992,18 +10605,14 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
         }
         last_offset = pc;
 
-        cells.push(CellInfo {
-            old_offset: pc,
-            size: size as u16,
-            pointer_index: i,
-        });
+        cells.push(CellInfo::new(pc, size as u16, i));
     }
 
     // Sort once, descending by old physical offset — the order the copy
     // loop in `process_cells` needs. Using unstable sort is fine as the
     // original order doesn't matter.
     if !is_physically_sorted {
-        cells.sort_unstable_by(|a, b| b.old_offset.cmp(&a.old_offset));
+        cells.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     }
 
     // Cells below the pointer array or overlapping each other mean the
@@ -10015,14 +10624,14 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     // in reverse checks the regions in ascending offset order.
     let first_allowed_cell_offset = cell_offset + 2 * cell_count;
     let mut previous_end = first_allowed_cell_offset;
-    for cell in cells.iter().rev() {
-        if (cell.old_offset as usize) < previous_end {
+    for &cell in cells.iter().rev() {
+        let old_offset = cell.old_offset() as usize;
+        if old_offset < previous_end {
             return Err(LimboError::Corrupt(format!(
-                "page has overlapping or misplaced cells at offset {}",
-                cell.old_offset
+                "page has overlapping or misplaced cells at offset {old_offset}"
             )));
         }
-        previous_end = cell.old_offset as usize + cell.size as usize;
+        previous_end = old_offset + cell.size() as usize;
     }
 
     process_cells(page, usable_space, &cells)?;
@@ -10072,6 +10681,28 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
 /// insert_into_cell() is called from insert_into_page(),
 /// and the overflow cell count is used to determine if the page overflows,
 /// i.e. whether we need to balance the btree after the insert.
+#[spec(
+    captures: [
+        compute_free_space(page, usable_space).ok() as free0,
+        page.cell_count() as count0,
+        page.overflow_cells.len() as overflow0,
+        page_layout_consistent(page, usable_space, None) as ok0,
+    ],
+    ensures: [
+        // Some tests insert bytes that do not parse as a cell. The layout check needs cells that
+        // parse to their own length.
+        |out| !ok0 || out.is_err()
+            || (page.overflow_cells.len() == overflow0
+                && !page_cells_match(page, cell_idx, &[payload.to_vec()], usable_space))
+            || page_layout_consistent(page, usable_space, None),
+        |out| !ok0 || out.is_err() || page.overflow_cells.len() != overflow0 || (
+            page.cell_count() == count0 + 1
+                && page.as_ptr().get(page.cell_get_raw_start_offset(cell_idx)..).is_some_and(|b| b.starts_with(payload))
+                && compute_free_space(page, usable_space).ok()
+                    == free0.map(|f| f - payload.len().max(MINIMUM_CELL_SIZE) - CELL_PTR_SIZE_BYTES)
+        ),
+    ],
+)]
 fn _insert_into_cell(
     page: &mut PageContent,
     payload: &[u8],
@@ -10103,7 +10734,7 @@ fn _insert_into_cell(
             }
         }
         let mut payload = crate::with_btree_allocation_site!(OverflowCell, payload.try_to_vec())?;
-        if page.page_type()? == PageType::IndexLeaf {
+        if matches!(page.page_type()?, PageType::IndexLeaf | PageType::TableLeaf) {
             // Balancing must see one size for every leaf cell, whether it sits on the page
             // (where cell_get_raw_region reports at least the minimum size) or overflowed.
             ensure_min_cell_size(&mut payload, 0);
@@ -10263,6 +10894,20 @@ fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> 
 
 /// Allocate space for a cell on a page.
 #[inline]
+#[spec(
+    captures: [
+        compute_free_space(page_ref, usable_space).ok() as free0,
+        amount.max(MINIMUM_CELL_SIZE) as wanted,
+        page_layout_consistent(page_ref, usable_space, None) as ok0,
+    ],
+    ensures: |out| !ok0 || free0 != Some(free_space) || out.is_err() || {
+        let pc = *out.as_ref().unwrap() as usize;
+        pc >= page_ref.unallocated_region_start()
+            && pc + wanted <= usable_space
+            && compute_free_space(page_ref, usable_space).ok() == Some(free_space - wanted)
+            && page_layout_consistent(page_ref, usable_space, Some((pc, wanted)))
+    },
+)]
 fn allocate_cell_space(
     page_ref: &PageContent,
     mut amount: usize,
@@ -10355,7 +11000,7 @@ pub enum CopyDataState {
 /// If the record is too large to fit in the cell, it will spill onto overflow pages.
 /// This function needs a separate [FillCellPayloadState] because allocating overflow pages
 /// may require I/O.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn fill_cell_payload(
     page: &PageRef,
     int_key: Option<i64>,
@@ -10453,9 +11098,14 @@ fn fill_cell_payload(
                             );
                             turso_assert!(*dst_data_offset == overflow_page_pointer_size, "data must be copied to overflow page pointer offset on overflow pages", { "dst_data_offset": dst_data_offset, "overflow_page_pointer_size": overflow_page_pointer_size });
                             let contents = cur_page.get_contents();
-                            let buf = &mut contents.as_ptr()
-                                [*dst_data_offset..*dst_data_offset + amount_to_copy];
-                            buf.copy_from_slice(record_offset_slice_to_copy);
+                            let page_buf = contents.as_ptr();
+                            let payload_end = *dst_data_offset + amount_to_copy;
+                            page_buf[*dst_data_offset..payload_end]
+                                .copy_from_slice(record_offset_slice_to_copy);
+                            // `allocate_overflow_page` does not clear the page. The
+                            // bytes after the payload are zero: the end of the payload
+                            // on the last page, and the reserved bytes on each page.
+                            page_buf[payload_end..].fill(0);
                         } else {
                             // Copy data into the cell payload on the btree page.
                             let buf = &mut cell_payload
@@ -10485,6 +11135,10 @@ fn fill_cell_payload(
                             "new overflow page is not loaded"
                         );
                         let new_overflow_page_id = new_overflow_page.get().id() as u32;
+                        // The pointer to the next overflow page is zero until the next
+                        // page is allocated, and stays zero on the last page.
+                        new_overflow_page.get_contents().as_ptr()[..overflow_page_pointer_size]
+                            .fill(0);
 
                         if let Some(prev_page) = current_overflow_page {
                             // Update the previous overflow page's "next overflow page" pointer to point to the new overflow page.
@@ -10581,9 +11235,38 @@ pub fn payload_overflow_threshold_min(_page_type: PageType, usable_space: usize)
     ((usable_space - 12) * 32 / 255) - 23
 }
 
+/// Same rule as `sqlite3BtreeDelete`: an interior delete may always need balancing, and a leaf
+/// delete needs it when the freed cell and its 2-byte cell pointer leave more than 2/3 of the page free.
+fn delete_may_need_balancing(
+    page: &PageContent,
+    cell_idx: usize,
+    usable_space: usize,
+) -> Result<bool> {
+    if !page.is_leaf() || page.cell_count() == 1 || !page.overflow_cells.is_empty() {
+        return Ok(true);
+    }
+    let (_, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
+    let free_space_after_delete = compute_free_space(page, usable_space)? + cell_len + 2;
+    Ok(free_space_after_delete * 3 > usable_space * 2)
+}
+
 /// Drop a cell from a page.
 /// This is done by freeing the range of bytes that the cell occupies.
 #[inline]
+#[spec(
+    captures: [
+        compute_free_space(page, usable_space).ok() as free0,
+        page.cell_get_raw_region(cell_idx, usable_space).ok() as region0,
+        page.cell_count() as count0,
+        page_layout_consistent(page, usable_space, None) as ok0,
+    ],
+    ensures: [
+        |out| !ok0 || out.is_err() || page_layout_consistent(page, usable_space, None),
+        |out| !ok0 || out.is_err() || page.cell_count() + 1 == count0,
+        |out| !ok0 || out.is_err() || compute_free_space(page, usable_space).ok()
+            == free0.zip(region0).map(|(f, (_, len))| f + len + CELL_PTR_SIZE_BYTES),
+    ],
+)]
 fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
     let (cell_start, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
     free_cell_range(page, cell_start, cell_len, usable_space)?;
@@ -10606,6 +11289,130 @@ fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Re
 
     debug_validate_cells!(page, usable_space);
     Ok(())
+}
+
+/// Returns true when the cells, the freeblocks, the fragmented bytes and `extra_cell` (a region
+/// that a caller allocated but did not yet add to the cell pointer array) cover each byte from
+/// the cell content area to `usable_space` exactly once. Only the specs use this function.
+#[cfg(anodized_panic)]
+fn page_layout_consistent(
+    page: &PageContent,
+    usable_space: usize,
+    extra_cell: Option<(usize, usize)>,
+) -> bool {
+    let content_area = page.cell_content_area() as usize;
+    if content_area < page.unallocated_region_start() || content_area > usable_space {
+        return false;
+    }
+    let mut checker = CoverageChecker::new(page.id() as i64);
+    for i in 0..page.cell_count() {
+        let Ok((start, len)) = page.cell_get_raw_region(i, usable_space) else {
+            return false;
+        };
+        if start < content_area || start + len > usable_space {
+            return false;
+        }
+        checker.add_cell(start, start + len);
+    }
+    if let Some((start, len)) = extra_cell {
+        if start < content_area || start + len > usable_space {
+            return false;
+        }
+        checker.add_cell(start, start + len);
+    }
+    let mut pc = page.first_freeblock() as usize;
+    while pc != 0 {
+        if pc < content_area || pc + 4 > usable_space {
+            return false;
+        }
+        let next = page.read_u16_no_offset(pc) as usize;
+        let size = page.read_u16_no_offset(pc + 2) as usize;
+        if size < 4 || pc + size > usable_space || (next != 0 && next <= pc + size + 3) {
+            return false;
+        }
+        checker.add_free_block(pc, pc + size);
+        pc = next;
+    }
+    let mut errors = crate::alloc::Vec::new();
+    checker
+        .analyze(
+            usable_space,
+            content_area,
+            &mut errors,
+            page.num_frag_free_bytes() as usize,
+        )
+        .is_ok()
+        && errors.is_empty()
+}
+
+/// Copies of the raw bytes of each cell on the page, in cell pointer order. Returns None if a
+/// cell cannot be parsed. Only the specs use this function.
+#[cfg(anodized_panic)]
+fn page_cell_bytes(page: &PageContent, usable_space: usize) -> Option<Vec<Vec<u8>>> {
+    (0..page.cell_count())
+        .map(|i| {
+            let (start, len) = page.cell_get_raw_region(i, usable_space).ok()?;
+            page.as_ptr().get(start..start + len).map(<[u8]>::to_vec)
+        })
+        .collect()
+}
+
+/// Copies of `count` cell payloads of `cell_array`, starting at `first`. Only the specs use this
+/// function.
+#[cfg(anodized_panic)]
+fn cell_array_copies(cell_array: &CellArray, first: usize, count: usize) -> Vec<Vec<u8>> {
+    cell_array.cell_payloads[first..first + count]
+        .iter()
+        .map(|cell| cell.to_vec())
+        .collect()
+}
+
+/// Returns true when the cells of the page at `first_idx..` hold `expected`: the parsed region of
+/// each cell has the length of the expected cell (padded to MINIMUM_CELL_SIZE) and starts with
+/// its bytes. Only the specs use this function.
+#[cfg(anodized_panic)]
+fn page_cells_match(
+    page: &PageContent,
+    first_idx: usize,
+    expected: &[Vec<u8>],
+    usable_space: usize,
+) -> bool {
+    first_idx + expected.len() <= page.cell_count()
+        && expected.iter().enumerate().all(|(i, cell)| {
+            let Ok((start, len)) = page.cell_get_raw_region(first_idx + i, usable_space) else {
+                return false;
+            };
+            len == cell.len().max(MINIMUM_CELL_SIZE)
+                && page.as_ptr().get(start..start + cell.len()) == Some(cell.as_slice())
+        })
+}
+
+/// The local payload of index cell `idx` of `page`. Returns None if the cell is not an index
+/// cell, cannot be parsed, or has overflow pages. Only the specs use this function.
+#[cfg(anodized_panic)]
+fn index_cell_local_payload(page: &PageContent, idx: usize, usable_space: usize) -> Option<&[u8]> {
+    match page.cell_get(idx, usable_space).ok()? {
+        BTreeCell::IndexLeafCell(crate::storage::sqlite3_ondisk::IndexLeafCell {
+            payload,
+            first_overflow_page: None,
+            ..
+        })
+        | BTreeCell::IndexInteriorCell(IndexInteriorCell {
+            payload,
+            first_overflow_page: None,
+            ..
+        }) => Some(payload),
+        _ => None,
+    }
+}
+
+/// Compares two index record payloads column by column with `key_info`. Returns None if a
+/// payload cannot be parsed. Only the specs use this function.
+#[cfg(anodized_panic)]
+fn cmp_index_payloads(a: &[u8], b: &[u8], key_info: &[crate::types::KeyInfo]) -> Option<Ordering> {
+    let a = crate::types::ValueIterator::new(a).ok()?;
+    let b = crate::types::ValueIterator::new(b).ok()?;
+    compare_immutable_iter(a, b, key_info).ok()
 }
 
 /// Shift pointers to the left once starting from a cell position
@@ -10664,7 +11471,6 @@ fn local_key_columns(local: &[u8], key_len: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use crate::SqliteDialect;
     use rand::{rng, Rng};
     use rand_chacha::{
         rand_core::{RngCore, SeedableRng},
@@ -10674,33 +11480,22 @@ mod tests {
     use test_log::test;
 
     use super::*;
+    use crate::schema::ident::Ident;
     use crate::{
         io::{Buffer, MemoryIO, OpenFlags, IO},
-        mvcc::{
-            yield_hooks::YieldPointMarker,
-            yield_points::{YieldInjector, YieldPoint},
-        },
         schema::IndexColumn,
         storage::{
-            database::DatabaseFile, page_cache::PageCache, pager::default_page1,
+            database::DatabaseFile,
+            page_cache::PageCache,
+            pager::{default_page1, SharedPagerState},
             sqlite3_ondisk::PageSize,
         },
         types::Text,
         vdbe::Register,
-        BufferPool, Completion, Connection, IOContext, StepResult, Wal, WalAutoActions, WalFile,
+        BufferPool, CheckpointMode, Completion, IOContext, SyncMode, Wal, WalAutoActions, WalFile,
         WalFileShared,
     };
-    use arc_swap::ArcSwapOption;
-    use std::{
-        mem::transmute,
-        ops::Deref,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
-    };
-
-    use tempfile::TempDir;
+    use std::{mem::transmute, ops::Deref, sync::Arc};
 
     use crate::{
         storage::{
@@ -10708,7 +11503,7 @@ mod tests {
             sqlite3_ondisk::{BTreeCell, PageContent, PageType, TableLeafCell},
         },
         types::Value,
-        Database, Page, Pager, PlatformIO,
+        Page, Pager,
     };
 
     use super::{btree_init_page, defragment_page, drop_cell, insert_into_cell};
@@ -10726,55 +11521,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct TargetedYieldInjector {
-        point: YieldPoint,
-        selection_key: u64,
-        fired: AtomicBool,
-    }
-
-    impl TargetedYieldInjector {
-        fn new(point: YieldPoint, selection_key: u64) -> Arc<Self> {
-            Arc::new(Self {
-                point,
-                selection_key,
-                fired: AtomicBool::new(false),
-            })
-        }
-
-        fn fired(&self) -> bool {
-            self.fired.load(Ordering::Acquire)
-        }
-    }
-
-    impl YieldInjector for TargetedYieldInjector {
-        fn should_yield(&self, _instance_id: u64, selection_key: u64, point: YieldPoint) -> bool {
-            point == self.point
-                && selection_key == self.selection_key
-                && !self.fired.swap(true, Ordering::AcqRel)
-        }
-    }
-
-    fn btree_write_selection_key(root_page: i64) -> u64 {
-        BTREE_WRITE_YIELD_FAMILY ^ root_page as u64
-    }
-
-    fn query_single_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
-        let mut stmt = conn.prepare(sql).unwrap();
-        match stmt.step().unwrap() {
-            StepResult::Row => stmt.row().unwrap().get::<i64>(0).unwrap(),
-            other => panic!("expected a row, got {other:?}"),
-        }
-    }
-
-    fn query_single_text(conn: &Arc<Connection>, sql: &str) -> String {
-        let mut stmt = conn.prepare(sql).unwrap();
-        match stmt.step().unwrap() {
-            StepResult::Row => stmt.row().unwrap().get::<String>(0).unwrap(),
-            other => panic!("expected a row, got {other:?}"),
-        }
-    }
-
     #[allow(clippy::arc_with_non_send_sync)]
     fn get_page(id: usize) -> PageRef {
         let page = Arc::new(Page::new(id as i64));
@@ -10789,31 +11535,6 @@ mod tests {
         page
     }
 
-    /// The returned `TempDir` deletes the database directory when it drops, so
-    /// callers must hold it for as long as they use the database.
-    #[allow(clippy::arc_with_non_send_sync)]
-    fn get_database() -> (Arc<Database>, TempDir) {
-        let temp_dir = TempDir::new().unwrap();
-        let path = temp_dir.path().join("test.db");
-        {
-            let connection = rusqlite::Connection::open(&path).unwrap();
-            connection
-                .pragma_update(None, "journal_mode", "wal")
-                .unwrap();
-        }
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-        let db = Database::open_file(io.clone(), path.to_str().unwrap(), Arc::new(SqliteDialect))
-            .unwrap();
-
-        (db, temp_dir)
-    }
-
-    /// Deterministic coverage for the allocation-failure window created by routing
-    /// overflow-cell payloads through `TursoAllocator`: in
-    /// `OverwriteCellState::ClearOverflowPagesAndOverwrite`, `drop_cell` mutates the
-    /// page before `insert_into_cell`, whose overflow-cell branch can fail on
-    /// allocation. A fault there must not lose the row or corrupt the tree.
-    ///
     /// Nightly-only because on stable `crate::alloc::Vec` degrades to the global
     /// allocator, so the injected fault can never fire.
     #[cfg(all(nightly, feature = "allocation_metric"))]
@@ -10861,51 +11582,6 @@ mod tests {
 
         fn disarm_fault() {
             FAIL_SITE.with(|slot| slot.set(None));
-        }
-
-        #[test]
-        fn overwrite_survives_overflow_cell_allocation_failure() {
-            #[allow(clippy::arc_with_non_send_sync)]
-            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-            let db =
-                Database::open_file(io, "overflow-cell-fault.db", Arc::new(SqliteDialect)).unwrap();
-            let conn = db.connect().unwrap();
-
-            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
-                .unwrap();
-            // Row 1 is the overwrite target; the filler rows pack the leaf page so
-            // that growing row 1 cannot fit locally and must spill to an overflow
-            // cell inside insert_into_cell.
-            conn.execute(format!("INSERT INTO t VALUES (1, '{}')", "a".repeat(600)))
-                .unwrap();
-            for id in 2..=6 {
-                conn.execute(format!(
-                    "INSERT INTO t VALUES ({id}, '{}')",
-                    "b".repeat(600)
-                ))
-                .unwrap();
-            }
-            let rows_before = query_single_i64(&conn, "SELECT count(*) FROM t");
-            assert_eq!(rows_before, 6);
-
-            arm_fault(BTreeAllocationSite::OverflowCell);
-            let update = conn.execute(format!(
-                "UPDATE t SET v = '{}' WHERE id = 1",
-                "c".repeat(1400)
-            ));
-            disarm_fault();
-            assert!(
-                update.is_err(),
-                "update should fail once the overflow-cell allocation is denied"
-            );
-
-            // The failed statement must not lose the row or corrupt the tree.
-            assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM t"), 6);
-            assert_eq!(
-                query_single_i64(&conn, "SELECT length(v) FROM t WHERE id = 1"),
-                600
-            );
-            assert_eq!(query_single_text(&conn, "PRAGMA integrity_check"), "ok");
         }
 
         /// Regression test: the overflow-read epilogue empties the payload held
@@ -11009,203 +11685,6 @@ mod tests {
         let _ = assert_overflow_cell_buffers;
     }
 
-    #[test]
-    fn wal_reuses_freelist_leaf_after_abandoned_overflowing_insert() {
-        #[allow(clippy::arc_with_non_send_sync)]
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let db =
-            Database::open_file(io, "freelist-stale-overflow.db", Arc::new(SqliteDialect)).unwrap();
-        let conn = db.connect().unwrap();
-
-        conn.execute("PRAGMA journal_mode = WAL").unwrap();
-        conn.execute(
-            "CREATE TABLE red_rain_308 (
-                slow_desk_238 INTEGER NOT NULL,
-                quiet_tree_398 TEXT NOT NULL,
-                smart_dog_422 REAL UNIQUE,
-                new_hill_140 TEXT,
-                light_door_957 REAL,
-                wild_dog_803 TEXT NOT NULL,
-                new_flower_28 BLOB,
-                old_fish_931 TEXT PRIMARY KEY
-            )",
-        )
-        .unwrap();
-        conn.execute(
-            "CREATE TABLE full_fish_194 (
-                brave_star_722 TEXT PRIMARY KEY,
-                hot_star_957 NUMERIC,
-                empty_chair_834 REAL
-            )",
-        )
-        .unwrap();
-
-        conn.execute(
-            "INSERT INTO red_rain_308 (
-                slow_desk_238, quiet_tree_398, smart_dog_422, new_hill_140,
-                light_door_957, wild_dog_803, new_flower_28, old_fish_931
-            ) VALUES (
-                1, 'seed', 0.24, 'seed', 1.0, 'seed', zeroblob(3600), 'existing_unique'
-            )",
-        )
-        .unwrap();
-        for id in 2..260 {
-            conn.execute(format!(
-                "INSERT INTO red_rain_308 (
-                    slow_desk_238, quiet_tree_398, smart_dog_422, new_hill_140,
-                    light_door_957, wild_dog_803, new_flower_28, old_fish_931
-                ) VALUES (
-                    {id}, 'quiet_tree_{id}', {id}.0, 'new_hill_{id}',
-                    1.5, 'wild_dog_{id}', zeroblob(3600), 'seed_{id}'
-                )"
-            ))
-            .unwrap();
-        }
-
-        conn.execute("BEGIN").unwrap();
-        conn.execute("DELETE FROM red_rain_308 WHERE old_fish_931 = 'seed_2'")
-            .unwrap();
-        conn.execute("SAVEPOINT sp_91").unwrap();
-        conn.execute(
-            "INSERT INTO full_fish_194 (brave_star_722, hot_star_957, empty_chair_834)
-             VALUES ('sweet_fish_597', 328, 7.71)",
-        )
-        .unwrap();
-
-        let red_rain_root_page = query_single_i64(
-            &conn,
-            "SELECT rootpage FROM sqlite_schema
-             WHERE type = 'table' AND name = 'red_rain_308'",
-        );
-        let injector = TargetedYieldInjector::new(
-            BTreeWriteYieldPoint::AfterInsertOverflowCellBeforeBalance.point(),
-            btree_write_selection_key(red_rain_root_page),
-        );
-        conn.set_yield_injector(Some(injector.clone()));
-        let mut abandoned = conn
-            .prepare(
-                "INSERT INTO red_rain_308 (
-                    slow_desk_238, quiet_tree_398, smart_dog_422, new_hill_140,
-                    light_door_957, wild_dog_803, new_flower_28, old_fish_931
-                ) VALUES (
-                    926, 'dry_hill_411', 9.24, 'blue_hill_65',
-                    7.50, 'happy_moon_474', zeroblob(7200), 'smart_rock_113'
-                )",
-            )
-            .unwrap();
-        assert!(matches!(abandoned.step().unwrap(), StepResult::Yield));
-        assert!(injector.fired());
-        abandoned.reset().unwrap();
-        drop(abandoned);
-        conn.set_yield_injector(None);
-
-        conn.execute("DELETE FROM red_rain_308 WHERE slow_desk_238 BETWEEN 2 AND 240")
-            .unwrap();
-        conn.execute("RELEASE sp_91").unwrap();
-
-        assert!(conn
-            .execute(
-                "INSERT INTO red_rain_308 (
-                    slow_desk_238, quiet_tree_398, smart_dog_422, new_hill_140,
-                    light_door_957, wild_dog_803, new_flower_28, old_fish_931
-                ) VALUES (
-                    927, 'dry_hill_412', 0.24, 'blue_hill_66',
-                    7.50, 'happy_moon_475', x'736f66745f73746f6e655f313732', 'smart_rock_114'
-                )"
-            )
-            .is_err());
-
-        for id in 300..420 {
-            conn.execute(format!(
-                "INSERT INTO red_rain_308 (
-                    slow_desk_238, quiet_tree_398, smart_dog_422, new_hill_140,
-                    light_door_957, wild_dog_803, new_flower_28, old_fish_931
-                ) VALUES (
-                    {id}, 'quiet_tree_{id}', {id}.0, 'new_hill_{id}',
-                    1.5, 'wild_dog_{id}', zeroblob(3600), 'reuse_{id}'
-                )"
-            ))
-            .unwrap();
-        }
-
-        conn.execute("ROLLBACK").unwrap();
-        assert_eq!(query_single_text(&conn, "PRAGMA integrity_check"), "ok");
-    }
-
-    #[test]
-    fn wal_overflowing_insert_resumes_after_yield_before_balance() {
-        #[allow(clippy::arc_with_non_send_sync)]
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let db =
-            Database::open_file(io, "resume-overflow-yield.db", Arc::new(SqliteDialect)).unwrap();
-        let conn = db.connect().unwrap();
-
-        conn.execute("PRAGMA journal_mode = WAL").unwrap();
-        conn.execute(
-            "CREATE TABLE red_rain_308 (
-                slow_desk_238 INTEGER NOT NULL,
-                quiet_tree_398 TEXT NOT NULL,
-                smart_dog_422 REAL UNIQUE,
-                new_hill_140 TEXT,
-                light_door_957 REAL,
-                wild_dog_803 TEXT NOT NULL,
-                new_flower_28 BLOB,
-                old_fish_931 TEXT PRIMARY KEY
-            )",
-        )
-        .unwrap();
-
-        for id in 1..260 {
-            conn.execute(format!(
-                "INSERT INTO red_rain_308 (
-                    slow_desk_238, quiet_tree_398, smart_dog_422, new_hill_140,
-                    light_door_957, wild_dog_803, new_flower_28, old_fish_931
-                ) VALUES (
-                    {id}, 'quiet_tree_{id}', {id}.0, 'new_hill_{id}',
-                    1.5, 'wild_dog_{id}', zeroblob(3600), 'seed_{id}'
-                )"
-            ))
-            .unwrap();
-        }
-
-        let red_rain_root_page = query_single_i64(
-            &conn,
-            "SELECT rootpage FROM sqlite_schema
-             WHERE type = 'table' AND name = 'red_rain_308'",
-        );
-        let injector = TargetedYieldInjector::new(
-            BTreeWriteYieldPoint::AfterInsertOverflowCellBeforeBalance.point(),
-            btree_write_selection_key(red_rain_root_page),
-        );
-        conn.set_yield_injector(Some(injector.clone()));
-        let mut stmt = conn
-            .prepare(
-                "INSERT INTO red_rain_308 (
-                    slow_desk_238, quiet_tree_398, smart_dog_422, new_hill_140,
-                    light_door_957, wild_dog_803, new_flower_28, old_fish_931
-                ) VALUES (
-                    926, 'dry_hill_411', 9.24, 'blue_hill_65',
-                    7.50, 'happy_moon_474', zeroblob(7200), 'smart_rock_113'
-                )",
-            )
-            .unwrap();
-
-        assert!(matches!(stmt.step().unwrap(), StepResult::Yield));
-        assert!(injector.fired());
-        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
-        drop(stmt);
-        conn.set_yield_injector(None);
-
-        assert_eq!(
-            query_single_i64(
-                &conn,
-                "SELECT COUNT(*) FROM red_rain_308 WHERE old_fish_931 = 'smart_rock_113'",
-            ),
-            1
-        );
-        assert_eq!(query_single_text(&conn, "PRAGMA integrity_check"), "ok");
-    }
-
     fn ensure_cell(page: &mut PageContent, cell_idx: usize, payload: &[u8]) {
         let cell = page.cell_get_raw_region(cell_idx, 4096).unwrap();
         tracing::trace!("cell idx={} start={} len={}", cell_idx, cell.0, cell.1);
@@ -11219,7 +11698,7 @@ mod tests {
         pos: usize,
         page: PageRef,
         record: ImmutableRecord,
-        conn: &Arc<Connection>,
+        pager: &Arc<Pager>,
     ) -> crate::alloc::Vec<u8> {
         let mut payload: crate::alloc::Vec<u8> = crate::alloc::vec![];
         let mut fill_cell_payload_state = FillCellPayloadState::Start;
@@ -11232,11 +11711,11 @@ mod tests {
                     pos,
                     &record,
                     4096,
-                    &conn.pager.load(),
+                    pager,
                     &mut fill_cell_payload_state,
                 )
             },
-            &conn.pager.load().clone(),
+            pager,
         )
         .unwrap();
         insert_into_cell(page.get_contents(), &payload, pos, 4096).unwrap();
@@ -11276,14 +11755,13 @@ mod tests {
 
     #[test]
     fn test_insert_cell() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
         let page = get_page(2);
 
         let header_size = 8;
         let regs = &[Register::Value(Value::from_i64(1))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(1, 0, page.clone(), record, &conn);
+        let payload = add_record(1, 0, page.clone(), record, &pager);
         let page_contents = page.get_contents();
         assert_eq!(page_contents.cell_count(), 1);
         let free = compute_free_space(page_contents, 4096).unwrap();
@@ -11299,9 +11777,21 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "page still has overflow cells")]
+    fn btree_init_page_rejects_page_with_overflow_cells() {
+        let page = get_page(2);
+        let page_contents = page.get_contents();
+        let payload = [1u8; 3000];
+        insert_into_cell(page_contents, &payload, 0, 4096).unwrap();
+        insert_into_cell(page_contents, &payload, 1, 4096).unwrap();
+        assert_eq!(page_contents.overflow_cells.len(), 1);
+
+        btree_init_page(&page, PageType::TableLeaf, 0, 4096);
+    }
+
+    #[test]
     fn test_drop_1() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -11314,7 +11804,7 @@ mod tests {
         for i in 0..3 {
             let regs = &[Register::Value(Value::from_i64(i as i64))];
             let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &conn);
+            let payload = add_record(i, i, page.clone(), record, &pager);
             assert_eq!(page_contents.cell_count(), i + 1);
             let free = compute_free_space(page_contents, usable_space).unwrap();
             total_size += payload.len() + 2;
@@ -11508,36 +11998,71 @@ mod tests {
         }
     }
 
-    fn empty_btree() -> (Arc<Pager>, i64, Arc<Database>, Arc<Connection>) {
-        #[allow(clippy::arc_with_non_send_sync)]
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let db = Database::open_file(io.clone(), ":memory:", Arc::new(SqliteDialect)).unwrap();
-        let conn = db.connect().unwrap();
-        let pager = conn.pager.load().clone();
+    fn empty_btree() -> (Arc<Pager>, i64) {
+        let pager = pager_of_new_database();
+        let page2 = run_until_done(|| pager.allocate_page(), &pager).unwrap();
+        btree_init_page(&page2, PageType::TableLeaf, 0, pager.usable_space());
+        (pager, page2.get().id() as i64)
+    }
 
-        // FIXME: handle page cache is full
-
-        // force allocate page1 with a transaction
+    /// An empty table b-tree in a database whose page 1 was allocated by its first write transaction.
+    fn empty_btree_after_first_write_tx() -> (Arc<Pager>, i64) {
+        let pager = empty_pager(4096, PageCache::default());
         pager.begin_read_tx().unwrap();
         run_until_done(
             || pager.begin_write_tx(WalAutoActions::all_enabled()),
             &pager,
         )
         .unwrap();
-        run_until_done(
-            || pager.commit_tx(&conn, conn.get_sync_mode(), true),
-            &pager,
-        )
-        .unwrap();
+        commit_tx(&pager);
 
         let page2 = run_until_done(|| pager.allocate_page(), &pager).unwrap();
         btree_init_page(&page2, PageType::TableLeaf, 0, pager.usable_space());
-        (pager, page2.get().id() as i64, db, conn)
+        (pager, page2.get().id() as i64)
+    }
+
+    /// A pager whose database holds only page 1.
+    fn pager_of_new_database() -> Arc<Pager> {
+        let pager = empty_pager(4096, PageCache::default());
+        run_until_done(|| pager.allocate_page1(), &pager).unwrap();
+        pager
+    }
+
+    /// A pager over an empty in-memory database file, opened without a `Database`.
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn empty_pager(page_size: u32, page_cache: PageCache) -> Arc<Pager> {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+
+        let db_file = Arc::new(DatabaseFile::new(
+            io.open_file(":memory:", OpenFlags::Create, false).unwrap(),
+        ));
+
+        let wal_file = io.open_file("test.wal", OpenFlags::Create, false).unwrap();
+        let wal_shared = WalFileShared::new_shared(wal_file).unwrap();
+        let last_checksum_and_max_frame = wal_shared.read().last_checksum_and_max_frame();
+        let wal: Arc<dyn Wal> = Arc::new(WalFile::new(
+            io.clone(),
+            wal_shared,
+            last_checksum_and_max_frame,
+            buffer_pool.clone(),
+        ));
+
+        // `allocate_page1` needs the initial page 1 to be present.
+        let shared = Arc::new(SharedPagerState::new(Some(default_page1(None))));
+        let pager =
+            Arc::new(Pager::new(db_file, Some(wal), io, page_cache, buffer_pool, shared).unwrap());
+
+        pager.io.step().unwrap();
+        pager
+            .set_initial_page_size(PageSize::new(page_size).unwrap())
+            .unwrap();
+        pager
     }
 
     #[test]
     fn exact_table_seek_uses_loaded_leaf_after_page_descent() {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
         let registers = &[Register::Value(Value::Text(Text::new("x".repeat(128))))];
         let record = ImmutableRecord::from_registers(registers, registers.len()).unwrap();
@@ -11664,11 +12189,7 @@ mod tests {
 
     #[test]
     fn btree_with_virtual_page_1() -> Result<()> {
-        #[allow(clippy::arc_with_non_send_sync)]
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let db = Database::open_file(io.clone(), ":memory:", Arc::new(SqliteDialect)).unwrap();
-        let conn = db.connect().unwrap();
-        let pager = conn.pager.load().clone();
+        let pager = empty_pager(4096, PageCache::default());
 
         let mut cursor = BTreeCursor::new(pager, 1, 5);
         let result = cursor.rewind()?;
@@ -11684,7 +12205,7 @@ mod tests {
     #[test]
     pub fn btree_test_overflow_pages_are_cleared_on_overwrite() {
         // Create a database with a table
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 5;
 
         // Get the maximum local payload size for table leaf pages
@@ -11856,7 +12377,7 @@ mod tests {
             ]
             .as_slice(),
         ] {
-            let (pager, root_page, _, _) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let num_columns = 5;
 
             let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
@@ -11924,7 +12445,7 @@ mod tests {
         let num_columns = 5;
 
         for _ in 0..attempts {
-            let (pager, root_page, _db, conn) = empty_btree();
+            let (pager, root_page) = empty_btree_after_first_write_tx();
             let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
             let mut keys = SortedVec::new();
             tracing::info!("seed: {seed}");
@@ -11978,10 +12499,7 @@ mod tests {
                     pager.deref(),
                 )
                 .unwrap();
-                pager
-                    .io
-                    .block(|| pager.commit_tx(&conn, conn.get_sync_mode(), true))
-                    .unwrap();
+                commit_tx(&pager);
                 pager.begin_read_tx().unwrap();
                 // FIXME: add sorted vector instead, should be okay for small amounts of keys for now :P, too lazy to fix right now
                 let _c = cursor.move_to_root().unwrap();
@@ -12050,14 +12568,15 @@ mod tests {
         let mut seen = crate::HashSet::default();
         tracing::info!("super seed: {}", seed);
         for _ in 0..attempts {
-            let (pager, _, _db, conn) = empty_btree();
+            let (pager, _) = empty_btree_after_first_write_tx();
             let index_root_page = pager
                 .io
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: "testindex".to_string(),
+                name: Ident::new("testindex".to_string()),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many((0..10).map(|i| format!("test{i}"))),
                 table_name: "test".to_string(),
                 root_page: index_root_page,
@@ -12066,6 +12585,8 @@ mod tests {
                 has_rowid: false,
                 index_method: None,
                 on_conflict: None,
+                constraint_name: None,
+                bound: None,
             };
             let num_columns = index_def.columns.len();
             let mut cursor =
@@ -12120,10 +12641,7 @@ mod tests {
                 if let Some(c) = c {
                     pager.io.wait_for_completion(c).unwrap();
                 }
-                pager
-                    .io
-                    .block(|| pager.commit_tx(&conn, conn.get_sync_mode(), true))
-                    .unwrap();
+                commit_tx(&pager);
             }
 
             // Check that all keys can be found by seeking
@@ -12226,14 +12744,15 @@ mod tests {
         tracing::info!("super seed: {}", seed);
 
         for _ in 0..attempts {
-            let (pager, _, _db, conn) = empty_btree();
+            let (pager, _) = empty_btree_after_first_write_tx();
             let index_root_page = pager
                 .io
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: "testindex".to_string(),
+                name: Ident::new("testindex".to_string()),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
                 table_name: "test".to_string(),
                 root_page: index_root_page,
@@ -12242,6 +12761,8 @@ mod tests {
                 has_rowid: false,
                 index_method: None,
                 on_conflict: None,
+                constraint_name: None,
+                bound: None,
             };
             let mut cursor =
                 BTreeCursor::new_index(pager.clone(), index_root_page, &index_def, 1).unwrap();
@@ -12355,10 +12876,7 @@ mod tests {
                 if let Some(c) = c {
                     pager.io.wait_for_completion(c).unwrap();
                 }
-                pager
-                    .io
-                    .block(|| pager.commit_tx(&conn, conn.get_sync_mode(), true))
-                    .unwrap();
+                commit_tx(&pager);
             }
 
             // Final validation
@@ -12461,8 +12979,7 @@ mod tests {
 
     #[test]
     pub fn test_drop_odd() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -12476,7 +12993,7 @@ mod tests {
         for i in 0..total_cells {
             let regs = &[Register::Value(Value::from_i64(i as i64))];
             let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &conn);
+            let payload = add_record(i, i, page.clone(), record, &pager);
             assert_eq!(page_contents.cell_count(), i + 1);
             let free = compute_free_space(page_contents, usable_space).unwrap();
             total_size += payload.len() + 2;
@@ -12502,6 +13019,57 @@ mod tests {
         for (i, cell) in cells.iter().enumerate() {
             ensure_cell(page_contents, i, &cell.payload);
         }
+    }
+
+    #[test]
+    fn leaf_delete_balancing_prediction_matches_underflow_after_drop() {
+        let pager = pager_of_new_database();
+        let usable_space = 4096;
+        let mut rng = ChaCha8Rng::seed_from_u64(1700);
+        let mut predicted_no_balancing = 0;
+        let mut predicted_balancing = 0;
+
+        for _ in 0..1000 {
+            let page = get_page(2);
+            let page_contents = page.get_contents();
+            let mut rowid = 0;
+            loop {
+                let blob_len = rng.random_range(1..300);
+                if compute_free_space(page_contents, usable_space).unwrap() < blob_len + 20 {
+                    break;
+                }
+                let regs = &[Register::Value(Value::from_blob(
+                    crate::alloc::vec![0xab; blob_len],
+                ))];
+                let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
+                add_record(
+                    rowid,
+                    page_contents.cell_count(),
+                    page.clone(),
+                    record,
+                    &pager,
+                );
+                rowid += 1;
+            }
+
+            while page_contents.cell_count() > 1 {
+                let cell_idx = rng.random_range(0..page_contents.cell_count());
+                let predicted =
+                    delete_may_need_balancing(page_contents, cell_idx, usable_space).unwrap();
+                drop_cell(page_contents, cell_idx, usable_space).unwrap();
+                let free_space = compute_free_space(page_contents, usable_space).unwrap();
+                assert_eq!(predicted, free_space * 3 > usable_space * 2);
+                if predicted {
+                    predicted_balancing += 1;
+                } else {
+                    predicted_no_balancing += 1;
+                }
+            }
+            assert!(delete_may_need_balancing(page_contents, 0, usable_space).unwrap());
+        }
+
+        assert!(predicted_no_balancing > 0);
+        assert!(predicted_balancing > 0);
     }
 
     #[test]
@@ -12580,14 +13148,15 @@ mod tests {
         let (mut rng, seed) = rng_from_time_or_env();
         tracing::info!("seed: {seed}");
         for attempt in 0..8 {
-            let (pager, _, _db, conn) = empty_btree();
+            let (pager, _) = empty_btree_after_first_write_tx();
             let index_root_page = pager
                 .io
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: "testindex".to_string(),
+                name: Ident::new("testindex".to_string()),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
                 table_name: "test".to_string(),
                 root_page: index_root_page,
@@ -12596,6 +13165,8 @@ mod tests {
                 has_rowid: false,
                 index_method: None,
                 on_conflict: None,
+                constraint_name: None,
+                bound: None,
             };
             let mut cursor =
                 BTreeCursor::new_index(pager.clone(), index_root_page, &index_def, 1).unwrap();
@@ -12684,10 +13255,7 @@ mod tests {
             if let Some(c) = c {
                 pager.io.wait_for_completion(c).unwrap();
             }
-            pager
-                .io
-                .block(|| pager.commit_tx(&conn, conn.get_sync_mode(), true))
-                .unwrap();
+            commit_tx(&pager);
 
             // Full scan: every key must appear exactly once.
             pager.begin_read_tx().unwrap();
@@ -12774,57 +13342,45 @@ mod tests {
         btree_insert_fuzz_run(2, 5_000, |rng| (rng.next_u32() % 32 * 1024) as usize);
     }
 
-    #[allow(clippy::arc_with_non_send_sync)]
+    /// Commits the write transaction of `pager`, ends its read transaction, and checkpoints
+    /// when the WAL is over the auto-checkpoint threshold, like `Pager::commit_tx` on a
+    /// connection with default settings.
+    fn commit_tx(pager: &Pager) {
+        const WAL_AUTOCHECKPOINT: u32 = 1000;
+        let wal = pager.wal().unwrap();
+        pager
+            .io
+            .block(|| {
+                pager.commit_wal(
+                    WalAutoActions::all_enabled(),
+                    WAL_AUTOCHECKPOINT,
+                    SyncMode::Full,
+                    false,
+                )
+            })
+            .unwrap();
+        let needs_checkpoint = wal.should_checkpoint(WAL_AUTOCHECKPOINT);
+        wal.end_write_tx();
+        wal.end_read_tx();
+        if needs_checkpoint {
+            let mode = CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            };
+            pager
+                .io
+                .block(|| pager.checkpoint(mode, SyncMode::Full, false))
+                .unwrap();
+        }
+        pager.commit_wal_end();
+        pager.clear_savepoints().unwrap();
+    }
+
     fn setup_test_env(database_size: u32) -> Arc<Pager> {
-        let page_size = 512;
-
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let buffer_pool = BufferPool::begin_init(&io, page_size * 128);
-
-        let db_file = Arc::new(DatabaseFile::new(
-            io.open_file(":memory:", OpenFlags::Create, false).unwrap(),
-        ));
-
-        let wal_file = io.open_file("test.wal", OpenFlags::Create, false).unwrap();
-        let wal_shared = WalFileShared::new_shared(wal_file).unwrap();
-        let last_checksum_and_max_frame = wal_shared.read().last_checksum_and_max_frame();
-        let wal: Arc<dyn Wal> = Arc::new(WalFile::new(
-            io.clone(),
-            wal_shared,
-            last_checksum_and_max_frame,
-            buffer_pool.clone(),
-        ));
-
-        // For new empty databases, init_page_1 must be Some(page) so allocate_page1() can be called
-        let init_page_1 = Arc::new(ArcSwapOption::new(Some(default_page1(None))));
-        let pager = Arc::new(
-            Pager::new(
-                db_file,
-                Some(wal),
-                io,
-                PageCache::new(10),
-                buffer_pool,
-                Arc::new(crate::sync::Mutex::new(())),
-                init_page_1,
-            )
-            .unwrap(),
-        );
-
-        pager.io.step().unwrap();
-
+        let pager = empty_pager(512, PageCache::new(10));
         let _ = run_until_done(|| pager.allocate_page1(), &pager);
         for _ in 0..(database_size - 1) {
             let _res = pager.allocate_page().unwrap();
         }
-
-        pager
-            .io
-            .block(|| {
-                pager.with_header_mut(|header| {
-                    header.page_size = PageSize::new(page_size as u32).unwrap()
-                })
-            })
-            .unwrap();
 
         pager
     }
@@ -13022,7 +13578,7 @@ mod tests {
     /// equals the true cell count.
     #[test]
     fn count_survives_spill_yield_at_finalization() {
-        let (pager, root_page, _db, _conn) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let n: u16 = 7;
 
         // `count()` only reads cell_count from the header; no real cells needed.
@@ -13048,7 +13604,7 @@ mod tests {
     /// Regression test for https://github.com/tursodatabase/turso/issues/7473.
     #[test]
     fn table_leaf_oversized_cell_count_reads_corrupt_not_panic() {
-        let (pager, root_page, _db, _conn) = empty_btree();
+        let (pager, root_page) = empty_btree();
 
         let (root, _c) = pager.io.block(|| pager.read_page(root_page)).unwrap();
         while root.is_locked() {
@@ -13213,7 +13769,7 @@ mod tests {
 
     #[test]
     pub fn test_clear_btree_with_single_page() -> Result<()> {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 10;
 
@@ -13238,7 +13794,7 @@ mod tests {
 
     #[test]
     pub fn test_clear_btree_with_multiple_pages() -> Result<()> {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 1000;
 
@@ -13264,7 +13820,7 @@ mod tests {
 
     #[test]
     pub fn test_clear_btree_reinsertion() -> Result<()> {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 1000;
 
@@ -13311,7 +13867,7 @@ mod tests {
 
     #[test]
     pub fn test_clear_btree_multiple_cursors() -> Result<()> {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 1000;
 
@@ -13353,7 +13909,7 @@ mod tests {
     /// dup cursor returns the previous partition's row count.
     #[test]
     pub fn test_clear_btree_resets_count_cache() -> Result<()> {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 1;
 
         let mut cursor_main = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
@@ -13391,7 +13947,7 @@ mod tests {
     /// Verify that clear_btree() resets its own count cache, not just sibling cursors.
     #[test]
     pub fn test_clear_btree_resets_own_count_cache() -> Result<()> {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 1;
 
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
@@ -13423,7 +13979,7 @@ mod tests {
     /// re-traverses the btree instead of returning the stale cached value.
     #[test]
     pub fn test_insert_invalidates_count_cache() -> Result<()> {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 1;
 
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
@@ -13450,9 +14006,45 @@ mod tests {
         Ok(())
     }
 
+    /// Verify that count() correctly navigates multi-level B-trees with interior
+    /// pages and reads left-child pointers accurately.
+    #[test]
+    pub fn test_btree_count_multi_level_table() -> Result<()> {
+        let (pager, root_page) = empty_btree();
+        let num_columns = 1;
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+
+        // Insert enough records with moderate payload to force multi-level B-tree splits
+        let n = 300;
+        for rowid in 1..=n {
+            let blob = crate::alloc::vec![0xAA; 60];
+            insert_record(&mut cursor, &pager, rowid, Value::Blob(blob))?;
+        }
+
+        // Verify root has split and is indeed an interior page
+        let (root, _) = pager.io.block(|| pager.read_page(root_page))?;
+        while root.is_locked() {
+            pager.io.step()?;
+        }
+        let root_type = root.get_contents().page_type()?;
+        assert!(
+            matches!(root_type, PageType::TableInterior),
+            "expected multi-level tree with TableInterior root, got {root_type:?}"
+        );
+
+        // Count via cursor must accurately traverse interior pages and leaf pages
+        let count = run_until_done(|| cursor.count(), pager.deref())?;
+        assert_eq!(
+            count, n as usize,
+            "multi-level table count must equal the number of inserted records"
+        );
+
+        Ok(())
+    }
+
     #[test]
     pub fn test_clear_btree_with_overflow_pages() -> Result<()> {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 100;
 
@@ -13483,8 +14075,7 @@ mod tests {
 
     #[test]
     pub fn test_defragment() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -13497,7 +14088,7 @@ mod tests {
         for i in 0..3 {
             let regs = &[Register::Value(Value::from_i64(i as i64))];
             let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &conn);
+            let payload = add_record(i, i, page.clone(), record, &pager);
             assert_eq!(page_contents.cell_count(), i + 1);
             let free = compute_free_space(page_contents, usable_space).unwrap();
             total_size += payload.len() + 2;
@@ -13524,8 +14115,7 @@ mod tests {
 
     #[test]
     pub fn test_drop_odd_with_defragment() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -13539,7 +14129,7 @@ mod tests {
         for i in 0..total_cells {
             let regs = &[Register::Value(Value::from_i64(i as i64))];
             let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(i, i, page.clone(), record, &conn);
+            let payload = add_record(i, i, page.clone(), record, &pager);
             assert_eq!(page_contents.cell_count(), i + 1);
             let free = compute_free_space(page_contents, usable_space).unwrap();
             total_size += payload.len() + 2;
@@ -13571,8 +14161,7 @@ mod tests {
 
     #[test]
     pub fn test_fuzz_drop_defragment_insert() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -13606,11 +14195,11 @@ mod tests {
                                 cell_idx,
                                 &record,
                                 4096,
-                                &conn.pager.load(),
+                                &pager,
                                 &mut fill_cell_payload_state,
                             )
                         },
-                        &conn.pager.load().clone(),
+                        &pager,
                     )
                     .unwrap();
                     if (free as usize) < payload.len() + 2 {
@@ -13655,8 +14244,7 @@ mod tests {
     pub fn test_fuzz_drop_defragment_insert_issue_1085() {
         // This test is used to demonstrate that issue at https://github.com/tursodatabase/turso/issues/1085
         // is FIXED.
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -13689,11 +14277,11 @@ mod tests {
                                     cell_idx,
                                     &record,
                                     4096,
-                                    &conn.pager.load(),
+                                    &pager,
                                     &mut fill_cell_payload_state,
                                 )
                             },
-                            &conn.pager.load().clone(),
+                            &pager,
                         )
                         .unwrap();
                         if (free as usize) < payload.len() - 2 {
@@ -13726,110 +14314,9 @@ mod tests {
         }
     }
 
-    // this test will create a tree like this:
-    // -page:2, ptr(right):4
-    // +cells:node[rowid:14, ptr(<=):3]
-    //   -page:3, ptr(right):0
-    //   +cells:leaf[rowid:11, len(payload):137, overflow:false]
-    //   -page:4, ptr(right):0
-    //   +cells:
-    #[test]
-    pub fn test_drop_page_in_balancing_issue_1203() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
-
-        let queries = vec![
-"CREATE TABLE lustrous_petit (awesome_nomous TEXT,ambitious_amargi TEXT,fantastic_daniels BLOB,stupendous_highleyman TEXT,relaxed_crane TEXT,elegant_bromma INTEGER,proficient_castro BLOB,ambitious_liman TEXT,responsible_lusbert BLOB);",
-"INSERT INTO lustrous_petit VALUES ('funny_sarambi', 'hardworking_naoumov', X'666561726C6573735F68696C6C', 'elegant_iafd', 'rousing_flag', 681399778772406122, X'706572736F6E61626C655F676F6477696E6772696D6D', 'insightful_anonymous', X'706F77657266756C5F726F636861'), ('personable_holmes', 'diligent_pera', X'686F6E6573745F64696D656E73696F6E', 'energetic_raskin', 'gleaming_federasyon', -2778469859573362611, X'656666696369656E745F6769617A', 'sensible_skirda', X'66616E7461737469635F6B656174696E67'), ('inquisitive_baedan', 'brave_sphinx', X'67656E65726F75735F6D6F6E7473656E79', 'inquisitive_syndicate', 'amiable_room', 6954857961525890638, X'7374756E6E696E675F6E6965747A73636865', 'glowing_coordinator', X'64617A7A6C696E675F7365766572696E65'), ('upbeat_foxtale', 'engaging_aktimon', X'63726561746976655F6875746368696E6773', 'ample_locura', 'creative_barrett', 6413352509911171593, X'6772697070696E675F6D696E7969', 'competitive_parissi', X'72656D61726B61626C655F77696E7374616E6C6579');",
-"INSERT INTO lustrous_petit VALUES ('ambitious_berry', 'devoted_marshall', X'696E7175697369746976655F6C6172657661', 'flexible_pramen', 'outstanding_stauch', 6936508362673228293, X'6C6F76696E675F6261756572', 'charming_anonymous', X'68617264776F726B696E675F616E6E6973'), ('enchanting_cohen', 'engaging_rubel', X'686F6E6573745F70726F766F63617A696F6E65', 'humorous_robin', 'imaginative_shuzo', 4762266264295288131, X'726F7573696E675F6261796572', 'vivid_bolling', X'6F7267616E697A65645F7275696E73'), ('affectionate_resistance', 'gripping_rustamova', X'6B696E645F6C61726B696E', 'bright_boulanger', 'upbeat_ashirov', -1726815435854320541, X'61646570745F66646361', 'dazzling_tashjian', X'68617264776F726B696E675F6D6F72656C'), ('zestful_ewald', 'favorable_lewis', X'73747570656E646F75735F7368616C6966', 'bright_combustion', 'blithesome_harding', 8408539013935554176, X'62726176655F737079726F706F756C6F75', 'hilarious_finnegan', X'676976696E675F6F7267616E697A696E67'), ('blithesome_picqueray', 'sincere_william', X'636F75726167656F75735F6D69746368656C6C', 'rousing_atan', 'mirthful_katie', -429232313453215091, X'6C6F76656C795F776174616E616265', 'stupendous_mcmillan', X'666F63757365645F6B61666568'), ('incredible_kid', 'friendly_yvetot', X'706572666563745F617A697A', 'helpful_manhattan', 'shining_horrox', -4318061095860308846, X'616D626974696F75735F726F7765', 'twinkling_anarkiya', X'696D6167696E61746976655F73756D6E6572');",
-"INSERT INTO lustrous_petit VALUES ('sleek_graeber', 'approachable_ghazzawi', X'62726176655F6865776974747768697465', 'adaptable_zimmer', 'polite_cohn', -5464225138957223865, X'68756D6F726F75735F736E72', 'adaptable_igualada', X'6C6F76656C795F7A686F75'), ('imaginative_rautiainen', 'magnificent_ellul', X'73706C656E6469645F726F6361', 'responsible_brown', 'upbeat_uruguaya', -1185340834321792223, X'616D706C655F6D6470', 'philosophical_kelly', X'676976696E675F6461676865726D6172676F7369616E'), ('blithesome_darkness', 'creative_newell', X'6C757374726F75735F61706174726973', 'engaging_kids', 'charming_wark', -1752453819873942466, X'76697669645F6162657273', 'independent_barricadas', X'676C697374656E696E675F64686F6E6474'), ('productive_chardronnet', 'optimistic_karnage', X'64696C6967656E745F666F72657374', 'engaging_beggar', 'sensible_wolke', 784341549042407442, X'656E676167696E675F6265726B6F7769637A', 'blithesome_zuzenko', X'6E6963655F70726F766F63617A696F6E65');",
-"INSERT INTO lustrous_petit VALUES ('shining_sagris', 'considerate_mother', X'6F70656E5F6D696E6465645F72696F74', 'polite_laufer', 'patient_mink', 2240393952789100851, X'636F75726167656F75735F6D636D696C6C616E', 'glowing_robertson', X'68656C7066756C5F73796D6F6E6473'), ('dazzling_glug', 'stupendous_poznan', X'706572736F6E61626C655F6672616E6B73', 'open_minded_ruins', 'qualified_manes', 2937238916206423261, X'696E736967687466756C5F68616B69656C', 'passionate_borl', X'616D6961626C655F6B7570656E647561'), ('wondrous_parry', 'knowledgeable_giovanni', X'6D6F76696E675F77696E6E', 'shimmering_aberlin', 'affectionate_calhoun', 702116954493913499, X'7265736F7572636566756C5F62726F6D6D61', 'propitious_mezzagarcia', X'746563686E6F6C6F676963616C5F6E6973686974616E69');",
-"INSERT INTO lustrous_petit VALUES ('kind_room', 'hilarious_crow', X'6F70656E5F6D696E6465645F6B6F74616E7969', 'hardworking_petit', 'adaptable_zarrow', 2491343172109894986, X'70726F647563746976655F646563616C6F677565', 'willing_sindikalis', X'62726561746874616B696E675F6A6F7264616E');",
-"INSERT INTO lustrous_petit VALUES ('confident_etrebilal', 'agreeable_shifu', X'726F6D616E7469635F7363687765697A6572', 'loving_debs', 'gripping_spooner', -3136910055229112693, X'677265676172696F75735F736B726F7A6974736B79', 'ample_ontiveros', X'7175616C69666965645F726F6D616E69656E6B6F'), ('competitive_call', 'technological_egoumenides', X'6469706C6F6D617469635F6D6F6E616768616E', 'willing_stew', 'frank_neal', -5973720171570031332, X'6C6F76696E675F6465737461', 'dazzling_gambone', X'70726F647563746976655F6D656E64656C676C6565736F6E'), ('favorable_delesalle', 'sensible_atterbury', X'666169746866756C5F64617861', 'bountiful_aldred', 'marvelous_malgraith', 5330463874397264493, X'706572666563745F7765726265', 'lustrous_anti', X'6C6F79616C5F626F6F6B6368696E'), ('stellar_corlu', 'loyal_espana', X'6D6F76696E675F7A6167', 'efficient_nelson', 'qualified_shepard', 1015518116803600464, X'737061726B6C696E675F76616E6469766572', 'loving_scoffer', X'686F6E6573745F756C72696368'), ('adaptable_taylor', 'shining_yasushi', X'696D6167696E61746976655F776974746967', 'alluring_blackmore', 'zestful_coeurderoy', -7094136731216188999, X'696D6167696E61746976655F757A63617465677569', 'gleaming_hernandez', X'6672616E6B5F646F6D696E69636B'), ('competitive_luis', 'stellar_fredericks', X'616772656561626C655F6D696368656C', 'optimistic_navarro', 'funny_hamilton', 4003895682491323194, X'6F70656E5F6D696E6465645F62656C6D6173', 'incredible_thorndycraft', X'656C6567616E745F746F6C6B69656E'), ('remarkable_parsons', 'sparkling_ulrich', X'737061726B6C696E675F6D6172696E636561', 'technological_leighlais', 'warmhearted_konok', -5789111414354869563, X'676976696E675F68657272696E67', 'adept_dabtara', X'667269656E646C795F72617070');",
-"INSERT INTO lustrous_petit VALUES ('hardworking_norberg', 'approachable_winter', X'62726176655F68617474696E6768', 'imaginative_james', 'open_minded_capital', -5950508516718821688, X'6C757374726F75735F72616E7473', 'warmhearted_limanov', X'696E736967687466756C5F646F637472696E65'), ('generous_shatz', 'generous_finley', X'726176697368696E675F6B757A6E6574736F76', 'stunning_arrigoni', 'favorable_volcano', -8442328990977069526, X'6D6972746866756C5F616C7467656C64', 'thoughtful_zurbrugg', X'6D6972746866756C5F6D6F6E726F65'), ('frank_kerr', 'splendid_swain', X'70617373696F6E6174655F6D6470', 'flexible_dubey', 'sensible_tj', 6352949260574274181, X'656666696369656E745F6B656D736B79', 'vibrant_ege', X'736C65656B5F6272696768746F6E'), ('organized_neal', 'glistening_sugar', X'656E676167696E675F6A6F72616D', 'romantic_krieger', 'qualified_corr', -4774868512022958085, X'706572666563745F6B6F7A6172656B', 'bountiful_zaikowska', X'74686F7567687466756C5F6C6F6767616E73'), ('excellent_lydiettcarrion', 'diligent_denslow', X'666162756C6F75735F6D616E68617474616E', 'confident_tomar', 'glistening_ligt', -1134906665439009896, X'7175616C69666965645F6F6E6B656E', 'remarkable_anarkiya', X'6C6F79616C5F696E64616261'), ('passionate_melis', 'loyal_xsilent', X'68617264776F726B696E675F73637564', 'lustrous_barnes', 'nice_sugako', -4097897163377829983, X'726F6D616E7469635F6461686572', 'bright_imrie', X'73656E7369626C655F6D61726B'), ('giving_mlb', 'breathtaking_fourier', X'736C65656B5F616E61726368697374', 'glittering_malet', 'brilliant_crew', 8791228049111405793, X'626F756E746966756C5F626576656E736565', 'lovely_swords', X'70726F706974696F75735F696E656469746173'), ('honest_wright', 'qualified_rabble', X'736C65656B5F6D6172656368616C', 'shimmering_marius', 'blithesome_mckelvie', -1330737263592370654, X'6F70656E5F6D696E6465645F736D616C6C', 'energetic_gorman', X'70726F706974696F75735F6B6F74616E7969');",
-"DELETE FROM lustrous_petit WHERE (ambitious_liman > 'adept_dabtaqu');",
-"INSERT INTO lustrous_petit VALUES ('technological_dewey', 'fabulous_st', X'6F7074696D69737469635F73687562', 'considerate_levy', 'adaptable_kernis', 4195134012457716562, X'61646570745F736F6C6964617269646164', 'vibrant_crump', X'6C6F79616C5F72796E6572'), ('super_marjan', 'awesome_gethin', X'736C65656B5F6F737465727765696C', 'diplomatic_loidl', 'qualified_bokani', -2822676417968234733, X'6272696768745F64756E6C6170', 'creative_en', X'6D6972746866756C5F656C6F6666'), ('philosophical_malet', 'unique_garcia', X'76697669645F6E6F7262657267', 'spellbinding_fire', 'faithful_barringtonbush', -7293711848773657758, X'6272696C6C69616E745F6F6B65656665', 'gripping_guillon', X'706572736F6E61626C655F6D61726C696E7370696B65'), ('thoughtful_morefus', 'lustrous_rodriguez', X'636F6E666964656E745F67726F73736D616E726F73686368696E', 'devoted_jackson', 'propitious_karnage', -7802999054396485709, X'63617061626C655F64', 'enchanting_orwell', X'7477696E6B6C696E675F64616C616B6F676C6F75'), ('alluring_guillon', 'brilliant_pinotnoir', X'706572736F6E61626C655F6A6165636B6C65', 'open_minded_azeez', 'courageous_romania', 2126962403055072268, X'746563686E6F6C6F676963616C5F6962616E657A', 'open_minded_rosa', X'6C757374726F75735F6575726F7065'), ('courageous_kolokotronis', 'inquisitive_gahman', X'677265676172696F75735F626172726574', 'ambitious_shakur', 'fantastic_apatris', -1232732971861520864, X'737061726B6C696E675F7761746368', 'captivating_clover', X'636F6E666964656E745F736574686E65737363617374726F'), ('charming_sullivan', 'focused_congress', X'7368696D6D6572696E675F636C7562', 'wondrous_skrbina', 'giving_mendanlioglu', -6837337053772308333, X'636861726D696E675F73616C696E6173', 'rousing_hedva', X'6469706C6F6D617469635F7061796E');",
-        ];
-
-        for query in queries {
-            let mut stmt = conn.query(query).unwrap().unwrap();
-            loop {
-                let row = stmt.step().expect("step");
-                match row {
-                    StepResult::Done => {
-                        break;
-                    }
-                    _ => {
-                        tracing::debug!("row {:?}", row);
-                    }
-                }
-            }
-        }
-    }
-
-    // this test will create a tree like this:
-    // -page:2, ptr(right):3
-    // +cells:
-    //   -page:3, ptr(right):0
-    //   +cells:
-    #[test]
-    pub fn test_drop_page_in_balancing_issue_1203_2() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
-
-        let queries = vec![
-"CREATE TABLE super_becky (engrossing_berger BLOB,plucky_chai BLOB,mirthful_asbo REAL,bountiful_jon REAL,competitive_petit REAL,engrossing_rexroth REAL);",
-"INSERT INTO super_becky VALUES (X'636861726D696E675F6261796572', X'70726F647563746976655F70617269737369', 6847793643.408741, 7330361375.924953, -6586051582.891455, -6921021872.711397), (X'657863656C6C656E745F6F7267616E697A696E67', X'6C757374726F75735F73696E64696B616C6973', 9905774996.48619, 570325205.2246342, 5852346465.53047, 728566012.1968269), (X'7570626561745F73656174746C65', X'62726176655F6661756E', -2202725836.424899, 5424554426.388281, 2625872085.917082, -6657362503.808359), (X'676C6F77696E675F6D617877656C6C', X'7761726D686561727465645F726F77616E', -9610936969.793116, 4886606277.093559, -3414536174.7928505, 6898267795.317778), (X'64796E616D69635F616D616E', X'7374656C6C61725F7374657073', 3918935692.153696, 151068445.947237, 4582065669.356403, -3312668220.4789667), (X'64696C6967656E745F64757272757469', X'7175616C69666965645F6D726163686E696B', 5527271629.262201, 6068855126.044355, 289904657.13490677, 2975774820.0877323), (X'6469706C6F6D617469635F726F76657363696F', X'616C6C7572696E675F626F7474696369', 9844748192.66119, -6180276383.305578, -4137330511.025565, -478754566.79494476), (X'776F6E64726F75735F6173686572', X'6465766F7465645F6176657273696F6E', 2310211470.114773, -6129166761.628184, -2865371645.3145514, 7542428654.8645935), (X'617070726F61636861626C655F6B686F6C61', X'6C757374726F75735F6C696E6E656C6C', -4993113161.458349, 7356727284.362968, -3228937035.568404, -1779334005.5067253);",
-"INSERT INTO super_becky VALUES (X'74686F7567687466756C5F726576696577', X'617765736F6D655F63726F73736579', 9401977997.012783, 8428201961.643898, 2822821303.052643, 4555601220.718847), (X'73706563746163756C61725F6B686179617469', X'616772656561626C655F61646F6E696465', 7414547022.041355, 365016845.73330307, 50682963.055828094, -9258802584.962656), (X'6C6F79616C5F656D6572736F6E', X'676C6F77696E675F626174616C6F', -5522070106.765736, 2712536599.6384163, 6631385631.869345, 1242757880.7583427), (X'68617264776F726B696E675F6F6B656C6C79', X'666162756C6F75735F66696C697373', 6682622809.9778805, 4233900041.917185, 9017477903.795563, -756846353.6034946), (X'68617264776F726B696E675F626C61756D616368656E', X'616666656374696F6E6174655F6B6F736D616E', -1146438175.3174362, -7545123696.438596, -6799494012.403366, 5646913977.971333), (X'66616E7461737469635F726F77616E', X'74686F7567687466756C5F7465727269746F72696573', -4414529784.916277, -6209371635.279242, 4491104121.288605, 2590223842.117277);",
-"INSERT INTO super_becky VALUES (X'676C697374656E696E675F706F72746572', X'696E7175697369746976655F656D', 2986144164.3676434, 3495899172.5935287, -849280584.9386635, 6869709150.2699375), (X'696D6167696E61746976655F6D65726C696E6F', X'676C6F77696E675F616B74696D6F6E', 8733490615.829357, 6782649864.719433, 6926744218.74107, 1532081022.4379768), (X'6E6963655F726F73736574', X'626C69746865736F6D655F66696C697373', -839304300.0706863, 6155504968.705227, -2951592321.950267, -6254186334.572437), (X'636F6E666964656E745F6C69626574', X'676C696D6D6572696E675F6B6F74616E7969', -5344675223.37533, -8703794729.211002, 3987472096.020382, -7678989974.961197), (X'696D6167696E61746976655F6B61726162756C7574', X'64796E616D69635F6D6367697272', 2028227065.6995697, -7435689525.030833, 7011220815.569796, 5526665697.213846), (X'696E7175697369746976655F636C61726B', X'616666656374696F6E6174655F636C6561766572', 3016598350.546356, -3686782925.383732, 9671422351.958004, 9099319829.078941), (X'63617061626C655F746174616E6B61', X'696E6372656469626C655F6F746F6E6F6D61', 6339989259.432795, -8888997534.102034, 6855868409.475763, -2565348887.290493), (X'676F7267656F75735F6265726E657269', X'65647563617465645F6F6D6F77616C69', 6992467657.527826, -3538089391.748543, -7103111660.146708, 4019283237.3740463), (X'616772656561626C655F63756C74757265', X'73706563746163756C61725F657370616E61', 189387871.06959534, 6211851191.361202, 1786455196.9768047, 7966404387.318119);",
-"INSERT INTO super_becky VALUES (X'7068696C6F736F70686963616C5F6C656967686C616973', X'666162756C6F75735F73656D696E61746F7265', 8688321500.141502, -7855144036.024546, -5234949709.573349, -9937638367.366447), (X'617070726F61636861626C655F726F677565', X'676C65616D696E675F6D7574696E79', -5351540099.744092, -3614025150.9013805, -2327775310.276925, 2223379997.077526), (X'676C696D6D6572696E675F63617263686961', X'696D6167696E61746976655F61737379616E6E', 4104832554.8371887, -5531434716.627781, 1652773397.4099865, 3884980522.1830273);",
-"DELETE FROM super_becky WHERE (plucky_chai != X'7761726D686561727465645F6877616E67' AND mirthful_asbo != 9537234687.183533 AND bountiful_jon = -3538089391.748543);",
-"INSERT INTO super_becky VALUES (X'706C75636B795F6D617263616E74656C', X'696D6167696E61746976655F73696D73', 9535651632.375484, 92270815.0720501, 1299048084.6248207, 6460855331.572151), (X'726F6D616E7469635F706F746C61746368', X'68756D6F726F75735F63686165686F', 9345375719.265533, 7825332230.247925, -7133157299.39028, -6939677879.6597), (X'656666696369656E745F6261676E696E69', X'63726561746976655F67726168616D', -2615470560.1954746, 6790849074.977201, -8081732985.448849, -8133707792.312794), (X'677265676172696F75735F73637564', X'7368696E696E675F67726F7570', -7996394978.2610035, -9734939565.228964, 1108439333.8481388, -5420483517.169478), (X'6C696B61626C655F6B616E6176616C6368796B', X'636F75726167656F75735F7761726669656C64', -1959869609.656724, 4176668769.239971, -8423220404.063669, 9987687878.685959), (X'657863656C6C656E745F68696C6473646F74746572', X'676C6974746572696E675F7472616D7564616E61', -5220160777.908238, 3892402687.8826714, 9803857762.617172, -1065043714.0265541), (X'6D61676E69666963656E745F717565657273', X'73757065725F717565657273', -700932053.2006226, -4706306995.253335, -5286045811.046467, 1954345265.5250092), (X'676976696E675F6275636B65726D616E6E', X'667269656E646C795F70697A7A6F6C61746F', -2186859620.9089565, -6098492099.446075, -7456845586.405931, 8796967674.444252);",
-"DELETE FROM super_becky WHERE TRUE;",
-"INSERT INTO super_becky VALUES (X'6F7074696D69737469635F6368616E69616C', X'656E657267657469635F6E65677261', 1683345860.4208698, 4163199322.9289455, -4192968616.7868404, -7253371206.571701), (X'616C6C7572696E675F686176656C', X'7477696E6B6C696E675F626965627579636B', -9947019174.287437, 5975899640.893995, 3844707723.8570194, -9699970750.513876), (X'6F7074696D69737469635F7A686F75', X'616D626974696F75735F636F6E6772657373', 4143738484.1081524, -2138255286.170598, 9960750454.03466, 5840575852.80299), (X'73706563746163756C61725F6A6F6E67', X'73656E7369626C655F616269646F72', -1767611042.9716015, -7684260477.580351, 4570634429.188147, -9222640121.140202), (X'706F6C6974655F6B657272', X'696E736967687466756C5F63686F646F726B6F6666', -635016769.5123329, -4359901288.494518, -7531565119.905825, -1180410948.6572971), (X'666C657869626C655F636F6D756E69656C6C6F', X'6E6963655F6172636F73', 8708423014.802425, -6276712625.559328, -771680766.2485523, 8639486874.113342);",
-"DELETE FROM super_becky WHERE (mirthful_asbo < 9730384310.536528 AND plucky_chai < X'6E6963655F61726370B2');",
-"DELETE FROM super_becky WHERE (mirthful_asbo > 6248699554.426553 AND bountiful_jon > 4124481472.333034);",
-"INSERT INTO super_becky VALUES (X'676C696D6D6572696E675F77656C7368', X'64696C6967656E745F636F7262696E', 8217054003.369003, 8745594518.77864, 1928172803.2261295, -8375115534.050233), (X'616772656561626C655F6463', X'6C6F76696E675F666F72656D616E', -5483889804.871533, -8264576639.127487, 4770567289.404846, -3409172927.2573576), (X'6D617276656C6F75735F6173696D616B6F706F756C6F73', X'746563686E6F6C6F676963616C5F6A61637175696572', 2694858779.206814, -1703227425.3442516, -4504989231.263319, -3097265869.5230227), (X'73747570656E646F75735F64757075697364657269', X'68696C6172696F75735F6D75697268656164', 568174708.66469, -4878260547.265669, -9579691520.956625, 73507727.8100338), (X'626C69746865736F6D655F626C6F6B', X'61646570745F6C65696572', 7772117077.916897, 4590608571.321514, -881713470.657032, -9158405774.647465);",
-"INSERT INTO super_becky VALUES (X'6772697070696E675F6573736578', X'67656E65726F75735F636875726368696C6C', -4180431825.598956, 7277443000.677654, 2499796052.7878246, -2858339306.235305), (X'756E697175655F6D6172656368616C', X'62726561746874616B696E675F636875726368696C6C', 1401354536.7625294, -611427440.2796707, -4621650430.463729, 1531473111.7482872), (X'657863656C6C656E745F66696E6C6579', X'666169746866756C5F62726F636B', -4020697828.0073624, -2833530733.19637, -7766170050.654022, 8661820959.434689);",
-"INSERT INTO super_becky VALUES (X'756E697175655F6C617061797265', X'6C6F76696E675F7374617465', 7063237787.258968, -5425712581.365798, -7750509440.0141945, -7570954710.892544), (X'62726561746874616B696E675F6E65616C', X'636F75726167656F75735F61727269676F6E69', 289862394.2028198, 9690362375.014446, -4712463267.033899, 2474917855.0973473), (X'7477696E6B6C696E675F7368616B7572', X'636F75726167656F75735F636F6D6D6974746565', 5449035403.229155, -2159678989.597906, 3625606019.1150894, -3752010405.4475393);",
-"INSERT INTO super_becky VALUES (X'70617373696F6E6174655F73686970776179', X'686F6E6573745F7363687765697A6572', 4193384746.165228, -2232151704.896323, 8615245520.962444, -9789090953.995636);",
-"INSERT INTO super_becky VALUES (X'6C696B61626C655F69', X'6661766F7261626C655F6D626168', 6581403690.769894, 3260059398.9544716, -407118859.046051, -3155853965.2700634), (X'73696E636572655F6F72', X'616772656561626C655F617070656C6261756D', 9402938544.308651, -7595112171.758331, -7005316716.211025, -8368210960.419411);",
-"INSERT INTO super_becky VALUES (X'6D617276656C6F75735F6B61736864616E', X'6E6963655F636F7272', -5976459640.85817, -3177550476.2092276, 2073318650.736992, -1363247319.9978447);",
-"INSERT INTO super_becky VALUES (X'73706C656E6469645F6C616D656E646F6C61', X'677265676172696F75735F766F6E6E65677574', 6898259773.050102, 8973519699.707073, -25070632.280548096, -1845922497.9676847), (X'617765736F6D655F7365766572', X'656E657267657469635F706F746C61746368', -8750678407.717808, 5130907533.668898, -6778425327.111566, 3718982135.202587);",
-"INSERT INTO super_becky VALUES (X'70726F706974696F75735F6D616C617465737461', X'657863656C6C656E745F65766572657474', -8846855772.62094, -6168969732.697067, -8796372709.125793, 9983557891.544613), (X'73696E636572655F6C6177', X'696E7175697369746976655F73616E647374726F6D', -6366985697.975358, 3838628702.6652164, 3680621713.3371124, -786796486.8049564), (X'706F6C6974655F676C6561736F6E', X'706C75636B795F677579616E61', -3987946379.104308, -2119148244.413993, -1448660343.6888638, -1264195510.1611118), (X'676C6974746572696E675F6C6975', X'70657273697374656E745F6F6C6976696572', 6741779968.943846, -3239809989.227495, -1026074003.5506897, 4654600514.871752);",
-"DELETE FROM super_becky WHERE (engrossing_berger < X'6566651A3C70278D4E200657551D8071A1' AND competitive_petit > 1236742147.9451914);",
-"INSERT INTO super_becky VALUES (X'6661766F7261626C655F726569746D616E', X'64657465726D696E65645F726974746572', -7412553243.829927, -7572665195.290464, 7879603411.222157, 3706943306.5691853), (X'70657273697374656E745F6E6F6C616E', X'676C6974746572696E675F73686570617264', 7028261282.277422, -2064164782.3494844, -5244048504.507779, -2399526243.005843), (X'6B6E6F776C6564676561626C655F70617474656E', X'70726F66696369656E745F726F7365627261756768', 3713056763.583538, 3919834206.566164, -6306779387.430006, -9939464323.995546), (X'616461707461626C655F7172757A', X'696E7175697369746976655F68617261776179', 6519349690.299835, -9977624623.820414, 7500579325.440605, -8118341251.362242);",
-"INSERT INTO super_becky VALUES (X'636F6E73696465726174655F756E696F6E', X'6E6963655F6573736578', -1497385534.8720198, 9957688503.242973, 9191804202.566128, -179015615.7117195), (X'666169746866756C5F626F776C656773', X'6361707469766174696E675F6D6367697272', 893707300.1576138, 3381656294.246702, 6884723724.381908, 6248331214.701559), (X'6B6E6F776C6564676561626C655F70656E6E61', X'6B696E645F616A697468', -3335162603.6574974, 1812878172.8505402, 5115606679.658335, -5690100280.808182), (X'617765736F6D655F77696E7374616E6C6579', X'70726F706974696F75735F6361726173736F', -7395576292.503981, 4956546102.029215, -1468521769.7486448, -2968223925.60355), (X'636F75726167656F75735F77617266617265', X'74686F7567687466756C5F7361707068697265', 7052982930.566017, -9806098174.104418, -6910398936.377775, -4041963031.766964), (X'657863656C6C656E745F6B62', X'626C69746865736F6D655F666F75747A6F706F756C6F73', 6142173202.994768, 5193126957.544125, -7522202722.983735, -1659088056.594862), (X'7374756E6E696E675F6E6576616461', X'626F756E746966756C5F627572746F6E', -3822097036.7628613, -3458840259.240303, 2544472236.86788, 6928890176.466003);",
-"INSERT INTO super_becky VALUES (X'706572736F6E61626C655F646D69747269', X'776F6E64726F75735F6133796F', 2651932559.0077076, 811299402.3174248, -8271909238.671928, 6761098864.189909);",
-"INSERT INTO super_becky VALUES (X'726F7573696E675F6B6C6166657461', X'64617A7A6C696E675F6B6E617070', 9370628891.439335, -5923332007.253168, -2763161830.5880013, -9156194881.875952), (X'656666696369656E745F6C6576656C6C6572', X'616C6C7572696E675F706561636F7474', 3102641409.8314342, 2838360181.628153, 2466271662.169607, 1015942181.844162), (X'6469706C6F6D617469635F7065726B696E73', X'726F7573696E675F6172616269', -1551071129.022499, -8079487600.186886, 7832984580.070087, -6785993247.895652), (X'626F756E746966756C5F6D656D62657273', X'706F77657266756C5F70617269737369', 9226031830.72445, 7012021503.536997, -2297349030.108919, -2738320055.4710903), (X'676F7267656F75735F616E6172636F7469636F', X'68656C7066756C5F7765696C616E64', -8394163480.676959, -2978605095.699134, -6439355448.021704, 9137308022.281273), (X'616666656374696F6E6174655F70726F6C65696E666F', X'706C75636B795F73616E7A', 3546758708.3524914, -1870964264.9353771, 338752565.3643894, -3908023657.299715), (X'66756E6E795F706F70756C61697265', X'6F75747374616E64696E675F626576696E67746F6E', -1533858145.408224, 6164225076.710373, 8419445987.622173, 584555253.6852646), (X'76697669645F6D7474', X'7368696D6D6572696E675F70616F6E65737361', 5512251366.193035, -8680583180.123213, -4445968638.153208, -3274009935.4229546);",
-"INSERT INTO super_becky VALUES (X'7068696C6F736F70686963616C5F686F7264', X'657863656C6C656E745F67757373656C7370726F757473', -816909447.0240917, -3614686681.8786583, 7701617524.26067, -4541962047.183721), (X'616D6961626C655F69676E6174696576', X'6D61676E69666963656E745F70726F76696E6369616C69', -1318532883.847702, -4918966075.976474, -7601723171.33518, -3515747704.3847466), (X'70726F66696369656E745F32303137', X'66756E6E795F6E77', -1264540201.518032, 8227396547.578808, 6245093925.183641, -8368355328.110817);",
-"INSERT INTO super_becky VALUES (X'77696C6C696E675F6E6F6B6B65', X'726F6D616E7469635F677579616E61', 6618610796.3707695, -3814565359.1524105, 1663106272.4565296, -4175107840.768817), (X'72656C617865645F7061766C6F76', X'64657465726D696E65645F63686F646F726B6F6666', -3350029338.034504, -3520837855.4619064, 3375167499.631817, -8866806483.714607), (X'616D706C655F67696464696E6773', X'667269656E646C795F6A6F686E', 1458864959.9942684, 1344208968.0486107, 9335156635.91314, -6180643697.918882), (X'72656C617865645F6C65726F79', X'636F75726167656F75735F6E6F72646772656E', -5164986537.499656, 8820065797.720875, 6146530425.891005, 6949241471.958189), (X'666F63757365645F656D6D61', X'696D6167696E61746976655F6C6F6E67', -9587619060.80035, 6128068142.184402, 6765196076.956905, 800226302.7983418);",
-"INSERT INTO super_becky VALUES (X'616D626974696F75735F736F6E67', X'706572666563745F6761686D616E', 4989979180.706432, -9374266591.537058, 314459621.2820797, -3200029490.9553604), (X'666561726C6573735F626C6174', X'676C697374656E696E675F616374696F6E', -8512203612.903147, -7625581186.013805, -9711122307.234787, -301590929.32751083), (X'617765736F6D655F6669646573', X'666169746866756C5F63756E6E696E6768616D', -1428228887.9205084, 7669883854.400173, 5604446195.905277, -1509311057.9653416), (X'68756D6F726F75735F77697468647261776E', X'62726561746874616B696E675F7472617562656C', -7292778713.676636, -6728132503.529593, 2805341768.7252483, 330416975.2300949);",
-"INSERT INTO super_becky VALUES (X'677265676172696F75735F696873616E', X'7374656C6C61725F686172746D616E', 8819210651.1988, 5298459883.813452, 7293544377.958424, 460475869.72971725), (X'696E736967687466756C5F62657765726E69747A', X'676C65616D696E675F64656E736C6F77', -6911957282.193239, 1754196756.2193146, -6316860403.693853, -3094020672.236368), (X'6D6972746866756C5F616D6265727261656B656C6C79', X'68756D6F726F75735F6772617665', 1785574023.0269203, -372056983.82761574, 4133719439.9538956, 9374053482.066044), (X'76697669645F736169747461', X'7761726D686561727465645F696E656469746173', 2787071361.6099434, 9663839418.553448, -5934098589.901047, -9774745509.608858), (X'61646570745F6F6375727279', X'6C696B61626C655F726569746D616E', -3098540915.1310825, 5460848322.672174, -6012867197.519758, 6769770087.661135), (X'696E646570656E64656E745F6F', X'656C6567616E745F726F6F726461', 1462542860.3143978, 3360904654.2464733, 5458876201.665213, -5522844849.529962), (X'72656D61726B61626C655F626F6B616E69', X'6F70656E5F6D696E6465645F686F72726F78', 7589481760.867031, 7970075121.546291, 7513467575.5213585, 9663061478.289227), (X'636F6E666964656E745F6C616479', X'70617373696F6E6174655F736B726F7A6974736B79', 8266917234.53915, -7172933478.625412, 309854059.94031143, -8309837814.497616);",
-"DELETE FROM super_becky WHERE (competitive_petit != 8725256604.165474 OR engrossing_rexroth > -3607424615.7839313 OR plucky_chai < X'726F7573696E675F6216E20375');",
-"INSERT INTO super_becky VALUES (X'7368696E696E675F736F6C69646169726573', X'666561726C6573735F63617264616E', -170727879.20838165, 2744601113.384678, 5676912434.941502, 6757573601.657997), (X'636F75726167656F75735F706C616E636865', X'696E646570656E64656E745F636172736F6E', -6271723086.761938, -180566679.7470188, -1285774632.134449, 1359665735.7842407), (X'677265676172696F75735F7374616D61746F76', X'7374756E6E696E675F77696C64726F6F7473', -6210238866.953484, 2492683045.8287067, -9688894361.68205, 5420275482.048567), (X'696E646570656E64656E745F6F7267616E697A6572', X'676C6974746572696E675F736F72656C', 9291163783.3073, -6843003475.769236, -1320245894.772686, -5023483808.044955), (X'676C6F77696E675F6E65736963', X'676C65616D696E675F746F726D6579', 829526382.8027191, 9365690945.1316, 4761505764.826195, -4149154965.0024815), (X'616C6C7572696E675F646F637472696E65', X'6E6963655F636C6561766572', 3896644979.981762, -288600448.8016701, 9462856570.130062, -909633752.5993862);",
-        ];
-
-        for query in queries {
-            let mut stmt = conn.query(query).unwrap().unwrap();
-            loop {
-                let row = stmt.step().expect("step");
-                match row {
-                    StepResult::Done => {
-                        break;
-                    }
-                    _ => {
-                        tracing::debug!("row {:?}", row);
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     pub fn test_free_space() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
         let page = get_page(2);
 
         let page_contents = page.get_contents();
@@ -13838,7 +14325,7 @@ mod tests {
 
         let regs = &[Register::Value(Value::from_i64(0))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &conn);
+        let payload = add_record(0, 0, page.clone(), record, &pager);
         let free = compute_free_space(page_contents, usable_space).unwrap();
         assert_eq!(free, 4096 - payload.len() - 2 - header_size);
     }
@@ -13885,10 +14372,54 @@ mod tests {
         );
     }
 
+    /// A table leaf cell can be 3 bytes too: a rowid from 0 to 127 and an empty record, as in the
+    /// temporary table of rowids an upsert wrote. When such a cell overflows a full leaf it must
+    /// be padded to MINIMUM_CELL_SIZE, as it would be on the page, or balancing counts and checks
+    /// a cell shorter than any cell on a page.
+    #[test]
+    pub fn test_tiny_cell_overflowing_a_leaf_is_padded() {
+        for page_type in [PageType::TableLeaf, PageType::IndexLeaf] {
+            let page = get_page(2);
+            btree_init_page(&page, page_type, 0, 4096);
+            let contents = page.get_contents();
+            let usable_space = 4096;
+
+            // 681 six-byte slots (a four-byte cell and its pointer) fill 4086 of the 4088 free
+            // bytes. insert_into_cell doesn't read the cells, so one cell repeated will do.
+            let four_byte_cell = [0x02, 0x05, 0x01, 0x00];
+            for i in 0..681 {
+                insert_into_cell(contents, &four_byte_cell, i, usable_space).unwrap();
+            }
+            assert_eq!(compute_free_space(contents, usable_space).unwrap(), 2);
+            let three_byte_cell = [0x01, 0x01, 0x01];
+            insert_into_cell(contents, &three_byte_cell, 681, usable_space).unwrap();
+
+            assert_eq!(
+                contents.overflow_cells.len(),
+                1,
+                "{page_type:?}: the cell overflows"
+            );
+            let overflowed = &contents.overflow_cells[0].payload;
+            assert_eq!(
+                overflowed.len(),
+                MINIMUM_CELL_SIZE,
+                "{page_type:?}: the overflowed cell is padded"
+            );
+            assert_eq!(
+                &overflowed[..3],
+                &three_byte_cell,
+                "{page_type:?}: the cell's bytes are kept"
+            );
+            assert_eq!(
+                overflowed[3], 0,
+                "{page_type:?}: the padding is a zero byte"
+            );
+        }
+    }
+
     #[test]
     pub fn test_defragment_1() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -13897,7 +14428,7 @@ mod tests {
 
         let regs = &[Register::Value(Value::from_i64(0))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &conn);
+        let payload = add_record(0, 0, page.clone(), record, &pager);
 
         assert_eq!(page_contents.cell_count(), 1);
         defragment_page(page_contents, usable_space, 4).unwrap();
@@ -13909,8 +14440,7 @@ mod tests {
 
     #[test]
     pub fn test_insert_drop_insert() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -13922,7 +14452,7 @@ mod tests {
             Register::Value(Value::Text(Text::new("aaaaaaaa"))),
         ];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &conn);
+        let _ = add_record(0, 0, page.clone(), record, &pager);
 
         assert_eq!(page_contents.cell_count(), 1);
         drop_cell(page_contents, 0, usable_space).unwrap();
@@ -13930,7 +14460,7 @@ mod tests {
 
         let regs = &[Register::Value(Value::from_i64(0))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &conn);
+        let payload = add_record(0, 0, page.clone(), record, &pager);
         assert_eq!(page_contents.cell_count(), 1);
 
         let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
@@ -13940,8 +14470,7 @@ mod tests {
 
     #[test]
     pub fn test_insert_drop_insert_multiple() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -13953,7 +14482,7 @@ mod tests {
             Register::Value(Value::Text(Text::new("aaaaaaaa"))),
         ];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &conn);
+        let _ = add_record(0, 0, page.clone(), record, &pager);
 
         for _ in 0..100 {
             assert_eq!(page_contents.cell_count(), 1);
@@ -13962,7 +14491,7 @@ mod tests {
 
             let regs = &[Register::Value(Value::from_i64(0))];
             let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let payload = add_record(0, 0, page.clone(), record, &conn);
+            let payload = add_record(0, 0, page.clone(), record, &pager);
             assert_eq!(page_contents.cell_count(), 1);
 
             let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
@@ -13973,8 +14502,7 @@ mod tests {
 
     #[test]
     pub fn test_drop_a_few_insert() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -13983,13 +14511,13 @@ mod tests {
 
         let regs = &[Register::Value(Value::from_i64(0))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let payload = add_record(0, 0, page.clone(), record, &conn);
+        let payload = add_record(0, 0, page.clone(), record, &pager);
         let regs = &[Register::Value(Value::from_i64(1))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(1, 1, page.clone(), record, &conn);
+        let _ = add_record(1, 1, page.clone(), record, &pager);
         let regs = &[Register::Value(Value::from_i64(2))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(2, 2, page.clone(), record, &conn);
+        let _ = add_record(2, 2, page.clone(), record, &pager);
 
         drop_cell(page_contents, 1, usable_space).unwrap();
         drop_cell(page_contents, 1, usable_space).unwrap();
@@ -13999,8 +14527,7 @@ mod tests {
 
     #[test]
     pub fn test_fuzz_victim_1() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
 
@@ -14009,37 +14536,36 @@ mod tests {
 
         let regs = &[Register::Value(Value::from_i64(0))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &conn);
+        let _ = add_record(0, 0, page.clone(), record, &pager);
 
         let regs = &[Register::Value(Value::from_i64(0))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 0, page.clone(), record, &conn);
+        let _ = add_record(0, 0, page.clone(), record, &pager);
         drop_cell(page_contents, 0, usable_space).unwrap();
 
         defragment_page(page_contents, usable_space, 4).unwrap();
 
         let regs = &[Register::Value(Value::from_i64(0))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 1, page.clone(), record, &conn);
+        let _ = add_record(0, 1, page.clone(), record, &pager);
 
         drop_cell(page_contents, 0, usable_space).unwrap();
 
         let regs = &[Register::Value(Value::from_i64(0))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-        let _ = add_record(0, 1, page.clone(), record, &conn);
+        let _ = add_record(0, 1, page.clone(), record, &pager);
     }
 
     #[test]
     pub fn test_fuzz_victim_2() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
         let usable_space = 4096;
         let insert = |pos, page| {
             let regs = &[Register::Value(Value::from_i64(0))];
             let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let _ = add_record(0, pos, page, record, &conn);
+            let _ = add_record(0, pos, page, record, &pager);
         };
         let drop = |pos, page| {
             drop_cell(page, pos, usable_space).unwrap();
@@ -14072,15 +14598,14 @@ mod tests {
 
     #[test]
     pub fn test_fuzz_victim_3() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
         let usable_space = 4096;
         let insert = |pos, page| {
             let regs = &[Register::Value(Value::from_i64(0))];
             let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
-            let _ = add_record(0, pos, page, record, &conn);
+            let _ = add_record(0, pos, page, record, &pager);
         };
         let drop = |pos, page| {
             drop_cell(page, pos, usable_space).unwrap();
@@ -14101,11 +14626,11 @@ mod tests {
                     0,
                     &record,
                     4096,
-                    &conn.pager.load(),
+                    &pager,
                     &mut fill_cell_payload_state,
                 )
             },
-            &conn.pager.load().clone(),
+            &pager,
         )
         .unwrap();
 
@@ -14127,7 +14652,7 @@ mod tests {
 
     #[test]
     pub fn btree_insert_sequential() {
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let mut keys = Vec::new();
         let num_columns = 5;
 
@@ -14169,8 +14694,7 @@ mod tests {
 
     #[test]
     pub fn test_big_payload_compute_free() {
-        let (db, _temp_dir) = get_database();
-        let conn = db.connect().unwrap();
+        let pager = pager_of_new_database();
 
         let page = get_page(2);
         let usable_space = 4096;
@@ -14187,11 +14711,11 @@ mod tests {
                     0,
                     &record,
                     4096,
-                    &conn.pager.load(),
+                    &pager,
                     &mut fill_cell_payload_state,
                 )
             },
-            &conn.pager.load().clone(),
+            &pager,
         )
         .unwrap();
         insert_into_cell(page.get_contents(), &payload, 0, 4096).unwrap();
@@ -14204,6 +14728,243 @@ mod tests {
         dbg!(free);
     }
 
+    /// Does what NewRowid followed by an Insert without a seek do on one
+    /// cursor: move to the last row, read its rowid, step past it, insert.
+    fn append_with_new_rowid(cursor: &mut BTreeCursor, pager: &Arc<Pager>) -> i64 {
+        run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
+        let max = run_until_done(|| cursor.rowid(), pager.deref()).unwrap();
+        let new_rowid = max.map_or(1, |m| m + 1);
+        run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        let regs = &[Register::Value(Value::from_i64(new_rowid))];
+        let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
+        run_until_done(
+            || cursor.insert(&BTreeKey::new_table_rowid(new_rowid, Some(&record))),
+            pager.deref(),
+        )
+        .unwrap();
+        new_rowid
+    }
+
+    fn scan_rowids(pager: &Arc<Pager>, root_page: i64) -> Vec<i64> {
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+        let mut out = Vec::new();
+        while cursor.has_record() {
+            out.push(
+                run_until_done(|| cursor.rowid(), pager.deref())
+                    .unwrap()
+                    .unwrap(),
+            );
+            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        }
+        out
+    }
+
+    /// Inserts rows 1..=3 and deletes row 2. The delete underflows the root
+    /// leaf, so the cursor is re-seeked onto row 3 and told that its next
+    /// next() must stay there.
+    fn three_rows_with_middle_deleted() -> (Arc<Pager>, i64, BTreeCursor) {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        for rowid in 1..=3 {
+            insert_record(&mut cursor, &pager, rowid, Value::from_i64(rowid)).unwrap();
+        }
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(2), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+        assert!(cursor.skip_advance);
+        (pager, root_page, cursor)
+    }
+
+    #[test]
+    fn prev_after_delete_lets_next_advance() {
+        let (pager, _, mut cursor) = three_rows_with_middle_deleted();
+        run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+        let after_prev = run_until_done(|| cursor.rowid(), pager.deref()).unwrap();
+        run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        let after_next = run_until_done(|| cursor.rowid(), pager.deref()).unwrap();
+        assert_eq!((after_prev, after_next), (Some(1), Some(3)));
+    }
+
+    #[test]
+    fn last_after_delete_then_next_reaches_end() {
+        let (pager, _, mut cursor) = three_rows_with_middle_deleted();
+        run_until_done(|| cursor.last(), pager.deref()).unwrap();
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            Some(3)
+        );
+        run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        assert!(!cursor.has_record());
+    }
+
+    #[test]
+    fn new_rowid_after_delete_appends_after_last_row() {
+        let (pager, root_page, mut cursor) = three_rows_with_middle_deleted();
+        let new_rowid = append_with_new_rowid(&mut cursor, &pager);
+        assert_eq!(new_rowid, 4);
+        assert_eq!(scan_rowids(&pager, root_page), vec![1, 3, 4]);
+        let found = run_until_done(
+            || cursor.seek(SeekKey::TableRowId(4), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(found, SeekResult::Found);
+    }
+
+    /// Same as above over more tree shapes: one leaf or many, deleting the
+    /// first, middle, or last row, or every row one by one.
+    #[test]
+    fn new_rowid_after_delete_appends_after_last_row_in_any_tree_shape() {
+        for n in [1i64, 2, 3, 10, 200] {
+            for large in [false, true] {
+                for target in ["min", "max", "mid", "drain"] {
+                    let (pager, root_page) = empty_btree();
+                    let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+                    for rowid in 1..=n {
+                        let v = if large {
+                            Value::Text(Text::new("x".repeat(300)))
+                        } else {
+                            Value::from_i64(rowid)
+                        };
+                        insert_record(&mut cursor, &pager, rowid, v).unwrap();
+                    }
+                    let mut expected: Vec<i64> = (1..=n).collect();
+                    let victims: Vec<i64> = match target {
+                        "min" => vec![1],
+                        "max" => vec![n],
+                        "mid" => vec![n / 2 + 1],
+                        _ => (1..=n).collect(),
+                    };
+                    for v in victims {
+                        let found = run_until_done(
+                            || cursor.seek(SeekKey::TableRowId(v), SeekOp::GE { eq_only: true }),
+                            pager.deref(),
+                        )
+                        .unwrap();
+                        assert_eq!(found, SeekResult::Found);
+                        run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+                        expected.retain(|r| *r != v);
+                    }
+                    let new_rowid = append_with_new_rowid(&mut cursor, &pager);
+                    expected.push(new_rowid);
+                    expected.sort_unstable();
+                    let ctx = format!("n={n} large={large} target={target} new={new_rowid}");
+                    let found = run_until_done(
+                        || {
+                            cursor
+                                .seek(SeekKey::TableRowId(new_rowid), SeekOp::GE { eq_only: true })
+                        },
+                        pager.deref(),
+                    )
+                    .unwrap();
+                    assert_eq!(found, SeekResult::Found, "{ctx}");
+                    assert_eq!(scan_rowids(&pager, root_page), expected, "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seek_after_delete_to_empty_clears_record_position() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+
+        insert_record(&mut cursor, &pager, 1, Value::from_i64(10)).unwrap();
+        let found = run_until_done(
+            || cursor.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(found, SeekResult::Found);
+        run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+
+        let found = run_until_done(
+            || cursor.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(found, SeekResult::NotFound);
+        assert!(!cursor.has_record());
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn index_seek_after_delete_to_empty_clears_record_position() {
+        let (pager, _) = empty_btree();
+        let root_page = run_until_done(
+            || pager.btree_create(&crate::storage::pager::CreateBTreeFlags::new_index()),
+            pager.deref(),
+        )
+        .unwrap() as i64;
+        let index = Index {
+            name: Ident::new("seek_empty_index".to_string()),
+            where_clause: None,
+            prefilter: None,
+            columns: IndexColumn::new_many(["value".to_string()]),
+            table_name: "seek_empty_table".to_string(),
+            root_page,
+            unique: false,
+            ephemeral: false,
+            has_rowid: false,
+            index_method: None,
+            on_conflict: None,
+            constraint_name: None,
+            bound: None,
+        };
+        let mut cursor = BTreeCursor::new_index(pager.clone(), root_page, &index, 1).unwrap();
+        let registers = [Register::Value(Value::from_i64(10))];
+        let record = ImmutableRecord::from_registers(&registers, registers.len()).unwrap();
+
+        let found = run_until_done(
+            || {
+                cursor.seek(
+                    SeekKey::IndexKey(record.as_record_ref()),
+                    SeekOp::GE { eq_only: true },
+                )
+            },
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(found, SeekResult::NotFound);
+        run_until_done(
+            || cursor.insert(&BTreeKey::new_index_key(record.as_record_ref())),
+            pager.deref(),
+        )
+        .unwrap();
+        let found = run_until_done(
+            || {
+                cursor.seek(
+                    SeekKey::IndexKey(record.as_record_ref()),
+                    SeekOp::GE { eq_only: true },
+                )
+            },
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(found, SeekResult::Found);
+        run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+
+        let found = run_until_done(
+            || {
+                cursor.seek(
+                    SeekKey::IndexKey(record.as_record_ref()),
+                    SeekOp::GE { eq_only: true },
+                )
+            },
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(found, SeekResult::NotFound);
+        assert!(!cursor.has_record());
+    }
+
     #[test]
     pub fn test_delete_balancing() {
         // What does this test do:
@@ -14214,7 +14975,7 @@ mod tests {
         // 3. Verify validity/integrity of btree after deleting and also verify that these
         //    values are actually deleted.
 
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 5;
 
         // Insert 10,000 records in to the BTree.
@@ -14293,7 +15054,7 @@ mod tests {
             huge_texts.push(huge_text);
         }
 
-        let (pager, root_page, _, _) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let num_columns = 5;
 
         for (i, huge_text) in huge_texts.iter().enumerate().take(iterations) {
@@ -14339,6 +15100,100 @@ mod tests {
         }
     }
 
+    /// `allocate_overflow_page` does not clear the page, and a buffer of the
+    /// buffer pool can hold the bytes of an earlier page. The overflow pages of
+    /// a cell get the payload and zeros, and no byte of the earlier page.
+    #[test]
+    pub fn test_overflow_pages_hold_no_bytes_of_an_earlier_page() {
+        let (pager, root_page) = empty_btree();
+        // Put bytes that are not zero into the free page buffers of the pool, as
+        // a page that used a buffer before does.
+        let buffers: Vec<Buffer> = (0..512).map(|_| pager.buffer_pool.get_page()).collect();
+        for buffer in &buffers {
+            buffer.as_mut_slice().fill(0xAB);
+        }
+        drop(buffers);
+
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        // The payload fills two overflow pages and a part of a third one.
+        let blob = Value::Blob(crate::alloc::vec![0x11; 3 * pager.usable_space()]);
+        insert_record(&mut cursor, &pager, 1, blob).unwrap();
+
+        let (leaf, _c) = cursor.read_page_blocking(root_page).unwrap();
+        let cell = leaf
+            .get_contents()
+            .cell_get(0, pager.usable_space())
+            .unwrap();
+        let mut next_page = cell.first_overflow_page().expect("the cell overflows");
+        let mut overflow_pages = 0;
+        while next_page != 0 {
+            let (page, _c) = cursor.read_page_blocking(next_page as i64).unwrap();
+            let bytes = page.get_contents().as_ptr();
+            assert!(
+                !bytes.contains(&0xAB),
+                "overflow page {next_page} holds bytes of an earlier page"
+            );
+            next_page = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+            overflow_pages += 1;
+        }
+        assert_eq!(overflow_pages, 3);
+    }
+
+    /// `allocate_overflow_page` does not clear a page that it takes from the
+    /// freelist, and a free page keeps the bytes of its last use. The overflow
+    /// pages of a cell get the payload and zeros, and no byte of the earlier
+    /// page.
+    #[test]
+    pub fn test_overflow_pages_from_the_freelist_hold_no_bytes_of_an_earlier_page() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        // This payload fills two overflow pages and a part of a third one. The
+        // delete puts them in the freelist: the first page is a trunk page, and
+        // the other two are its leaves.
+        let earlier_blob = Value::Blob(crate::alloc::vec![0xAB; 3 * pager.usable_space()]);
+        insert_record(&mut cursor, &pager, 1, earlier_blob).unwrap();
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+        let free_pages = pager
+            .io
+            .block(|| pager.with_header(|header| header.freelist_pages.get()))
+            .unwrap();
+        assert_eq!(free_pages, 3);
+
+        // The same payload size takes the two leaves and then the trunk page.
+        // The payload covers only a part of the trunk page, which was full.
+        let blob = Value::Blob(crate::alloc::vec![0x11; 3 * pager.usable_space()]);
+        insert_record(&mut cursor, &pager, 2, blob).unwrap();
+        let free_pages = pager
+            .io
+            .block(|| pager.with_header(|header| header.freelist_pages.get()))
+            .unwrap();
+        assert_eq!(free_pages, 0);
+
+        let (leaf, _c) = cursor.read_page_blocking(root_page).unwrap();
+        let cell = leaf
+            .get_contents()
+            .cell_get(0, pager.usable_space())
+            .unwrap();
+        let mut next_page = cell.first_overflow_page().expect("the cell overflows");
+        let mut overflow_pages = 0;
+        while next_page != 0 {
+            let (page, _c) = cursor.read_page_blocking(next_page as i64).unwrap();
+            let bytes = page.get_contents().as_ptr();
+            assert!(
+                !bytes.contains(&0xAB),
+                "overflow page {next_page} holds bytes of an earlier page"
+            );
+            next_page = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+            overflow_pages += 1;
+        }
+        assert_eq!(overflow_pages, 3);
+    }
+
     fn run_until_done<T>(action: impl FnMut() -> IOResultOr<T>, pager: &Pager) -> Result<T> {
         pager.io.block(action)
     }
@@ -14355,7 +15210,7 @@ mod tests {
                 cell_count_per_page_cumulative: [0; MAX_NEW_SIBLING_PAGES_AFTER_BALANCE],
             };
             let mut cells_cloned = Vec::new();
-            let (pager, _, _, _) = empty_btree();
+            let (pager, _) = empty_btree();
             let page_type = PageType::TableLeaf;
             let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
             btree_init_page(&page, page_type, 0, pager.usable_space());
@@ -14489,7 +15344,7 @@ mod tests {
         /// page's last cell instead of the true maximum.
         #[test]
         fn peer_write_invalidates_rightmost_page_cache() {
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let mut writer = make_registered_cursor(&pager, root_page, 1);
             let mut reader = make_registered_cursor(&pager, root_page, 1);
 
@@ -14534,7 +15389,7 @@ mod tests {
         /// without invalidation every later count() returns the stale value.
         #[test]
         fn peer_write_invalidates_count_cache() {
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let mut writer = make_registered_cursor(&pager, root_page, 1);
             let mut reader = make_registered_cursor(&pager, root_page, 1);
 
@@ -14554,7 +15409,7 @@ mod tests {
 
         #[test]
         fn registry_toggles_has_peers_flag() {
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let cursor_a = make_registered_cursor(&pager, root_page, 1);
             assert!(
                 !cursor_a
@@ -14590,7 +15445,7 @@ mod tests {
         fn registry_buckets_per_root_page() {
             // Cursors on different root pages must not see each other as
             // peers; saveAllCursors is per-root (SQLite btree.c:806).
-            let (pager, root_a, _db, _conn) = empty_btree();
+            let (pager, root_a) = empty_btree();
             let page_b = run_until_done(|| pager.allocate_page(), &pager).unwrap();
             btree_init_page(&page_b, PageType::TableLeaf, 0, pager.usable_space());
             let root_b = page_b.get().id() as i64;
@@ -14610,7 +15465,7 @@ mod tests {
 
         #[test]
         fn try_save_position_table_returns_saved() {
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
             for rowid in 1..=5 {
                 insert_record(&mut cursor, &pager, rowid, Value::from_i64(rowid)).unwrap();
@@ -14636,7 +15491,7 @@ mod tests {
         fn try_save_position_unpositioned_returns_saved_noop() {
             // valid_state=Valid + has_record=false ⇒ nothing to save and
             // nothing to invalidate (stack already in a re-navigable state).
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
             let outcome = run_until_done(
                 || cursor.try_save_position_for_external_balance(),
@@ -14652,7 +15507,7 @@ mod tests {
             // Without saveAllCursors, ResetSorter used to invalidate dup
             // cursors via pointer-equality from op_reset_sorter. Now
             // clear_btree itself does it via the pager registry.
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let mut writer = make_registered_cursor(&pager, root_page, 1);
             let mut peer = make_registered_cursor(&pager, root_page, 1);
 
@@ -14687,7 +15542,7 @@ mod tests {
             // and rowid() silently returns 6. With the port, cursor2's
             // position is saved on entry to delete and restored on next
             // access — rowid() returns 5.
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let mut writer = make_registered_cursor(&pager, root_page, 1);
             let mut peer = make_registered_cursor(&pager, root_page, 1);
 
@@ -14725,7 +15580,7 @@ mod tests {
             // next() returns the cell the seek landed on instead of stepping
             // past it. Forward iteration continues correctly after a peer
             // deletes the row we were sitting on.
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let mut writer = make_registered_cursor(&pager, root_page, 1);
             let mut peer = make_registered_cursor(&pager, root_page, 1);
 
@@ -14755,10 +15610,299 @@ mod tests {
             );
         }
 
+        /// Deletes the last row of the first leaf while `peer` is on it. The
+        /// peer ends up past the leaf's last cell: no record, skip_advance set.
+        /// Returns the rowid of the row before the deleted one.
+        fn delete_last_row_of_first_leaf_under_peer(
+            pager: &Arc<Pager>,
+            writer: &mut BTreeCursor,
+            peer: &mut BTreeCursor,
+        ) -> i64 {
+            for rowid in (10..=200).step_by(10) {
+                insert_record(
+                    writer,
+                    pager,
+                    rowid,
+                    Value::Blob(crate::alloc::vec![0u8; 600]),
+                )
+                .unwrap();
+            }
+            run_until_done(|| peer.rewind(), pager.deref()).unwrap();
+            let mut previous_rowid = None;
+            loop {
+                let cell_count = peer.stack.top_ref().get_contents().cell_count();
+                if peer.stack.current_cell_index() as usize + 1 == cell_count {
+                    break;
+                }
+                previous_rowid = run_until_done(|| peer.rowid(), pager.deref()).unwrap();
+                run_until_done(|| peer.next(), pager.deref()).unwrap();
+            }
+            let deleted_rowid = run_until_done(|| peer.rowid(), pager.deref())
+                .unwrap()
+                .unwrap();
+
+            run_until_done(
+                || {
+                    writer.seek(
+                        SeekKey::TableRowId(deleted_rowid),
+                        SeekOp::GE { eq_only: true },
+                    )
+                },
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(|| writer.delete(), pager.deref()).unwrap();
+            assert_eq!(
+                run_until_done(|| peer.rowid(), pager.deref()).unwrap(),
+                None
+            );
+            assert!(peer.skip_advance && !peer.has_record());
+            previous_rowid.unwrap()
+        }
+
+        /// Inserts 1..=5 and the two rowids before `deleted_rowid`, which
+        /// splits the first leaf.
+        fn split_first_leaf(pager: &Arc<Pager>, writer: &mut BTreeCursor, deleted_rowid: i64) {
+            for rowid in (1..=5).chain(deleted_rowid - 2..deleted_rowid) {
+                insert_record(
+                    writer,
+                    pager,
+                    rowid,
+                    Value::Blob(crate::alloc::vec![0u8; 600]),
+                )
+                .unwrap();
+            }
+        }
+
+        #[test]
+        fn peer_after_last_cell_of_leaf_continues_forward_after_split() {
+            let (pager, root_page) = empty_btree();
+            let mut writer = make_registered_cursor(&pager, root_page, 1);
+            let mut peer = make_registered_cursor(&pager, root_page, 1);
+            let previous_rowid =
+                delete_last_row_of_first_leaf_under_peer(&pager, &mut writer, &mut peer);
+            let deleted_rowid = previous_rowid + 10;
+            split_first_leaf(&pager, &mut writer, deleted_rowid);
+
+            let mut rowids = Vec::new();
+            loop {
+                run_until_done(|| peer.next(), pager.deref()).unwrap();
+                match run_until_done(|| peer.rowid(), pager.deref()).unwrap() {
+                    Some(rowid) => rowids.push(rowid),
+                    None => break,
+                }
+            }
+            let expected: Vec<i64> = (deleted_rowid - 2..deleted_rowid)
+                .chain((deleted_rowid + 10..=200).step_by(10))
+                .collect();
+            assert_eq!(rowids, expected);
+        }
+
+        #[test]
+        fn peer_after_last_cell_of_leaf_continues_forward_after_two_splits() {
+            let (pager, root_page) = empty_btree();
+            let mut writer = make_registered_cursor(&pager, root_page, 1);
+            let mut peer = make_registered_cursor(&pager, root_page, 1);
+            let previous_rowid =
+                delete_last_row_of_first_leaf_under_peer(&pager, &mut writer, &mut peer);
+            let deleted_rowid = previous_rowid + 10;
+            split_first_leaf(&pager, &mut writer, deleted_rowid);
+            assert_eq!(
+                run_until_done(|| peer.rowid(), pager.deref()).unwrap(),
+                None
+            );
+            for rowid in (6..=9).chain(deleted_rowid + 1..deleted_rowid + 5) {
+                insert_record(
+                    &mut writer,
+                    &pager,
+                    rowid,
+                    Value::Blob(crate::alloc::vec![0u8; 600]),
+                )
+                .unwrap();
+            }
+
+            let mut rowids = Vec::new();
+            loop {
+                run_until_done(|| peer.next(), pager.deref()).unwrap();
+                match run_until_done(|| peer.rowid(), pager.deref()).unwrap() {
+                    Some(rowid) => rowids.push(rowid),
+                    None => break,
+                }
+            }
+            let expected: Vec<i64> = (deleted_rowid - 2..deleted_rowid)
+                .chain(deleted_rowid + 1..deleted_rowid + 5)
+                .chain((deleted_rowid + 10..=200).step_by(10))
+                .collect();
+            assert_eq!(rowids, expected);
+        }
+
+        #[test]
+        fn peer_after_last_cell_of_leaf_steps_back_to_that_cell_after_split() {
+            let (pager, root_page) = empty_btree();
+            let mut writer = make_registered_cursor(&pager, root_page, 1);
+            let mut peer = make_registered_cursor(&pager, root_page, 1);
+            let previous_rowid =
+                delete_last_row_of_first_leaf_under_peer(&pager, &mut writer, &mut peer);
+            split_first_leaf(&pager, &mut writer, previous_rowid + 10);
+
+            run_until_done(|| peer.prev(), pager.deref()).unwrap();
+            assert_eq!(
+                run_until_done(|| peer.rowid(), pager.deref()).unwrap(),
+                Some(previous_rowid)
+            );
+        }
+
+        #[test]
+        fn peer_left_on_emptied_tree_stays_at_end_after_split() {
+            let (pager, root_page) = empty_btree();
+            let mut writer = make_registered_cursor(&pager, root_page, 1);
+            let mut peer = make_registered_cursor(&pager, root_page, 1);
+            insert_record(&mut writer, &pager, 10, Value::from_i64(10)).unwrap();
+            run_until_done(|| peer.rewind(), pager.deref()).unwrap();
+            run_until_done(
+                || writer.seek(SeekKey::TableRowId(10), SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(|| writer.delete(), pager.deref()).unwrap();
+            assert_eq!(
+                run_until_done(|| peer.rowid(), pager.deref()).unwrap(),
+                None
+            );
+            assert!(peer.skip_advance && !peer.has_record());
+
+            for rowid in (20..=100).step_by(10) {
+                insert_record(
+                    &mut writer,
+                    &pager,
+                    rowid,
+                    Value::Blob(crate::alloc::vec![0u8; 600]),
+                )
+                .unwrap();
+            }
+
+            run_until_done(|| peer.next(), pager.deref()).unwrap();
+            assert!(!peer.has_record());
+        }
+
+        #[test]
+        fn index_peer_after_last_cell_of_leaf_continues_forward_after_two_inserts() {
+            let (pager, _) = empty_btree();
+            let root_page = run_until_done(
+                || pager.btree_create(&crate::storage::pager::CreateBTreeFlags::new_index()),
+                pager.deref(),
+            )
+            .unwrap() as i64;
+            let index = Index {
+                name: Ident::new("peer_index".to_string()),
+                where_clause: None,
+                prefilter: None,
+                columns: IndexColumn::new_many(["k".to_string(), "v".to_string()]),
+                table_name: "peer_table".to_string(),
+                root_page,
+                unique: false,
+                ephemeral: false,
+                has_rowid: false,
+                index_method: None,
+                on_conflict: None,
+                constraint_name: None,
+                bound: None,
+            };
+            let new_cursor = || {
+                let cursor =
+                    Box::new(BTreeCursor::new_index(pager.clone(), root_page, &index, 2).unwrap());
+                (*cursor).register_with_pager();
+                cursor
+            };
+            let mut writer = new_cursor();
+            let mut peer = new_cursor();
+            // Keys larger than a page's max local payload, so reading the
+            // saved key walks an overflow chain.
+            let key = |k: i64| {
+                let registers = [
+                    Register::Value(Value::from_i64(k)),
+                    Register::Value(Value::Blob(crate::alloc::vec![0u8; 1500])),
+                ];
+                ImmutableRecord::from_registers(&registers, registers.len()).unwrap()
+            };
+            let seek_writer = |writer: &mut BTreeCursor, k: i64| {
+                let record = key(k);
+                run_until_done(
+                    || {
+                        writer.seek(
+                            SeekKey::IndexKey(record.as_record_ref()),
+                            SeekOp::GE { eq_only: true },
+                        )
+                    },
+                    pager.deref(),
+                )
+                .unwrap()
+            };
+            let insert = |writer: &mut BTreeCursor, k: i64| {
+                seek_writer(writer, k);
+                let record = key(k);
+                run_until_done(
+                    || writer.insert(&BTreeKey::new_index_key(record.as_record_ref())),
+                    pager.deref(),
+                )
+                .unwrap();
+            };
+            let peer_key = |peer: &mut BTreeCursor| {
+                run_until_done(
+                    || {
+                        Ok(peer.record()?.map(|record| {
+                            record.map(|record| match record.first_value().unwrap() {
+                                ValueRef::Numeric(Numeric::Integer(k)) => k,
+                                value => panic!("unexpected key {value:?}"),
+                            })
+                        }))
+                    },
+                    pager.deref(),
+                )
+                .unwrap()
+            };
+            for k in (10..=300).step_by(10) {
+                insert(&mut writer, k);
+            }
+
+            run_until_done(|| peer.rewind(), pager.deref()).unwrap();
+            while peer.stack.current_cell_index() as usize + 1
+                != peer.stack.top_ref().get_contents().cell_count()
+            {
+                run_until_done(|| peer.next(), pager.deref()).unwrap();
+            }
+            let deleted_key = peer_key(&mut peer).unwrap();
+            assert_eq!(seek_writer(&mut writer, deleted_key), SeekResult::Found);
+            run_until_done(|| writer.delete(), pager.deref()).unwrap();
+            assert_eq!(peer_key(&mut peer), None);
+            assert!(peer.skip_advance && !peer.has_record());
+
+            // Inserting 1000 doesn't split the first leaf, but the peer is
+            // restored onto the divider cell after the deleted key (an
+            // interior page). Inserting 1..=9 then splits the first leaf.
+            insert(&mut writer, 1000);
+            assert_eq!(peer_key(&mut peer), None);
+            assert!(!peer.stack.top_ref().get_contents().is_leaf());
+            for k in 1..=9 {
+                insert(&mut writer, k);
+            }
+
+            let mut keys = Vec::new();
+            loop {
+                run_until_done(|| peer.next(), pager.deref()).unwrap();
+                match peer_key(&mut peer) {
+                    Some(k) => keys.push(k),
+                    None => break,
+                }
+            }
+            let expected: Vec<i64> = (deleted_key + 10..=300).step_by(10).chain([1000]).collect();
+            assert_eq!(keys, expected);
+        }
+
         #[test]
         fn record_payload_restores_after_peer_insert() {
             for size in [16, 6000] {
-                let (pager, root_page, _db, _conn) = empty_btree();
+                let (pager, root_page) = empty_btree();
                 let mut writer = make_registered_cursor(&pager, root_page, 1);
                 let mut reader = make_registered_cursor(&pager, root_page, 1);
                 let value = Value::Blob(crate::alloc::vec![b'x'; size]);
@@ -14821,7 +15965,7 @@ mod tests {
             // cells to shift right on the shared page). Without saveAllCursors,
             // cursor2's cell_idx now points to rowid=4. With the port, the
             // saved rowid=5 is restored on next access.
-            let (pager, root_page, _db, _conn) = empty_btree();
+            let (pager, root_page) = empty_btree();
             let mut writer = make_registered_cursor(&pager, root_page, 1);
             let mut peer = make_registered_cursor(&pager, root_page, 1);
 
@@ -15505,7 +16649,7 @@ mod tests {
     /// past one leaf so the predicate has ancestors to check.
     #[test]
     fn next_past_the_last_row_lands_on_the_rightmost_leaf_append_slot() {
-        let (pager, root_page, _db, _conn) = empty_btree();
+        let (pager, root_page) = empty_btree();
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
         let cursor = &mut cursor;
 

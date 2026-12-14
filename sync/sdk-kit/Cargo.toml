@@ -8,7 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["simd"]
 pure-rust-crypto = ["turso_core/pure-rust-crypto", "turso_sdk_kit/pure-rust-crypto"]
+fts = ["turso_core/fts", "turso_sdk_kit/fts"]
+simd = ["turso_core/simd", "turso_sync_engine/simd", "turso_sdk_kit/simd"]
 
 [lib]
 doc = false
@@ -16,9 +19,12 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 env_logger = { workspace = true, default-features = false }
-turso_core = { workspace = true }
-turso_sync_engine = { workspace = true }
-turso_sdk_kit = { workspace = true }
+turso_core = { path = "../../core", version = "0.9.0-pre.9", default-features = false, features = ["baseline"] }
+turso_sync_engine = { path = "../engine", version = "0.9.0-pre.9", default-features = false }
+turso_sdk_kit = { path = "../../sdk-kit", version = "0.9.0-pre.9", default-features = false, features = [
+    "encryption",
+    "pure-rust-crypto",
+] }
 turso_sdk_kit_macros = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
@@ -29,6 +35,13 @@ parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 # compile for wasm.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tracing-appender = { workspace = true }
+
+[dev-dependencies]
+bytes = "1.11.1"
+prost = "0.14.1"
+tempfile = { workspace = true }
+turso_core = { path = "../../core", default-features = false, features = ["baseline", "io_memory_yield"] }
+turso_sqlite = { workspace = true }
 
 [build-dependencies]
 bindgen = "0.69.5"

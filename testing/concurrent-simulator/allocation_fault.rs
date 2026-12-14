@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use turso_core::alloc::{
     AllocError, AllocationSite, ApiAllocator, BTreeAllocationSite, FtsAllocationSite, Global,
     Layout, MvStoreAllocationSite, MvccCheckpointAllocationSite, SchemaAllocationSite,
-    SetAllocatorError, TursoAllocBackend, ValueBlobAllocationSite, VectorAllocationSite,
+    SetAllocatorError, StatementAllocationSite, TursoAllocBackend, ValueBlobAllocationSite,
+    VectorAllocationSite,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +205,9 @@ fn allocation_site_id(site: AllocationSite) -> u64 {
         AllocationSite::Fts(site) => match site {
             FtsAllocationSite::CaptureBuffer => 37,
             FtsAllocationSite::AtomicMetadata => 38,
+            FtsAllocationSite::AssembleBuffer => 39,
+            FtsAllocationSite::SnapshotMetadata => 40,
+            FtsAllocationSite::SnapshotTombstone => 41,
         },
         AllocationSite::BTree(site) => match site {
             BTreeAllocationSite::CellPayload => 29,
@@ -217,7 +221,6 @@ fn allocation_site_id(site: AllocationSite) -> u64 {
         },
         AllocationSite::MvStore(site) => match site {
             MvStoreAllocationSite::RootpageMappingInsert => 1,
-            MvStoreAllocationSite::TxInsert => 2,
             MvStoreAllocationSite::FinalizedTxStateInsert => 3,
             MvStoreAllocationSite::TableRowsEntry => 4,
             MvStoreAllocationSite::IndexRowsEntry => 5,
@@ -234,6 +237,7 @@ fn allocation_site_id(site: AllocationSite) -> u64 {
         },
         AllocationSite::Schema(site) => match site {
             SchemaAllocationSite::MakeMut => 14,
+            SchemaAllocationSite::FlatViewColumns => 42,
         },
         AllocationSite::ValueBlob(site) => match site {
             ValueBlobAllocationSite::Concat => 23,
@@ -246,6 +250,12 @@ fn allocation_site_id(site: AllocationSite) -> u64 {
             ValueBlobAllocationSite::RecordBuild => 30,
             ValueBlobAllocationSite::RecordCopy => 31,
             ValueBlobAllocationSite::AggAccumulate => 32,
+        },
+        AllocationSite::Statement(site) => match site {
+            StatementAllocationSite::TriggerProgramBuilder => 43,
+            StatementAllocationSite::SubprogramStatement => 44,
+            StatementAllocationSite::ProgramBuilder => 45,
+            StatementAllocationSite::ProgramState => 46,
         },
         AllocationSite::Vector(site) => match site {
             VectorAllocationSite::Parse => 15,
@@ -396,6 +406,9 @@ mod tests {
         for (site, id) in [
             (FtsAllocationSite::CaptureBuffer, 37),
             (FtsAllocationSite::AtomicMetadata, 38),
+            (FtsAllocationSite::AssembleBuffer, 39),
+            (FtsAllocationSite::SnapshotMetadata, 40),
+            (FtsAllocationSite::SnapshotTombstone, 41),
         ] {
             assert_eq!(allocation_site_id(site.into()), id);
             let _site = turso_core::alloc::enter_allocation_site(site);
@@ -404,7 +417,7 @@ mod tests {
                 turso_core::alloc::enter_allocation_site(AllocationSite::NoFaultInjection);
             assert!(!INJECTOR.should_fail(layout));
         }
-        assert_eq!(INJECTOR.injected_faults(), 2);
+        assert_eq!(INJECTOR.injected_faults(), 5);
     }
 
     #[test]

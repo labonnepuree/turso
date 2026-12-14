@@ -21,6 +21,7 @@ internal enum TursoStatusCode : uint
     NotADatabase = 132,
     Corrupt = 133,
     IoError = 134,
+    Mismatch = 135,
 }
 
 internal enum TursoNativeValueType : uint
@@ -31,6 +32,13 @@ internal enum TursoNativeValueType : uint
     Text = 3,
     Blob = 4,
     Null = 5,
+}
+
+[Flags]
+internal enum TursoDatabaseOpenFlags : uint
+{
+    None = 0,
+    ReadOnly = 1,
 }
 
 [StructLayout(LayoutKind.Sequential)]

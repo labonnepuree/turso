@@ -2,8 +2,12 @@ use crate::assertions::{AssertColumn, Cell};
 use crate::common::{limbo_exec_rows, sqlite_exec_rows, ExecRows, TempDatabase};
 use asserting::prelude::*;
 use rusqlite::Connection as SqliteConnection;
+use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::{LimboError, StepResult, Value};
+use turso_core::vdbe::insn::Insn;
+use turso_core::{ConnectOpts, LimboError, SessionRole, StepResult, Value};
+use turso_core::{Database, DatabaseOpts, MemoryIO, OpenFlags, IO};
+use turso_sqlite::SqliteDialect;
 
 #[turso_macros::test(mvcc, init_sql = "create table test (i integer);")]
 fn test_statement_reset_bind(tmp_db: TempDatabase) -> anyhow::Result<()> {
@@ -151,6 +155,58 @@ fn test_open_existing_without_rowid_database(_tmp_db: TempDatabase) -> anyhow::R
         .err()
         .display_string()
         .contains("no such column: rowid");
+
+    Ok(())
+}
+
+#[turso_macros::test]
+fn test_without_rowid_table_with_secondary_index(_tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let db_path = temp_dir.path().join("without_rowid_index.db");
+    let queries = [
+        "SELECT count(*) FROM t0 FULL JOIN t1 ON NULL",
+        "SELECT count(*) FROM t0 RIGHT JOIN t1 ON NULL",
+        "SELECT NULL FROM t0 FULL JOIN t1 ON NULL",
+        "SELECT count(*) FROM t2 FULL JOIN t3 ON NULL",
+        "SELECT count(*) FROM t2 RIGHT JOIN t3 ON NULL",
+        "SELECT NULL FROM t2 FULL JOIN t3 ON NULL",
+        "SELECT count(*) FROM t2 RIGHT JOIN t3 ON t2.c0 = t3.c0",
+        "SELECT count(*) FROM t2 RIGHT JOIN t3 ON t3.c1 = t2.c0 + 1",
+        "SELECT c0, c1 FROM t3 ORDER BY c1",
+        "SELECT c0 FROM t3 WHERE c1 = 4",
+        "SELECT t2.c0, t3.c0 FROM t2 JOIN t3 ON t3.c1 = t2.c0 + 1 ORDER BY t2.c0",
+    ];
+
+    let sqlite_rows = {
+        let sqlite = SqliteConnection::open(&db_path)?;
+        sqlite.pragma_update(None, "journal_mode", "wal")?;
+        sqlite.execute_batch(
+            "CREATE TABLE t0(c0);
+            CREATE TABLE t1(c0 PRIMARY KEY, c1) WITHOUT ROWID;
+            CREATE INDEX t1_i0 ON t1(c1);
+            CREATE TABLE t2(c0);
+            CREATE TABLE t3(c0 PRIMARY KEY, c1) WITHOUT ROWID;
+            CREATE INDEX t3_i0 ON t3(c1);
+            INSERT INTO t2 VALUES (1), (3), (7);
+            INSERT INTO t3 VALUES (1, 2), (3, 4), (5, 6);
+            PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        queries
+            .iter()
+            .map(|query| sqlite_exec_rows(&sqlite, query))
+            .collect::<Vec<_>>()
+    };
+
+    let db = TempDatabase::new_with_existent(&db_path);
+    let conn = db.connect_limbo();
+    for (query, sqlite_rows) in queries.iter().zip(sqlite_rows) {
+        assert_eq!(limbo_exec_rows(&conn, query), sqlite_rows, "{query}");
+    }
+
+    assert_that!(conn.prepare("SELECT c0 FROM t3 INDEXED BY t3_i0 WHERE c1 = 4"))
+        .err()
+        .display_string()
+        .contains("INDEXED BY is not supported on WITHOUT ROWID tables");
 
     Ok(())
 }
@@ -722,6 +778,108 @@ fn test_offset_limit_bind(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[turso_macros::test(mvcc)]
+fn test_scalar_subquery_limit_bind(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+
+    for (limit, expected) in [
+        (Value::from_i64(0), Value::Null),
+        (Value::build_text("0"), Value::Null),
+        (Value::from_i64(1), Value::from_i64(5)),
+        (Value::from_i64(2), Value::from_i64(5)),
+        (Value::from_i64(-1), Value::from_i64(5)),
+    ] {
+        let mut stmt = conn.prepare("SELECT (SELECT 5 LIMIT ?)")?;
+        assert_eq!(stmt.parameters().count(), 1);
+        stmt.bind_at(1.try_into()?, limit)?;
+
+        let mut rows = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            rows.push(row.get_values().cloned().collect::<Vec<_>>());
+            Ok(())
+        })?;
+
+        assert_eq!(rows, vec![vec![expected]]);
+    }
+
+    Ok(())
+}
+
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER);")]
+fn test_correlated_scalar_subquery_limit_offset_bind(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)")?;
+
+    let mut stmt = conn.prepare(
+        "SELECT o.a, (SELECT i.a FROM t i WHERE i.a >= o.a ORDER BY i.a LIMIT ? OFFSET ?) FROM t o ORDER BY o.a",
+    )?;
+    stmt.bind_at(1.try_into()?, Value::from_i64(1))?;
+    stmt.bind_at(2.try_into()?, Value::from_i64(1))?;
+
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get_values().cloned().collect::<Vec<_>>());
+        Ok(())
+    })?;
+
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::from_i64(1), Value::from_i64(2)],
+            vec![Value::from_i64(2), Value::from_i64(3)],
+            vec![Value::from_i64(3), Value::Null],
+        ]
+    );
+
+    Ok(())
+}
+
+#[turso_macros::test(
+    mvcc,
+    init_sql = "CREATE TABLE pf_job_queue (id INTEGER PRIMARY KEY, queue TEXT, available_at INTEGER, locked_until INTEGER, claim_receipt TEXT, job_attempts INTEGER, job_retry_limit INTEGER, _deleted INTEGER);"
+)]
+fn test_update_where_scalar_subquery_limit_bind(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "INSERT INTO pf_job_queue VALUES (1, 'q', 10, NULL, NULL, 0, 3, 0), (2, 'q', 5, NULL, NULL, 0, 3, 0)",
+    )?;
+
+    let mut stmt = conn.prepare(
+        "UPDATE \"pf_job_queue\"
+         SET \"job_attempts\" = \"job_attempts\" + 1,
+             \"locked_until\" = ?,
+             \"claim_receipt\" = ?
+         WHERE \"id\" = (
+           SELECT \"id\"
+           FROM \"pf_job_queue\"
+           WHERE \"queue\" = ?
+             AND \"available_at\" <= ?
+             AND (\"locked_until\" IS NULL OR \"locked_until\" <= ?)
+             AND \"job_attempts\" < \"job_retry_limit\"
+             AND \"_deleted\" = 0
+           ORDER BY \"job_attempts\", \"available_at\", \"id\"
+           LIMIT ?
+         )
+         RETURNING \"id\"",
+    )?;
+    assert_eq!(stmt.parameters().count(), 6);
+    stmt.bind_at(1.try_into()?, Value::from_i64(100))?;
+    stmt.bind_at(2.try_into()?, Value::build_text("receipt"))?;
+    stmt.bind_at(3.try_into()?, Value::build_text("q"))?;
+    stmt.bind_at(4.try_into()?, Value::from_i64(20))?;
+    stmt.bind_at(5.try_into()?, Value::from_i64(20))?;
+    stmt.bind_at(6.try_into()?, Value::from_i64(1))?;
+
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get_values().cloned().collect::<Vec<_>>());
+        Ok(())
+    })?;
+    assert_eq!(rows, vec![vec![Value::from_i64(2)]]);
+
+    Ok(())
+}
+
 #[turso_macros::test(
     mvcc,
     init_sql = "CREATE TABLE test (k INTEGER PRIMARY KEY, v INTEGER);"
@@ -850,26 +1008,29 @@ fn test_prepare_rejects_empty_statements(tmp_db: TempDatabase) {
 }
 
 #[turso_macros::test]
-/// Test that we can only join up to 63 tables, and trying to join more should fail with an error instead of panicing.
+/// Test that we can join up to 64 tables, and trying to join more should fail with an error instead of panicing.
 fn test_max_joined_tables_limit(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
 
-    // Create 64 tables
-    for i in 0..64 {
+    // Create 65 tables
+    for i in 0..65 {
         conn.execute(format!("CREATE TABLE t{i} (id INTEGER)"))
             .unwrap();
     }
 
-    // Try to join 64 tables - should fail
+    // Join 64 tables - should succeed
     let mut sql = String::from("SELECT * FROM t0");
     for i in 1..64 {
         sql.push_str(&format!(" JOIN t{i} ON t{i}.id = t0.id"));
     }
+    conn.prepare(&sql).unwrap();
 
+    // Try to join 65 tables - should fail
+    sql.push_str(" JOIN t64 ON t64.id = t0.id");
     let Err(LimboError::ParseError(result)) = conn.prepare(&sql) else {
         panic!("Expected an error but got no error");
     };
-    assert_that!(result).contains("Only up to 63 tables can be joined");
+    assert_that!(result).contains("at most 64 tables in a join");
 }
 
 #[turso_macros::test]
@@ -1066,6 +1227,59 @@ fn test_parameter_column_names(tmp_db: TempDatabase) {
     }
 }
 
+/// Parameters in expressions that produce no bytecode must still be counted,
+/// as SQLite counts every parameter in the SQL text.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (x INTEGER);")]
+fn test_parameters_count_includes_parameters_without_bytecode(tmp_db: TempDatabase) {
+    let cases = [
+        "SELECT x FROM t WHERE x = ?",
+        "SELECT x FROM t WHERE 0 AND x = ?",
+        "SELECT x FROM t WHERE 1 OR x = ?",
+        "SELECT x FROM t WHERE x = ? AND 0 AND x = ?",
+        "SELECT x FROM t WHERE 0 AND x = :a AND x = ?",
+        "DELETE FROM t WHERE 0 AND x = ?",
+        "DELETE FROM t WHERE 1 OR x = ?",
+        "UPDATE t SET x = 1 WHERE 0 AND x = ?",
+        "UPDATE t SET x = ? WHERE 1 OR x = ?",
+        "UPDATE t SET x = t2.x FROM t AS t2 WHERE 0 AND t2.x = ?",
+        "SELECT x FROM t WHERE x IN (SELECT x FROM t WHERE 0 AND x = ?)",
+        "SELECT x FROM t WHERE 0 AND x IN (SELECT ?)",
+        "SELECT x FROM t WHERE 0 AND EXISTS (SELECT 1 FROM t WHERE x = ?)",
+        "SELECT x FROM t UNION SELECT x FROM t WHERE 0 AND x = ?",
+        "WITH c AS (SELECT ?) SELECT 1",
+        "WITH c AS (SELECT ?) SELECT x FROM t WHERE x = ?",
+        "SELECT EXISTS (SELECT x FROM u ORDER BY ?)",
+        "SELECT x FROM t WHERE EXISTS (SELECT ? FROM t)",
+        "INSERT INTO u VALUES (1, 2) ON CONFLICT(x) WHERE 0 AND ? DO NOTHING",
+        "INSERT INTO u VALUES (1, 2) ON CONFLICT(x) DO UPDATE SET y = ? WHERE 0 AND ?",
+        "CREATE TABLE z AS SELECT 1 WHERE 0 AND ?",
+    ];
+
+    let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+    sqlite_conn
+        .execute_batch(
+            "CREATE TABLE t (x INTEGER); CREATE TABLE u (x INTEGER PRIMARY KEY, y UNIQUE);",
+        )
+        .unwrap();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE u (x INTEGER PRIMARY KEY, y UNIQUE)")
+        .unwrap();
+    for sql in cases {
+        let sqlite_stmt = sqlite_conn.prepare(sql).unwrap();
+        let stmt = conn.prepare(sql).unwrap();
+        assert_eq!(
+            stmt.parameters_count(),
+            sqlite_stmt.parameter_count(),
+            "{sql}"
+        );
+        assert_eq!(
+            stmt.parameter_index(":a").map(|index| index.get()),
+            sqlite_stmt.parameter_index(":a").unwrap(),
+            "{sql}"
+        );
+    }
+}
+
 /// A fused column-range read (Insn::ColumnRange) must stay correct when
 /// `cursor.record()` yields IO mid-instruction. Records spanning many
 /// overflow pages are scanned through a reopened database whose IO only
@@ -1075,7 +1289,8 @@ fn test_parameter_column_names(tmp_db: TempDatabase) {
 fn test_column_range_reentry_after_io_yield() -> anyhow::Result<()> {
     use crate::queued_io::QueuedIo;
     use std::sync::Arc;
-    use turso_core::{Database, DatabaseOpts, SqliteDialect};
+    use turso_core::{Database, DatabaseOpts};
+    use turso_sqlite::SqliteDialect;
 
     const ROWS: i64 = 4;
     // ~100KB of TEXT per row spans dozens of overflow pages, so reading one
@@ -1097,7 +1312,7 @@ fn test_column_range_reentry_after_io_yield() -> anyhow::Result<()> {
 
     {
         let db = open(io.clone())?;
-        let conn = db.connect()?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         conn.execute("CREATE TABLE t(a INTEGER, b TEXT, c TEXT, d INTEGER, e TEXT)")?;
         for i in 0..ROWS {
             conn.execute(
@@ -1114,7 +1329,7 @@ fn test_column_range_reentry_after_io_yield() -> anyhow::Result<()> {
     // A fresh Database over the same backing file starts with a cold page
     // cache, so every record (and its overflow chain) must be read back.
     let db = open(io.clone())?;
-    let conn = db.connect()?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     let mut stmt = conn.prepare("SELECT a, b, c, d, e FROM t")?;
     let mut io_yields = 0usize;
     let mut rows: Vec<(i64, usize, String, i64, String)> = Vec::new();
@@ -1157,4 +1372,228 @@ fn test_column_range_reentry_after_io_yield() -> anyhow::Result<()> {
         .collect();
     assert_eq!(rows, expected);
     Ok(())
+}
+
+/// Like SQLite, reading the columns that come before a large value must not
+/// read the overflow pages that hold that value. Each query scans a table
+/// with a cold page cache and counts the pages it reads.
+#[test]
+fn test_columns_before_overflow_value_do_not_read_overflow_pages() -> anyhow::Result<()> {
+    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+    use std::sync::Arc;
+    use turso_core::{Database, DatabaseOpts};
+    use turso_sqlite::SqliteDialect;
+
+    const ROWS: i64 = 8;
+    // A 100KB value fills about 25 overflow pages of 4096 bytes.
+    const BIG_LEN: i64 = 100_000;
+    const OVERFLOW_PAGES_PER_ROW: usize = BIG_LEN as usize / 4096;
+
+    let io = Arc::new(QueuedIo::new());
+    let path = "columns-before-overflow-value.db";
+    let open = |io: Arc<QueuedIo>| -> anyhow::Result<Arc<Database>> {
+        Ok(Database::open_file_with_flags(
+            io,
+            path,
+            Default::default(),
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )?)
+    };
+
+    {
+        let db = open(io.clone())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        conn.execute(
+            "CREATE TABLE revisions(doc_id TEXT, rev INTEGER, saved_at INTEGER, body TEXT, tail TEXT)",
+        )?;
+        for i in 0..ROWS {
+            conn.execute(
+                format!(
+                    "INSERT INTO revisions VALUES ('doc{i}', {i}, {}, printf('%0{BIG_LEN}d', {i}), 'tail{i}')",
+                    i * 100
+                )
+                .as_str(),
+            )?;
+        }
+        conn.close()?;
+    }
+
+    // A fresh Database over the same backing file starts with a cold page
+    // cache, so every page the query needs is read again.
+    let scan = |sql: &str| -> anyhow::Result<(Vec<Vec<Value>>, usize)> {
+        let db = open(io.clone())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = Vec::new();
+        let mut page_reads = 0;
+        loop {
+            match stmt.step()? {
+                StepResult::Row => {
+                    let row = stmt.row().unwrap();
+                    rows.push(row.get_values().cloned().collect::<Vec<_>>());
+                }
+                StepResult::IO | StepResult::Yield => {
+                    while let Some(event) = io.step_one()? {
+                        if event.kind == QueuedIoOpKind::Pread {
+                            page_reads += 1;
+                        }
+                    }
+                }
+                StepResult::Done => break,
+                r => panic!("unexpected step result: {r:?}"),
+            }
+        }
+        Ok((rows, page_reads))
+    };
+
+    // Three leading columns (a fused column range) and a single column.
+    for (sql, expected) in [
+        (
+            "SELECT doc_id, rev, saved_at FROM revisions",
+            (0..ROWS)
+                .map(|i| {
+                    vec![
+                        Value::build_text(format!("doc{i}")),
+                        Value::from_i64(i),
+                        Value::from_i64(i * 100),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "SELECT saved_at FROM revisions",
+            (0..ROWS).map(|i| vec![Value::from_i64(i * 100)]).collect(),
+        ),
+    ] {
+        let (rows, page_reads) = scan(sql)?;
+        assert_eq!(rows, expected, "{sql}");
+        // Reading one overflow page of each row would already take ROWS reads.
+        assert!(
+            page_reads < ROWS as usize,
+            "{sql} read {page_reads} pages, as many as one overflow page per row"
+        );
+    }
+
+    // A column after the large value still needs the overflow pages.
+    let (rows, page_reads) = scan("SELECT rev, tail FROM revisions")?;
+    let expected: Vec<Vec<Value>> = (0..ROWS)
+        .map(|i| vec![Value::from_i64(i), Value::build_text(format!("tail{i}"))])
+        .collect();
+    assert_eq!(rows, expected);
+    assert!(
+        page_reads >= ROWS as usize * OVERFLOW_PAGES_PER_ROW,
+        "reading the column after the large value read only {page_reads} pages"
+    );
+    Ok(())
+}
+
+/// A column read must not use bytes read for an earlier version of the row.
+/// The inner table of the join is scanned once per outer row. After the first
+/// outer row, an UPDATE on the same connection rewrites the large value, and
+/// the next scan reads the row again from the same place on the same page.
+#[turso_macros::test]
+fn test_overflow_value_read_again_after_row_is_rewritten(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT, tail TEXT)")?;
+    conn.execute(
+        "INSERT INTO t VALUES (1, replace(hex(zeroblob(10000)), '0', 'a') || 'END1', 'tail')",
+    )?;
+    conn.execute("CREATE TABLE a(x INTEGER PRIMARY KEY, want TEXT)")?;
+    conn.execute("INSERT INTO a VALUES (1, 'nomatch'), (2, 'zzzzEND1')")?;
+
+    let mut stmt = conn.prepare(
+        "SELECT a.x, substr(t.b, 19995, 10), t.tail FROM a LEFT JOIN t ON instr(t.b, a.want) > 0",
+    )?;
+    let next_row = |stmt: &mut turso_core::Statement| -> anyhow::Result<Vec<Value>> {
+        loop {
+            match stmt.step()? {
+                StepResult::Row => {
+                    return Ok(stmt.row().unwrap().get_values().cloned().collect());
+                }
+                StepResult::IO => stmt._io().step()?,
+                r => panic!("unexpected step result: {r:?}"),
+            }
+        }
+    };
+    assert_eq!(
+        next_row(&mut stmt)?,
+        vec![Value::from_i64(1), Value::Null, Value::Null]
+    );
+    conn.execute("UPDATE t SET b = replace(b, 'a', 'z'), tail = 'new tail'")?;
+    assert_eq!(
+        next_row(&mut stmt)?,
+        vec![
+            Value::from_i64(2),
+            Value::build_text("zzzzzzEND1"),
+            Value::build_text("new tail"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_negate_blob_subscript_invalid_utf8_no_panic() {
+    // Reproduces fuzzer bug at seed 27035.
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        ":memory:",
+        OpenFlags::Create,
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        conn.execute("SELECT -X'18530E218A8D2D8D8F7456733370E68357745AFE13FC1B94751B77FCB00D0CAD971017936278BFF49BB4C8BD47F874ECA5226D3A433B7DFCD18661673598CED1FDB30A795F6F25'[2]")
+    }));
+    assert!(
+        result.is_ok(),
+        "Negating a blob subscript with invalid UTF-8 text should not panic"
+    );
+}
+
+#[test]
+fn nth_value_reads_from_saved_rows_without_an_accumulator() {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE items(value)").unwrap();
+
+    let statement = conn
+        .prepare("SELECT nth_value(value, 2) OVER (ORDER BY value) FROM items")
+        .unwrap();
+    let instructions = &statement.get_program().insns;
+
+    let missing_row_target = instructions
+        .iter()
+        .find_map(|instruction| match instruction {
+            Insn::SeekRowid { target_pc, .. } => Some(target_pc.as_offset_int() as usize),
+            _ => None,
+        })
+        .expect("nth_value must read its answer from the saved window rows");
+    assert!(
+        matches!(
+            &instructions[missing_row_target],
+            Insn::Halt { on_error: None, .. }
+        ),
+        "a missing saved row must stop execution instead of returning NULL"
+    );
+    assert!(
+        instructions.iter().all(|instruction| !matches!(
+            instruction,
+            Insn::AggStep { .. } | Insn::AggValue { .. }
+        )),
+        "nth_value must not keep another copy of saved values in an accumulator"
+    );
 }

@@ -31,15 +31,16 @@ pub enum Stmt {
     DropTrigger(DropTriggerStmt),
     Begin,
     Commit,
-    Rollback,
+    /// `ROLLBACK`, or `ROLLBACK TO` the named savepoint.
+    Rollback(Option<String>),
+    Savepoint(String),
+    Release(String),
     // Stubs: not yet generated (weight 0), shown in coverage report
     CreateView,
     DropView,
     Vacuum,
     Reindex,
     Analyze,
-    Savepoint(String),
-    Release(String),
 }
 
 impl fmt::Display for Stmt {
@@ -59,15 +60,16 @@ impl fmt::Display for Stmt {
             Stmt::DropTrigger(s) => write!(f, "{s}"),
             Stmt::Begin => write!(f, "BEGIN"),
             Stmt::Commit => write!(f, "COMMIT"),
-            Stmt::Rollback => write!(f, "ROLLBACK"),
+            Stmt::Rollback(None) => write!(f, "ROLLBACK"),
+            Stmt::Rollback(Some(name)) => write!(f, "ROLLBACK TO {name}"),
+            Stmt::Savepoint(name) => write!(f, "SAVEPOINT {name}"),
+            Stmt::Release(name) => write!(f, "RELEASE {name}"),
             // Stubs
             Stmt::CreateView => todo!("CREATE VIEW generation"),
             Stmt::DropView => todo!("DROP VIEW generation"),
             Stmt::Vacuum => todo!("VACUUM generation"),
             Stmt::Reindex => todo!("REINDEX generation"),
             Stmt::Analyze => todo!("ANALYZE generation"),
-            Stmt::Savepoint(_) => todo!("SAVEPOINT generation"),
-            Stmt::Release(_) => todo!("RELEASE generation"),
         }
     }
 }
@@ -97,7 +99,7 @@ impl Stmt {
             | Stmt::DropTrigger(_)
             | Stmt::Begin
             | Stmt::Commit
-            | Stmt::Rollback
+            | Stmt::Rollback(_)
             | Stmt::CreateView
             | Stmt::DropView
             | Stmt::Vacuum
@@ -120,6 +122,14 @@ impl Stmt {
 }
 
 impl SelectStmt {
+    /// The SELECT of a derived table in the FROM clause, if there is one.
+    fn derived_from(&self) -> Option<&SelectStmt> {
+        match self.from.as_ref().map(|f| &f.source) {
+            Some(FromSource::Derived(select)) => Some(select),
+            _ => None,
+        }
+    }
+
     /// Returns true if this SELECT or any nested subquery has a potentially
     /// non-deterministic LIMIT result set.
     ///
@@ -141,6 +151,11 @@ impl SelectStmt {
                 if let Some(reason) = cte.query.unordered_limit_reason() {
                     return Some(reason);
                 }
+            }
+        }
+        if let Some(derived) = self.derived_from() {
+            if let Some(reason) = derived.unordered_limit_reason() {
+                return Some(reason);
             }
         }
         if self.limit.is_some() {
@@ -243,6 +258,11 @@ impl SelectStmt {
                 }
             }
         }
+        if let Some(derived) = self.derived_from() {
+            if let Some(r) = derived.non_unique_order_by_reason(schema) {
+                return Some(r);
+            }
+        }
         for col in &self.columns {
             if let Some(r) = col.expr.non_unique_order_by_reason(schema) {
                 return Some(r);
@@ -281,7 +301,9 @@ impl SelectStmt {
     }
 
     /// Returns true if any ORDER BY expression is a bare column reference to
-    /// a primary key or non-nullable unique column of the FROM table.
+    /// a primary key or non-nullable unique column of the FROM table. With
+    /// DISTINCT the column must also be selected, or DISTINCT can merge rows
+    /// with different values of it.
     fn order_by_includes_unique_column(&self, schema: &Schema) -> bool {
         let Some(from) = &self.from else {
             return false;
@@ -291,24 +313,38 @@ impl SelectStmt {
         if !self.joins.is_empty() {
             return false;
         }
-        let Some(table) = schema.get_table(&from.table) else {
+        // A derived table has no schema table.
+        let FromSource::Table(from_name) = &from.source else {
+            return false;
+        };
+        let Some(table) = schema.get_table(from_name) else {
             return false;
         };
         self.order_by.iter().any(|item| {
             if let Expr::ColumnRef(col_ref) = &item.expr {
                 // If table-qualified, verify it matches the FROM table
                 if let Some(ref tbl) = col_ref.table {
-                    if *tbl != from.table && from.alias.as_deref() != Some(tbl) {
+                    if tbl != from_name && from.alias.as_deref() != Some(tbl) {
                         return false;
                     }
                 }
-                table.columns.iter().any(|c| {
+                let is_unique = table.columns.iter().any(|c| {
                     c.name == col_ref.column && (c.primary_key || (c.unique && !c.nullable))
-                })
+                });
+                is_unique && (!self.distinct || self.selects_column(&col_ref.column))
             } else {
                 false
             }
         })
+    }
+
+    /// Returns true if the select list is `*` or contains a bare reference to `column`.
+    fn selects_column(&self, column: &str) -> bool {
+        self.columns.is_empty()
+            || self
+                .columns
+                .iter()
+                .any(|c| matches!(&c.expr, Expr::ColumnRef(r) if r.column == column))
     }
 }
 
@@ -333,7 +369,7 @@ impl Expr {
                 .unordered_limit_reason()
                 .or_else(|| b.right.unordered_limit_reason()),
             Expr::UnaryOp(u) => u.operand.unordered_limit_reason(),
-            Expr::FunctionCall(fc) => fc.args.iter().find_map(|a| a.unordered_limit_reason()),
+            Expr::FunctionCall(fc) => fc.inputs().find_map(|a| a.unordered_limit_reason()),
             Expr::Case(c) => c
                 .operand
                 .as_ref()
@@ -388,8 +424,7 @@ impl Expr {
                 .or_else(|| b.right.non_unique_order_by_reason(schema)),
             Expr::UnaryOp(u) => u.operand.non_unique_order_by_reason(schema),
             Expr::FunctionCall(fc) => fc
-                .args
-                .iter()
+                .inputs()
                 .find_map(|a| a.non_unique_order_by_reason(schema)),
             Expr::Case(c) => c
                 .operand
@@ -447,7 +482,7 @@ impl Expr {
                 {
                     return true;
                 }
-                fc.args.iter().any(|a| a.contains_aggregate())
+                fc.inputs().any(|a| a.contains_aggregate())
             }
             Expr::BinaryOp(b) => b.left.contains_aggregate() || b.right.contains_aggregate(),
             Expr::UnaryOp(u) => u.operand.contains_aggregate(),
@@ -487,7 +522,7 @@ impl Expr {
     pub fn contains_column_ref(&self) -> bool {
         match self {
             Expr::ColumnRef(_) => true,
-            Expr::FunctionCall(fc) => fc.args.iter().any(|a| a.contains_column_ref()),
+            Expr::FunctionCall(fc) => fc.inputs().any(|a| a.contains_column_ref()),
             Expr::BinaryOp(b) => b.left.contains_column_ref() || b.right.contains_column_ref(),
             Expr::UnaryOp(u) => u.operand.contains_column_ref(),
             Expr::Cast(c) => c.expr.contains_column_ref(),
@@ -527,7 +562,7 @@ impl Expr {
     pub fn contains_scalar_subquery(&self) -> bool {
         match self {
             Expr::Subquery(_) => true,
-            Expr::FunctionCall(fc) => fc.args.iter().any(|a| a.contains_scalar_subquery()),
+            Expr::FunctionCall(fc) => fc.inputs().any(|a| a.contains_scalar_subquery()),
             Expr::BinaryOp(b) => {
                 b.left.contains_scalar_subquery() || b.right.contains_scalar_subquery()
             }
@@ -657,17 +692,40 @@ impl fmt::Display for WithClause {
 /// The FROM clause of a SELECT statement.
 #[derive(Debug, Clone)]
 pub struct FromClause {
-    pub table: String,
+    pub source: FromSource,
     pub alias: Option<String>,
+}
+
+/// What a FROM clause reads from.
+#[derive(Debug, Clone)]
+pub enum FromSource {
+    /// A table, view or CTE name.
+    Table(String),
+    /// A derived table. The AST is kept so that AST walkers can see inside it.
+    Derived(Box<SelectStmt>),
+}
+
+impl fmt::Display for FromSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FromSource::Table(name) => write!(f, "{name}"),
+            FromSource::Derived(select) => write!(f, "({select})"),
+        }
+    }
 }
 
 /// A JOIN clause.
 #[derive(Debug, Clone)]
 pub struct JoinClause {
     pub join_type: JoinType,
+    /// SQLite treats NATURAL as a modifier that can combine with LEFT, RIGHT, or FULL.
+    pub natural: bool,
     pub table: String,
     pub alias: Option<String>,
     pub constraint: Option<JoinConstraint>,
+    /// Parenthesized groups that end after this join, innermost first. Each
+    /// group starts before the FROM table. An entry holds the group alias.
+    pub closed_groups: Vec<Option<String>>,
 }
 
 /// The type of JOIN.
@@ -675,14 +733,40 @@ pub struct JoinClause {
 pub enum JoinType {
     Inner,
     Left,
+    Right,
+    Full,
     Cross,
-    Natural,
+    /// A comma in the FROM list (`FROM a, b`).
+    Comma,
 }
 
-/// A JOIN constraint (ON condition).
+impl fmt::Display for JoinType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JoinType::Inner => write!(f, "JOIN"),
+            JoinType::Left => write!(f, "LEFT JOIN"),
+            JoinType::Right => write!(f, "RIGHT JOIN"),
+            JoinType::Full => write!(f, "FULL JOIN"),
+            JoinType::Cross => write!(f, "CROSS JOIN"),
+            JoinType::Comma => write!(f, ","),
+        }
+    }
+}
+
+/// An ON or USING clause for a JOIN.
 #[derive(Debug, Clone)]
 pub enum JoinConstraint {
     On(Expr),
+    Using(Vec<String>),
+}
+
+impl fmt::Display for JoinConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JoinConstraint::On(expr) => write!(f, "ON {expr}"),
+            JoinConstraint::Using(columns) => write!(f, "USING ({})", columns.join(", ")),
+        }
+    }
 }
 
 /// A compound operator connecting two SELECT arms.
@@ -728,7 +812,7 @@ impl fmt::Display for CompoundSelectArm {
             write!(f, "{col}")?;
         }
         if let Some(from) = &self.from {
-            write!(f, " FROM {}", from.table)?;
+            write!(f, " FROM {}", from.source)?;
             if let Some(alias) = &from.alias {
                 write!(f, " AS {alias}")?;
             }
@@ -787,25 +871,28 @@ impl fmt::Display for SelectStmt {
         }
 
         if let Some(from) = &self.from {
-            write!(f, " FROM {}", from.table)?;
+            write!(f, " FROM {}{}", group_starts(&self.joins), from.source)?;
             if let Some(alias) = &from.alias {
                 write!(f, " AS {alias}")?;
             }
         }
 
         for join in &self.joins {
-            match join.join_type {
-                JoinType::Inner => write!(f, " JOIN {}", join.table)?,
-                JoinType::Left => write!(f, " LEFT JOIN {}", join.table)?,
-                JoinType::Cross => write!(f, " CROSS JOIN {}", join.table)?,
-                JoinType::Natural => write!(f, " NATURAL JOIN {}", join.table)?,
+            if join.natural {
+                write!(f, " NATURAL")?;
+            }
+            if join.join_type == JoinType::Comma {
+                write!(f, ", {}", join.table)?;
+            } else {
+                write!(f, " {} {}", join.join_type, join.table)?;
             }
             if let Some(alias) = &join.alias {
                 write!(f, " AS {alias}")?;
             }
-            if let Some(JoinConstraint::On(expr)) = &join.constraint {
-                write!(f, " ON {expr}")?;
+            if let Some(constraint) = &join.constraint {
+                write!(f, " {constraint}")?;
             }
+            write_group_ends(f, join)?;
         }
 
         if let Some(where_clause) = &self.where_clause {
@@ -1025,8 +1112,8 @@ impl fmt::Display for UpdateStmt {
         // FROM/JOIN table, per the qualified-table-name grammar. It only
         // applies to real tables: a subquery source (`(SELECT ...)`) cannot
         // take it, so skip those.
-        let not_indexed = |table: &str| -> &'static str {
-            if self.not_indexed && !table.trim_start().starts_with('(') {
+        let not_indexed = |is_subquery: bool| -> &'static str {
+            if self.not_indexed && !is_subquery {
                 " NOT INDEXED"
             } else {
                 ""
@@ -1037,7 +1124,11 @@ impl fmt::Display for UpdateStmt {
         if let Some(alias) = &self.alias {
             write!(f, " AS {alias}")?;
         }
-        write!(f, "{}", not_indexed(&self.table))?;
+        write!(
+            f,
+            "{}",
+            not_indexed(self.table.trim_start().starts_with('('))
+        )?;
         write!(f, " SET ")?;
 
         for (i, (col, val)) in self.sets.iter().enumerate() {
@@ -1048,27 +1139,38 @@ impl fmt::Display for UpdateStmt {
         }
 
         if let Some(from) = &self.from {
-            write!(f, " FROM {}", from.table)?;
+            write!(f, " FROM {}{}", group_starts(&self.joins), from.source)?;
             if let Some(alias) = &from.alias {
                 write!(f, " AS {alias}")?;
             }
-            write!(f, "{}", not_indexed(&from.table))?;
+            write!(
+                f,
+                "{}",
+                not_indexed(matches!(from.source, FromSource::Derived(_)))
+            )?;
         }
 
         for join in &self.joins {
-            match join.join_type {
-                JoinType::Inner => write!(f, " JOIN {}", join.table)?,
-                JoinType::Left => write!(f, " LEFT JOIN {}", join.table)?,
-                JoinType::Cross => write!(f, " CROSS JOIN {}", join.table)?,
-                JoinType::Natural => write!(f, " NATURAL JOIN {}", join.table)?,
+            if join.natural {
+                write!(f, " NATURAL")?;
+            }
+            if join.join_type == JoinType::Comma {
+                write!(f, ", {}", join.table)?;
+            } else {
+                write!(f, " {} {}", join.join_type, join.table)?;
             }
             if let Some(alias) = &join.alias {
                 write!(f, " AS {alias}")?;
             }
-            write!(f, "{}", not_indexed(&join.table))?;
-            if let Some(JoinConstraint::On(expr)) = &join.constraint {
-                write!(f, " ON {expr}")?;
+            write!(
+                f,
+                "{}",
+                not_indexed(join.table.trim_start().starts_with('('))
+            )?;
+            if let Some(constraint) = &join.constraint {
+                write!(f, " {constraint}")?;
             }
+            write_group_ends(f, join)?;
         }
 
         if let Some(where_clause) = &self.where_clause {
@@ -1087,6 +1189,21 @@ impl fmt::Display for UpdateStmt {
 
         Ok(())
     }
+}
+
+fn group_starts(joins: &[JoinClause]) -> String {
+    let group_count = joins.iter().map(|join| join.closed_groups.len()).sum();
+    "(".repeat(group_count)
+}
+
+fn write_group_ends(f: &mut fmt::Formatter<'_>, join: &JoinClause) -> fmt::Result {
+    for alias in &join.closed_groups {
+        write!(f, ")")?;
+        if let Some(alias) = alias {
+            write!(f, " AS {alias}")?;
+        }
+    }
+    Ok(())
 }
 
 /// A DELETE statement.
@@ -1171,35 +1288,52 @@ impl fmt::Display for TemporaryKeyword {
 pub struct ColumnDefStmt {
     pub name: String,
     pub data_type: DataType,
+    /// The type name to write in place of the name of `data_type`, such as
+    /// DECIMAL(10,2) for a NUMERIC column or ANY for an untyped column of a
+    /// STRICT table.
+    pub type_name: Option<&'static str>,
     pub primary_key: bool,
     pub not_null: bool,
     pub unique: bool,
     pub default: Option<Expr>,
     pub check: Option<Expr>,
+    /// `GENERATED ALWAYS AS (<expr>) STORED`. `None` means a regular column.
+    /// When this is `Some`, `default`, `not_null`, and `unique` must all be unset.
+    pub generated: Option<Expr>,
 }
 
 impl fmt::Display for ColumnDefStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.name, self.data_type)?;
+        match self.type_name {
+            Some(type_name) => write!(f, "{} {type_name}", self.name)?,
+            None if self.data_type == DataType::Any => write!(f, "{}", self.name)?,
+            None => write!(f, "{} {}", self.name, self.data_type)?,
+        }
 
         if self.primary_key {
             write!(f, " PRIMARY KEY")?;
         }
 
-        if self.not_null && !self.primary_key {
-            write!(f, " NOT NULL")?;
-        }
+        if self.generated.is_none() {
+            if self.not_null && !self.primary_key {
+                write!(f, " NOT NULL")?;
+            }
 
-        if self.unique && !self.primary_key {
-            write!(f, " UNIQUE")?;
-        }
+            if self.unique && !self.primary_key {
+                write!(f, " UNIQUE")?;
+            }
 
-        if let Some(default) = &self.default {
-            write!(f, " DEFAULT ({default})")?;
+            if let Some(default) = &self.default {
+                write!(f, " DEFAULT ({default})")?;
+            }
         }
 
         if let Some(check) = &self.check {
             write!(f, " CHECK ({check})")?;
+        }
+
+        if let Some(expr) = &self.generated {
+            write!(f, " GENERATED ALWAYS AS ({expr}) STORED")?;
         }
 
         Ok(())
@@ -1243,7 +1377,7 @@ pub enum AlterTableAction {
     /// RENAME TO new_name
     RenameTo(String),
     /// ADD COLUMN column_def
-    AddColumn(ColumnDefStmt),
+    AddColumn(Box<ColumnDefStmt>),
     /// DROP COLUMN column_name
     DropColumn(String),
     /// RENAME COLUMN old_name TO new_name
@@ -1503,7 +1637,7 @@ pub enum Expr {
     Parenthesized(Box<Expr>),
     /// ARRAY[expr, expr, ...] — array literal constructor
     ArrayLiteral(ArrayLiteralExpr),
-    /// expr[n] — array subscript
+    /// `expr[n]` — array subscript
     ArraySubscript(Box<ArraySubscriptExpr>),
     /// `func(args) OVER (PARTITION BY ... ORDER BY ...)`.
     WindowFunction(Box<WindowFunctionExpr>),
@@ -1557,7 +1691,32 @@ impl Expr {
     /// Create a binary operation (records to context).
     pub fn binary_op(ctx: &mut Context, left: Expr, op: BinOp, right: Expr) -> Self {
         ctx.record(ExprKind::BinaryOp);
-        Expr::BinaryOp(Box::new(BinaryOpExpr { left, op, right }))
+        Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left,
+            op,
+            right,
+            escape: None,
+        }))
+    }
+
+    /// Create `left LIKE right [ESCAPE escape]` or `left GLOB right` (records
+    /// to context).
+    pub fn pattern_match(
+        ctx: &mut Context,
+        left: Expr,
+        op: BinOp,
+        right: Expr,
+        escape: Option<char>,
+    ) -> Self {
+        assert!(matches!(op, BinOp::Like | BinOp::Glob));
+        assert!(escape.is_none() || matches!(op, BinOp::Like));
+        ctx.record(ExprKind::BinaryOp);
+        Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left,
+            op,
+            right,
+            escape,
+        }))
     }
 
     /// Create a unary operation (records to context).
@@ -1572,6 +1731,22 @@ impl Expr {
         Expr::FunctionCall(FunctionCallExpr {
             name,
             args,
+            star: false,
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+        })
+    }
+
+    /// Create a `COUNT(*)` call (records to context).
+    pub fn count_star(ctx: &mut Context) -> Self {
+        ctx.record(ExprKind::FunctionCall);
+        Expr::FunctionCall(FunctionCallExpr {
+            name: "COUNT".to_string(),
+            args: Vec::new(),
+            star: true,
+            distinct: false,
+            order_by: Vec::new(),
             filter: None,
         })
     }
@@ -1587,6 +1762,9 @@ impl Expr {
         Expr::FunctionCall(FunctionCallExpr {
             name,
             args,
+            star: false,
+            distinct: false,
+            order_by: Vec::new(),
             filter: Some(Box::new(filter)),
         })
     }
@@ -1745,7 +1923,12 @@ impl fmt::Display for Literal {
                 if r.is_infinite() || r.is_nan() {
                     write!(f, "NULL")
                 } else {
-                    write!(f, "{r}")
+                    let value = r.to_string();
+                    write!(f, "{value}")?;
+                    if !value.contains(['.', 'e', 'E']) {
+                        write!(f, ".0")?;
+                    }
+                    Ok(())
                 }
             }
             Literal::Text(s) => {
@@ -1770,11 +1953,35 @@ pub struct BinaryOpExpr {
     pub left: Expr,
     pub op: BinOp,
     pub right: Expr,
+    /// The ESCAPE character of a LIKE expression.
+    pub escape: Option<char>,
 }
 
 impl fmt::Display for BinaryOpExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {} {}", self.left, self.op, self.right)
+        // The ESCAPE operand extends over a following binary operator
+        // (`a LIKE b ESCAPE '!' + c` escapes with `'!' + c`), and an enclosing
+        // unary operator does not parenthesize its operand, so a LIKE with
+        // ESCAPE is always parenthesized.
+        if self.escape.is_some() {
+            write!(f, "(")?;
+        }
+        if matches!(self.left, Expr::BinaryOp(_)) {
+            write!(f, "({})", self.left)?;
+        } else {
+            write!(f, "{}", self.left)?;
+        }
+        write!(f, " {} ", self.op)?;
+        if matches!(self.right, Expr::BinaryOp(_)) {
+            write!(f, "({})", self.right)?;
+        } else {
+            write!(f, "{}", self.right)?;
+        }
+        match self.escape {
+            Some('\'') => write!(f, " ESCAPE '''')"),
+            Some(c) => write!(f, " ESCAPE '{c}')"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1953,23 +2160,52 @@ pub enum UnaryOp {
 pub struct FunctionCallExpr {
     pub name: String,
     pub args: Vec<Expr>,
+    /// True for a call written with `*` in place of arguments, as in `COUNT(*)`.
+    /// `args` is empty when this is true.
+    pub star: bool,
+    pub distinct: bool,
+    pub order_by: Vec<OrderByItem>,
     pub filter: Option<Box<Expr>>,
 }
 
 impl fmt::Display for FunctionCallExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}(", self.name)?;
+        if self.star {
+            write!(f, "*")?;
+        }
+        if self.distinct {
+            write!(f, "DISTINCT ")?;
+        }
         for (i, arg) in self.args.iter().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
             }
             write!(f, "{arg}")?;
         }
+        if !self.order_by.is_empty() {
+            write!(f, " ORDER BY ")?;
+            for (i, item) in self.order_by.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{item}")?;
+            }
+        }
         write!(f, ")")?;
         if let Some(filter_expr) = &self.filter {
             write!(f, " FILTER (WHERE {filter_expr})")?;
         }
         Ok(())
+    }
+}
+
+impl FunctionCallExpr {
+    fn inputs(&self) -> impl Iterator<Item = &Expr> {
+        self.args
+            .iter()
+            .chain(self.order_by.iter().map(|item| &item.expr))
+            .chain(self.filter.as_deref())
     }
 }
 
@@ -2263,7 +2499,7 @@ impl fmt::Display for ArrayLiteralExpr {
     }
 }
 
-/// An array subscript expression: expr[index]
+/// An array subscript expression: `expr[index]`
 #[derive(Debug, Clone)]
 pub struct ArraySubscriptExpr {
     pub array: Expr,
@@ -2301,6 +2537,115 @@ mod tests {
     }
 
     #[test]
+    fn real_literal_display_preserves_type_and_value() {
+        for value in [
+            0.0,
+            -0.0,
+            1.0,
+            -42.0,
+            3.5,
+            1e20,
+            1e-20,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ] {
+            let sql = Literal::Real(value).to_string();
+            assert!(sql.contains(['.', 'e', 'E']), "{sql} is an integer literal");
+            assert_eq!(sql.parse::<f64>().unwrap().to_bits(), value.to_bits());
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(Literal::Real(value).to_string(), "NULL");
+        }
+    }
+
+    #[test]
+    fn binary_op_display_preserves_left_operand_grouping() {
+        let expr = BinaryOpExpr {
+            left: Expr::BinaryOp(Box::new(BinaryOpExpr {
+                left: Expr::Literal(Literal::Integer(1)),
+                op: BinOp::Add,
+                escape: None,
+                right: Expr::Literal(Literal::Integer(2)),
+            })),
+            op: BinOp::Mul,
+            escape: None,
+            right: Expr::Literal(Literal::Integer(3)),
+        };
+        assert_eq!(expr.to_string(), "(1 + 2) * 3");
+    }
+
+    #[test]
+    fn column_display_writes_the_type_name() {
+        let column = |data_type, type_name| ColumnDefStmt {
+            name: "c".to_string(),
+            data_type,
+            type_name,
+            primary_key: false,
+            not_null: true,
+            unique: false,
+            default: None,
+            check: None,
+            generated: None,
+        };
+        assert_eq!(column(DataType::Any, None).to_string(), "c NOT NULL");
+        assert_eq!(
+            column(DataType::Any, Some("ANY")).to_string(),
+            "c ANY NOT NULL"
+        );
+        assert_eq!(
+            column(DataType::Numeric, Some("DECIMAL(10,2)")).to_string(),
+            "c DECIMAL(10,2) NOT NULL"
+        );
+    }
+
+    #[test]
+    fn like_display_writes_the_escape_clause() {
+        let expr = BinaryOpExpr {
+            left: Expr::Literal(Literal::Text("a%".to_string())),
+            op: BinOp::Like,
+            right: Expr::Literal(Literal::Text("a!%".to_string())),
+            escape: Some('!'),
+        };
+        assert_eq!(expr.to_string(), "('a%' LIKE 'a!%' ESCAPE '!')");
+    }
+
+    #[test]
+    fn like_with_escape_under_unary_operator_keeps_its_escape_operand() {
+        let like = Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left: Expr::Literal(Literal::Text("a".to_string())),
+            op: BinOp::Like,
+            right: Expr::Literal(Literal::Text("a".to_string())),
+            escape: Some('#'),
+        }));
+        let expr = BinaryOpExpr {
+            left: Expr::UnaryOp(Box::new(UnaryOpExpr {
+                op: UnaryOp::Neg,
+                operand: like,
+            })),
+            op: BinOp::Add,
+            right: Expr::Literal(Literal::Integer(1)),
+            escape: None,
+        };
+        assert_eq!(expr.to_string(), "- ('a' LIKE 'a' ESCAPE '#') + 1");
+    }
+
+    #[test]
+    fn binary_op_display_preserves_right_operand_grouping() {
+        let expr = BinaryOpExpr {
+            left: Expr::Literal(Literal::Integer(9)),
+            op: BinOp::Sub,
+            escape: None,
+            right: Expr::BinaryOp(Box::new(BinaryOpExpr {
+                left: Expr::Literal(Literal::Integer(3)),
+                op: BinOp::Sub,
+                escape: None,
+                right: Expr::Literal(Literal::Integer(1)),
+            })),
+        };
+        assert_eq!(expr.to_string(), "9 - (3 - 1)");
+    }
+
+    #[test]
     fn nested_minus_does_not_start_a_comment() {
         let expr = Expr::UnaryOp(Box::new(UnaryOpExpr {
             op: UnaryOp::Neg,
@@ -2326,7 +2671,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "users".to_string(),
+                source: FromSource::Table("users".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2342,6 +2687,58 @@ mod tests {
     }
 
     #[test]
+    fn derived_table_unordered_limit_is_reported() {
+        let column = |name: &str| SelectColumn {
+            expr: Expr::ColumnRef(ColumnRef {
+                table: None,
+                column: name.to_string(),
+            }),
+            alias: None,
+        };
+        let inner = SelectStmt {
+            with_clause: None,
+            distinct: false,
+            columns: vec![column("name")],
+            from: Some(FromClause {
+                source: FromSource::Table("users".to_string()),
+                alias: None,
+            }),
+            joins: vec![],
+            where_clause: None,
+            group_by: None,
+            compounds: vec![],
+            order_by: vec![],
+            limit: Some(1),
+            offset: Some(1),
+        };
+        let outer = SelectStmt {
+            with_clause: None,
+            distinct: false,
+            columns: vec![column("name")],
+            from: Some(FromClause {
+                source: FromSource::Derived(Box::new(inner)),
+                alias: Some("derived".to_string()),
+            }),
+            joins: vec![],
+            where_clause: None,
+            group_by: None,
+            compounds: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+        };
+
+        assert_eq!(
+            outer.to_string(),
+            "SELECT name FROM (SELECT name FROM users LIMIT 1 OFFSET 1) AS derived"
+        );
+        assert_eq!(
+            outer.unordered_limit_reason(),
+            Some("limit_without_order_by")
+        );
+    }
+
+    #[test]
     fn test_select_distinct_display() {
         let select = SelectStmt {
             with_clause: None,
@@ -2354,7 +2751,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "users".to_string(),
+                source: FromSource::Table("users".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2376,17 +2773,19 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "users".to_string(),
+                source: FromSource::Table("users".to_string()),
                 alias: Some("u".to_string()),
             }),
             joins: vec![JoinClause {
                 join_type: JoinType::Inner,
+                natural: false,
                 table: "orders".to_string(),
                 alias: Some("o".to_string()),
                 constraint: Some(JoinConstraint::On(Expr::ColumnRef(ColumnRef {
                     table: Some("u".to_string()),
                     column: "id".to_string(),
                 }))),
+                closed_groups: vec![],
             }],
             where_clause: None,
             group_by: None,
@@ -2399,6 +2798,48 @@ mod tests {
         assert_eq!(
             select.to_string(),
             "SELECT * FROM users AS u JOIN orders AS o ON u.id"
+        );
+    }
+
+    #[test]
+    fn select_displays_right_full_natural_and_using() {
+        let select = SelectStmt {
+            with_clause: None,
+            distinct: false,
+            columns: vec![],
+            from: Some(FromClause {
+                source: FromSource::Table("a".to_string()),
+                alias: None,
+            }),
+            joins: vec![
+                JoinClause {
+                    join_type: JoinType::Right,
+                    natural: false,
+                    table: "b".to_string(),
+                    alias: None,
+                    constraint: Some(JoinConstraint::Using(vec!["x".to_string()])),
+                    closed_groups: vec![],
+                },
+                JoinClause {
+                    join_type: JoinType::Full,
+                    natural: true,
+                    table: "c".to_string(),
+                    alias: None,
+                    constraint: None,
+                    closed_groups: vec![],
+                },
+            ],
+            where_clause: None,
+            group_by: None,
+            compounds: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+        };
+
+        assert_eq!(
+            select.to_string(),
+            "SELECT * FROM a RIGHT JOIN b USING (x) NATURAL FULL JOIN c"
         );
     }
 
@@ -2434,14 +2875,16 @@ mod tests {
                 Expr::literal(&mut ctx, Literal::Integer(1)),
             )],
             from: Some(FromClause {
-                table: "s".to_string(),
+                source: FromSource::Table("s".to_string()),
                 alias: None,
             }),
             joins: vec![JoinClause {
                 join_type: JoinType::Inner,
+                natural: false,
                 table: "j".to_string(),
                 alias: None,
                 constraint: None,
+                closed_groups: vec![],
             }],
             where_clause: None,
             conflict: None,
@@ -2468,7 +2911,28 @@ mod tests {
                 Expr::literal(&mut ctx, Literal::Integer(1)),
             )],
             from: Some(FromClause {
-                table: "(SELECT k FROM s)".to_string(),
+                source: FromSource::Derived(Box::new(SelectStmt {
+                    with_clause: None,
+                    distinct: false,
+                    columns: vec![SelectColumn {
+                        expr: Expr::ColumnRef(ColumnRef {
+                            table: None,
+                            column: "k".to_string(),
+                        }),
+                        alias: None,
+                    }],
+                    from: Some(FromClause {
+                        source: FromSource::Table("s".to_string()),
+                        alias: None,
+                    }),
+                    joins: vec![],
+                    where_clause: None,
+                    group_by: None,
+                    compounds: vec![],
+                    order_by: vec![],
+                    limit: None,
+                    offset: None,
+                })),
                 alias: Some("x".to_string()),
             }),
             joins: vec![],
@@ -2519,7 +2983,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2551,7 +3015,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2586,7 +3050,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2600,6 +3064,7 @@ mod tests {
                         column: "id".to_string(),
                     }),
                     op: BinOp::Or,
+                    escape: None,
                     right: Expr::Subquery(Box::new(SelectStmt {
                         with_clause: None,
                         distinct: false,
@@ -2644,7 +3109,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2777,7 +3242,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "cte_0".to_string(),
+                source: FromSource::Table("cte_0".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2861,7 +3326,7 @@ mod tests {
                             alias: None,
                         }],
                         from: Some(FromClause {
-                            table: "t".to_string(),
+                            source: FromSource::Table("t".to_string()),
                             alias: None,
                         }),
                         joins: vec![],
@@ -2877,7 +3342,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "cte_0".to_string(),
+                source: FromSource::Table("cte_0".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2920,7 +3385,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2941,6 +3406,30 @@ mod tests {
 
         assert_eq!(
             select.non_unique_order_by_reason(&schema),
+            Some("limit_non_unique_order_by")
+        );
+
+        // The same SELECT as a subquery in FROM. Only the check of ORDER BY
+        // ties finds its LIMIT: it has ORDER BY, so it is not unordered.
+        let outer = SelectStmt {
+            with_clause: None,
+            distinct: false,
+            columns: vec![],
+            from: Some(FromClause {
+                source: FromSource::Derived(Box::new(select)),
+                alias: Some("derived".to_string()),
+            }),
+            joins: vec![],
+            where_clause: None,
+            group_by: None,
+            compounds: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+        };
+        assert_eq!(outer.unordered_limit_reason(), None);
+        assert_eq!(
+            outer.non_unique_order_by_reason(&schema),
             Some("limit_non_unique_order_by")
         );
     }
@@ -2968,7 +3457,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2991,17 +3480,79 @@ mod tests {
     }
 
     #[test]
+    fn test_non_unique_order_by_detected_for_pk_not_selected_with_distinct() {
+        use crate::schema::{ColumnDef, Schema, Table};
+
+        let schema = Schema {
+            tables: vec![Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("name", DataType::Text),
+                ],
+            )],
+            indexes: vec![],
+            triggers: vec![],
+            attached_databases: vec![],
+        };
+        let column = |name: &str| {
+            Expr::ColumnRef(ColumnRef {
+                table: None,
+                column: name.to_string(),
+            })
+        };
+        let select = |columns: Vec<&str>| SelectStmt {
+            with_clause: None,
+            distinct: true,
+            columns: columns
+                .into_iter()
+                .map(|name| SelectColumn {
+                    expr: column(name),
+                    alias: None,
+                })
+                .collect(),
+            from: Some(FromClause {
+                source: FromSource::Table("t".to_string()),
+                alias: None,
+            }),
+            joins: vec![],
+            where_clause: None,
+            group_by: None,
+            compounds: vec![],
+            order_by: vec![OrderByItem {
+                expr: column("id"),
+                direction: OrderDirection::Asc,
+                nulls: None,
+            }],
+            limit: Some(1),
+            offset: None,
+        };
+
+        assert_eq!(
+            select(vec!["name"]).non_unique_order_by_reason(&schema),
+            Some("limit_non_unique_order_by")
+        );
+        assert_eq!(
+            select(vec!["name", "id"]).non_unique_order_by_reason(&schema),
+            None
+        );
+        assert_eq!(select(vec![]).non_unique_order_by_reason(&schema), None);
+    }
+
+    #[test]
     fn test_create_temp_table_display() {
         let stmt = CreateTableStmt {
             table: "t".to_string(),
             columns: vec![ColumnDefStmt {
                 name: "id".to_string(),
                 data_type: DataType::Integer,
+                type_name: None,
                 primary_key: true,
                 not_null: true,
                 unique: false,
                 default: None,
                 check: None,
+                generated: None,
             }],
             if_not_exists: false,
             strict: false,
@@ -3043,7 +3594,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -3068,7 +3619,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],

@@ -1,25 +1,25 @@
-use crate::alloc::TursoIteratorExt;
+use crate::ast::{self, Expr, Literal, TableInternalId, UnaryOperator};
+use crate::dialect::Dialect;
+use crate::namespace::NamespaceId;
 use crate::numeric::StrToF64;
-use crate::schema::{ColDef, FromDefinitionFlags};
-use crate::translate::emitter::TransactionMode;
-use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
-use crate::translate::plan::{BitSet, JoinedTable};
-use crate::translate::planner::parse_row_id;
+use crate::schema::CheckConstraint;
+use crate::security::policy::RowPolicy;
+use crate::translate::collate::can_have_collation;
+use crate::translate::emitter::Resolver;
+use crate::translate::expr::{self, walk_expr, walk_expr_mut, WalkControl};
+use crate::translate::plan::BitSet;
 use crate::types::IOResult;
 use crate::types::IOResultOr;
 use crate::IO;
 use crate::{
-    schema::{Column, Schema, Table, Type},
+    schema::{Column, Index, Schema, Table, Trigger, Type},
     types::{Value, ValueType},
-    LimboError, OpenFlags, Result, Statement, SymbolTable,
+    EncryptionOpts, LimboError, OpenFlags, Result,
 };
 use either::Either;
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
 use std::future::Future;
-use tracing::{instrument, Level};
 use turso_macros::match_ignore_ascii_case;
-use turso_parser::ast::{self, CreateTableBody, Expr, Literal, UnaryOperator};
-use turso_parser::parser::Parser;
 
 #[macro_export]
 macro_rules! io_yield_one {
@@ -134,7 +134,7 @@ pub fn escape_sql_string_literal(literal: &str) -> String {
 /// Format an identifier for error messages the way SQLite's `%T` does: the
 /// token exactly as the user wrote it, keeping the original quote characters.
 /// `CREATE TABLE "t"` reports an existing table as `table "t" already exists`.
-pub fn identifier_token_for_error(name: &turso_parser::ast::Name) -> String {
+pub fn identifier_token_for_error(name: &crate::ast::Name) -> String {
     if name.quoted() {
         name.as_ident()
     } else {
@@ -142,11 +142,40 @@ pub fn identifier_token_for_error(name: &turso_parser::ast::Name) -> String {
     }
 }
 
-/// Format a CHECK constraint's captured source text for an error message the
-/// way SQLite does. SQLite dequotes the text: when it starts with a quote
-/// character, only the first quoted token survives, so `"x" < +5` is
-/// reported as just `x`.
-pub fn check_source_for_error(source: &str) -> String {
+/// Returns a column's declared type from its type name the way SQLite's
+/// `sqlite3AddColumn` does: a name that starts with a quote and has no other
+/// quote characters before its last character loses its first and last
+/// characters, so `[x] INT` becomes `x] IN`. Other names go through [dequote].
+pub fn column_declared_type(type_name: &str) -> String {
+    match strip_type_name_quotes(type_name) {
+        Some(stripped) => stripped.to_string(),
+        None => dequote(type_name),
+    }
+}
+
+pub fn strip_type_name_quotes(type_name: &str) -> Option<&str> {
+    let is_quote = |b: &u8| matches!(b, b'"' | b'\'' | b'[' | b'`');
+    let bytes = type_name.as_bytes();
+    if bytes.len() >= 3 && is_quote(&bytes[0]) && !bytes[1..bytes.len() - 1].iter().any(is_quote) {
+        let mut chars = type_name.chars();
+        chars.next();
+        chars.next_back();
+        return Some(chars.as_str());
+    }
+    None
+}
+
+/// Returns true when a STRICT table accepts the written type name without a
+/// custom type. Like SQLite, quotes are only removed when they wrap the whole
+/// name, so `"INT"` is built in but `"INT" X` is not.
+pub fn is_builtin_strict_type(written_type_name: &str) -> bool {
+    crate::types::StrictType::named(written_type_name).is_some()
+}
+
+/// Removes the quotes around the start of `source` the way SQLite's
+/// `sqlite3Dequote` does: when it starts with a quote character, only the
+/// first quoted token survives, so `"x" < +5` becomes just `x`.
+pub fn dequote(source: &str) -> String {
     let bytes = source.as_bytes();
     let close = match bytes.first() {
         Some(&c @ (b'"' | b'\'' | b'`')) => c,
@@ -177,8 +206,8 @@ pub fn check_source_for_error(source: &str) -> String {
 /// Format a table reference for error messages the way SQLite does: the name
 /// as the user wrote it with quotes stripped, keeping any database prefix.
 /// `SELECT * FROM main."T1"` reports the missing table as `main.T1`.
-pub fn table_name_for_error(name: &turso_parser::ast::QualifiedName) -> String {
-    match &name.db_name {
+pub fn table_name_for_error(name: &crate::ast::QualifiedName) -> String {
+    match &name.namespace {
         Some(db) => format!("{}.{}", db.as_str(), name.name.as_str()),
         None => name.name.as_str().to_owned(),
     }
@@ -187,19 +216,31 @@ pub fn table_name_for_error(name: &turso_parser::ast::QualifiedName) -> String {
 /// Quote a SQL identifier with double quotes when necessary.
 /// Always safe to call — returns the bare name when no quoting is needed.
 pub fn quote_identifier(name: &str) -> String {
-    let needs_quoting = name.is_empty()
-        || name.as_bytes()[0].is_ascii_digit()
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || turso_parser::lexer::is_quotable_keyword(name.as_bytes());
-    if needs_quoting {
-        let escaped = name.replace('"', "\"\"");
-        format!("\"{escaped}\"")
-    } else {
-        name.to_string()
-    }
+    ast::Name::exact(name.to_string()).as_ident()
 }
 
 pub const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
+
+/// The name of automatic index `index_name` of table `old_table` once the
+/// table is named `new_table`, the tables by the names their schema rows
+/// have; None when the index is not an automatic index of `old_table`.
+/// The case of ASCII letters in `old_table` does not count, because the
+/// index name has the table name as CREATE TABLE wrote it.
+pub fn renamed_automatic_index_name(
+    index_name: &str,
+    old_table: &str,
+    new_table: &str,
+) -> Option<String> {
+    let rest = index_name.strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?;
+    let table = rest.get(..old_table.len())?;
+    if !table.eq_ignore_ascii_case(old_table) {
+        return None;
+    }
+    let ordinal = rest[old_table.len()..].strip_prefix('_')?;
+    Some(format!(
+        "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{new_table}_{ordinal}"
+    ))
+}
 
 /// Unparsed index that comes from a sql query, i.e not an automatic index
 ///
@@ -210,118 +251,12 @@ pub struct UnparsedFromSqlIndex {
     pub sql: String,
 }
 
-/// Carries the in-progress state of [`parse_schema_rows`] across IO yields:
-/// the schema-scan statement plus the accumulators that `handle_schema_row`
-/// fills row-by-row. Without this, a yield mid-scan would lose the partially
-/// accumulated indexes/materialized-view info and re-run the statement from
-/// scratch.
-#[derive(Default)]
-pub struct ParseSchemaRowsState {
-    inner: Option<ParseSchemaRowsInner>,
-}
-
-struct ParseSchemaRowsInner {
-    rows: Statement,
-    from_sql_indexes: crate::alloc::Vec<UnparsedFromSqlIndex>,
-    automatic_indices: HashMap<String, crate::alloc::Vec<(String, i64)>>,
-    dbsp_state_roots: HashMap<String, i64>,
-    dbsp_state_index_roots: HashMap<String, i64>,
-    materialized_view_info: HashMap<String, (String, i64)>,
-}
-
-impl ParseSchemaRowsState {
-    /// Initialize the scan state from a prepared `SELECT * FROM sqlite_schema`
-    /// statement (or equivalent) and the MVCC transaction it should read under.
-    pub fn new(mut rows: Statement, mv_tx: Option<(u64, TransactionMode)>) -> Self {
-        rows.set_mv_tx(mv_tx);
-        Self {
-            inner: Some(ParseSchemaRowsInner {
-                rows,
-                from_sql_indexes: <crate::alloc::Vec<_> as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(10).expect(crate::alloc::ALLOC_ERR_MSG),
-                automatic_indices: HashMap::with_capacity_and_hasher(10, Default::default()),
-                dbsp_state_roots: HashMap::default(),
-                dbsp_state_index_roots: HashMap::default(),
-                materialized_view_info: HashMap::default(),
-            }),
-        }
-    }
-}
-
-/// Non-blocking schema-row parser: steps the schema-scan statement held in
-/// `state`, feeding each row to `handle_schema_row`, and yields IO instead of
-/// pumping it. Re-invoke after each yielded completion; accumulators persist in
-/// `state`. On completion, populates indices and materialized views.
-#[instrument(skip_all, level = Level::DEBUG)]
-pub fn parse_schema_rows(
-    state: &mut ParseSchemaRowsState,
-    schema: &mut Schema,
-    syms: &SymbolTable,
-    resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
-    dialect: &dyn crate::dialect::Dialect,
-) -> IOResultOr<()> {
-    {
-        let inner = state
-            .inner
-            .as_mut()
-            .expect("ParseSchemaRowsState not initialized");
-        // Destructure so the statement (receiver) and the accumulators (captured
-        // by the closure) are borrowed as disjoint fields.
-        let ParseSchemaRowsInner {
-            rows,
-            from_sql_indexes,
-            automatic_indices,
-            dbsp_state_roots,
-            dbsp_state_index_roots,
-            materialized_view_info,
-        } = inner;
-        crate::return_if_io!(rows.run_with_row_callback_nonblock(|row| {
-            let ty = row.get::<&str>(0)?;
-            let name = row.get::<&str>(1)?;
-            let table_name = row.get::<&str>(2)?;
-            let root_page = row.get::<i64>(3)?;
-            let sql = row.get::<&str>(4).ok();
-            schema.handle_schema_row(
-                ty,
-                name,
-                table_name,
-                root_page,
-                sql,
-                syms,
-                from_sql_indexes,
-                automatic_indices,
-                dbsp_state_roots,
-                dbsp_state_index_roots,
-                materialized_view_info,
-                resolve_attached_db,
-                dialect,
-            )
-        }));
-    }
-
-    // Scan complete: finalize. Take ownership of the accumulators.
-    let inner = state
-        .inner
-        .take()
-        .expect("ParseSchemaRowsState not initialized");
-    let has_mv_store = inner.rows.mv_store().is_some();
-    schema.populate_indices(
-        syms,
-        inner.from_sql_indexes,
-        inner.automatic_indices,
-        has_mv_store,
-    )?;
-    schema.populate_materialized_views(
-        inner.materialized_view_info,
-        inner.dbsp_state_roots,
-        inner.dbsp_state_index_roots,
-    )?;
-
-    Ok(IOResult::Done(()))
-}
-
 fn cmp_numeric_strings(num_str: &str, other: &str) -> bool {
-    fn parse(s: &str) -> Option<Either<i64, f64>> {
-        if let Ok(i) = s.parse::<i64>() {
+    // i128 rather than i64: an integer literal such as 9223372036854775808 does not
+    // fit in i64 but becomes the integer i64::MIN under unary minus, so it must not
+    // compare equal to the float 9.223372036854776e18.
+    fn parse(s: &str) -> Option<Either<i128, f64>> {
+        if let Ok(i) = s.parse::<i128>() {
             Some(Either::Left(i))
         } else if let Ok(f) = s.parse::<f64>() {
             Some(Either::Right(f))
@@ -353,113 +288,6 @@ pub fn check_ident_equivalency(ident1: &str, ident2: &str) -> bool {
     strip_quotes(ident1).eq_ignore_ascii_case(strip_quotes(ident2))
 }
 
-/// Returns true if `sql` parses as a `CREATE VIRTUAL TABLE` statement.
-///
-/// Like SQLite (whose `sqlite3InitCallback` feeds schema SQL to the real
-/// parser, so a row is a virtual table purely as a byproduct of the
-/// `create_vtab` grammar rule), classification is done by parsing rather than
-/// by substring or token matching, which would misclassify regular tables
-/// whose SQL merely contains the text (e.g. in a DEFAULT literal).
-pub fn sql_is_create_virtual_table(sql: &str) -> bool {
-    matches!(
-        Parser::new(sql.as_bytes()).next_cmd(),
-        Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateVirtualTable(_))))
-    )
-}
-
-pub fn module_name_from_sql(sql: &str) -> Result<&str> {
-    if let Some(start) = sql.find("USING") {
-        let start = start + 6;
-        // stop at the first space, semicolon, or parenthesis
-        let end = sql[start..]
-            .find(|c: char| c.is_whitespace() || c == ';' || c == '(')
-            .unwrap_or(sql.len() - start)
-            + start;
-        Ok(sql[start..end].trim())
-    } else {
-        Err(LimboError::InvalidArgument(
-            "Expected 'USING' in module name".to_string(),
-        ))
-    }
-}
-
-// CREATE VIRTUAL TABLE table_name USING module_name(arg1, arg2, ...);
-// CREATE VIRTUAL TABLE table_name USING module_name;
-pub fn module_args_from_sql(sql: &str) -> Result<Vec<turso_ext::Value>> {
-    if !sql.contains('(') {
-        return Ok(vec![]);
-    }
-    let start = sql.find('(').ok_or_else(|| {
-        LimboError::InvalidArgument("Expected '(' in module argument list".to_string())
-    })? + 1;
-    let end = sql.rfind(')').ok_or_else(|| {
-        LimboError::InvalidArgument("Expected ')' in module argument list".to_string())
-    })?;
-
-    let mut args = Vec::new();
-    let mut current_arg = String::new();
-    let mut chars = sql[start..end].chars().peekable();
-    let mut in_quotes = false;
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                if in_quotes {
-                    if chars.peek() == Some(&'\'') {
-                        // Escaped quote
-                        current_arg.push('\'');
-                        chars.next();
-                    } else {
-                        in_quotes = false;
-                        args.push(turso_ext::Value::from_text(current_arg.trim().to_string()));
-                        current_arg.clear();
-                        // Skip until comma or end
-                        while let Some(&nc) = chars.peek() {
-                            if nc == ',' {
-                                chars.next(); // Consume comma
-                                break;
-                            } else if nc.is_whitespace() {
-                                chars.next();
-                            } else {
-                                return Err(LimboError::InvalidArgument(
-                                    "Unexpected characters after quoted argument".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                } else {
-                    in_quotes = true;
-                }
-            }
-            ',' => {
-                if !in_quotes {
-                    if !current_arg.trim().is_empty() {
-                        args.push(turso_ext::Value::from_text(current_arg.trim().to_string()));
-                        current_arg.clear();
-                    }
-                } else {
-                    current_arg.push(c);
-                }
-            }
-            _ => {
-                current_arg.push(c);
-            }
-        }
-    }
-
-    if !current_arg.trim().is_empty() && !in_quotes {
-        args.push(turso_ext::Value::from_text(current_arg.trim().to_string()));
-    }
-
-    if in_quotes {
-        return Err(LimboError::InvalidArgument(
-            "Unterminated string literal in module arguments".to_string(),
-        ));
-    }
-
-    Ok(args)
-}
-
 pub fn check_literal_equivalency(lhs: &Literal, rhs: &Literal) -> bool {
     match (lhs, rhs) {
         (Literal::Numeric(n1), Literal::Numeric(n2)) => cmp_numeric_strings(n1, n2),
@@ -478,58 +306,6 @@ pub fn check_literal_equivalency(lhs: &Literal, rhs: &Literal) -> bool {
     }
 }
 
-/// bind AST identifiers to either Column or Rowid if possible
-pub fn simple_bind_expr(
-    joined_table: &JoinedTable,
-    result_columns: &[ast::ResultColumn],
-    expr: &mut ast::Expr,
-) -> Result<()> {
-    let internal_id = joined_table.internal_id;
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
-        #[allow(clippy::single_match)]
-        match expr {
-            Expr::Id(id) => {
-                for result_column in result_columns.iter() {
-                    if let ast::ResultColumn::Expr(result, Some(ast::As::As(alias))) = result_column
-                    {
-                        if alias.as_str().eq_ignore_ascii_case(id.as_str()) {
-                            *expr = *result.clone();
-                            return Ok(WalkControl::Continue);
-                        }
-                    }
-                }
-                let col_idx = joined_table.columns().iter().position(|c| {
-                    c.name
-                        .as_ref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(id.as_str()))
-                });
-                if let Some(col_idx) = col_idx {
-                    let col = joined_table.table.columns().get(col_idx).unwrap();
-                    *expr = ast::Expr::Column {
-                        database: None,
-                        table: internal_id,
-                        column: col_idx,
-                        is_rowid_alias: col.is_rowid_alias(),
-                    };
-                } else {
-                    // only if we haven't found a match, check for explicit rowid reference
-                    let is_btree_table = matches!(joined_table.table, Table::BTree(_));
-                    if is_btree_table {
-                        if let Some(rowid) =
-                            parse_row_id(&normalize_ident(id.as_str()), internal_id, || false)?
-                        {
-                            *expr = rowid;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(())
-}
-
 pub fn try_substitute_parameters(
     pattern: &Expr,
     parameters: &HashMap<i32, Expr>,
@@ -542,6 +318,7 @@ pub fn try_substitute_parameters(
             order_by,
             within_group,
             filter_over,
+            schema_expr,
         } => {
             let mut substituted = Vec::new();
             for arg in args {
@@ -554,18 +331,19 @@ pub fn try_substitute_parameters(
                 order_by: order_by.clone(),
                 within_group: within_group.clone(),
                 filter_over: filter_over.clone(),
+                schema_expr: *schema_expr,
             }))
         }
-        Expr::Variable(var) => {
+        Expr::Parameter(parameter) => {
             // Named parameters (:x) are not placeholders; positional ones —
             // bare ? and explicit ?N — are.
-            if !var.is_positional() {
+            if !parameter.is_positional() {
                 return None;
             }
-            let Ok(var) = i32::try_from(var.index.get()) else {
+            let Ok(index) = i32::try_from(parameter.index.get()) else {
                 return None;
             };
-            Some(Box::new(parameters.get(&var)?.clone()))
+            Some(Box::new(parameters.get(&index)?.clone()))
         }
         _ => Some(Box::new(pattern.clone())),
     }
@@ -582,6 +360,7 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
                 order_by: order1,
                 within_group: within1,
                 filter_over: filter1,
+                schema_expr: _,
             },
             Expr::FunctionCall {
                 name: name2,
@@ -590,6 +369,7 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
                 order_by: order2,
                 within_group: within2,
                 filter_over: filter2,
+                schema_expr: _,
             },
         ) => {
             if !name1.as_str().eq_ignore_ascii_case(name2.as_str()) {
@@ -616,16 +396,16 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
             }
             Some(captured)
         }
-        (Expr::Variable(var), expr) => {
+        (Expr::Parameter(parameter), expr) => {
             // Named parameters (:x) are not placeholders; positional ones —
             // bare ? and explicit ?N — are.
-            if !var.is_positional() {
+            if !parameter.is_positional() {
                 return None;
             }
-            let Ok(var) = i32::try_from(var.index.get()) else {
+            let Ok(index) = i32::try_from(parameter.index.get()) else {
                 return None;
             };
-            captured.insert(var, expr.clone());
+            captured.insert(index, expr.clone());
             Some(captured)
         }
         (
@@ -665,6 +445,8 @@ pub fn count_fts_column_args(expr: &Expr) -> usize {
     }
 }
 
+pub const FTS_FIELD_PARAMETER: i32 = i32::MAX;
+
 /// Match FTS function calls where column arguments can appear in any order.
 ///
 /// FTS functions like `fts_match(col1, col2, 'query')` should match
@@ -690,6 +472,7 @@ pub fn try_capture_parameters_column_agnostic(
             order_by: pattern_order,
             within_group: pattern_within,
             filter_over: pattern_filter,
+            schema_expr: _,
         },
         Expr::FunctionCall {
             name: query_name,
@@ -698,6 +481,7 @@ pub fn try_capture_parameters_column_agnostic(
             order_by: query_order,
             within_group: query_within,
             filter_over: query_filter,
+            schema_expr: _,
         },
     ) = (pattern, query)
     else {
@@ -711,8 +495,9 @@ pub fn try_capture_parameters_column_agnostic(
         return None;
     }
 
-    // Argument counts must match
-    if pattern_args.len() != query_args.len() {
+    let suffix_len = pattern_args.len().checked_sub(num_column_args)?;
+    let query_column_count = query_args.len().checked_sub(suffix_len)?;
+    if query_column_count == 0 || query_column_count > num_column_args {
         return None;
     }
     // Distinctness must match (we don't support it)
@@ -740,12 +525,10 @@ pub fn try_capture_parameters_column_agnostic(
 
     // Split args into column args (reorderable) and remaining args (positional)
     let pattern_col_args = &pattern_args[..num_column_args];
-    let query_col_args = &query_args[..num_column_args];
+    let query_col_args = &query_args[..query_column_count];
     let pattern_rest = &pattern_args[num_column_args..];
-    let query_rest = &query_args[num_column_args..];
+    let query_rest = &query_args[query_column_count..];
 
-    // For column arguments: check that the same set of columns is used (order-independent)
-    // We use a greedy matching approach: for each query column, find a matching pattern column
     let mut matched_pattern_indices = BitSet::default();
 
     for query_col in query_col_args {
@@ -764,15 +547,21 @@ pub fn try_capture_parameters_column_agnostic(
             return None;
         }
     }
-    // All pattern columns must be matched
-    if matched_pattern_indices.count() != pattern_col_args.len() {
-        return None;
-    }
     // Remaining args must match positionally (includes the query string parameter)
     for (pattern_arg, query_arg) in pattern_rest.iter().zip(query_rest.iter()) {
         let result = try_capture_parameters(pattern_arg, query_arg)?;
         captured.extend(result);
     }
+
+    let fields = (0..num_column_args)
+        .filter(|&i| matched_pattern_indices.get(i))
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    captured.insert(
+        FTS_FIELD_PARAMETER,
+        Expr::Literal(Literal::String(format!("'{fields}'"))),
+    );
 
     Some(captured)
 }
@@ -781,6 +570,35 @@ pub fn try_capture_parameters_column_agnostic(
 /// equivalent in the context of queries, even if their representations
 /// differ. e.g.: `SUM(x)` and `sum(x)`, `x + y` and `y + x`
 pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
+    exprs_match(expr1, expr2, true, None)
+}
+
+/// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
+pub fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> bool {
+    exprs_match(expr1, expr2, false, None)
+}
+
+/// Like [exprs_are_equivalent], with `schema_expr`, a stored schema
+/// expression bound to SELF_TABLE, bound to `table` as [bound_to_table] binds
+/// it. As SQLite's sqlite3ExprCompare with its iTab parameter, it does not
+/// copy `schema_expr`.
+pub fn schema_expr_is_equivalent(schema_expr: &Expr, table: TableInternalId, expr: &Expr) -> bool {
+    exprs_match(schema_expr, expr, true, Some(table))
+}
+
+/// When `self_table` is set, the columns of SELF_TABLE in `expr1` are columns
+/// of `self_table`, as in `bound_to_table(expr1, self_table)`.
+fn exprs_match(
+    expr1: &Expr,
+    expr2: &Expr,
+    operands_can_swap: bool,
+    self_table: Option<TableInternalId>,
+) -> bool {
+    let options_match = |e1: &Option<Box<Expr>>, e2: &Option<Box<Expr>>| match (e1, e2) {
+        (Some(e1), Some(e2)) => exprs_match(e1, e2, operands_can_swap, self_table),
+        (None, None) => true,
+        _ => false,
+    };
     match (expr1, expr2) {
         (
             Expr::Between {
@@ -797,16 +615,24 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
             },
         ) => {
             not1 == not2
-                && exprs_are_equivalent(lhs1, lhs2)
-                && exprs_are_equivalent(start1, start2)
-                && exprs_are_equivalent(end1, end2)
+                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
+                && exprs_match(start1, start2, operands_can_swap, self_table)
+                && exprs_match(end1, end2, operands_can_swap, self_table)
         }
         (Expr::Binary(lhs1, op1, rhs1), Expr::Binary(lhs2, op2, rhs2)) => {
             op1 == op2
-                && ((exprs_are_equivalent(lhs1, lhs2) && exprs_are_equivalent(rhs1, rhs2))
-                    || (op1.is_commutative()
-                        && exprs_are_equivalent(lhs1, rhs2)
-                        && exprs_are_equivalent(rhs1, lhs2)))
+                && ((exprs_match(lhs1, lhs2, operands_can_swap, self_table)
+                    && exprs_match(rhs1, rhs2, operands_can_swap, self_table))
+                    || (operands_can_swap
+                        && op1.is_commutative()
+                        // `=` and `<>` compare with the collation of the left
+                        // operand first, so a swap can change the result when
+                        // both operands can have a collation.
+                        && !(matches!(op1, ast::Operator::Equals | ast::Operator::NotEquals)
+                            && can_have_collation(lhs1)
+                            && can_have_collation(rhs1))
+                        && exprs_match(lhs1, rhs2, operands_can_swap, self_table)
+                        && exprs_match(rhs1, lhs2, operands_can_swap, self_table)))
         }
         (
             Expr::Case {
@@ -820,12 +646,13 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 else_expr: else2,
             },
         ) => {
-            base1 == base2
+            options_match(base1, base2)
                 && pairs1.len() == pairs2.len()
                 && pairs1.iter().zip(pairs2).all(|((w1, t1), (w2, t2))| {
-                    exprs_are_equivalent(w1, w2) && exprs_are_equivalent(t1, t2)
+                    exprs_match(w1, w2, operands_can_swap, self_table)
+                        && exprs_match(t1, t2, operands_can_swap, self_table)
                 })
-                && else1 == else2
+                && options_match(else1, else2)
         }
         (
             Expr::Cast {
@@ -837,7 +664,7 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 type_name: type2,
             },
         ) => {
-            exprs_are_equivalent(expr1, expr2)
+            exprs_match(expr1, expr2, operands_can_swap, self_table)
                 && match (type1, type2) {
                     (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
                     _ => false,
@@ -845,7 +672,7 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
         }
         (Expr::Collate(expr1, collation1), Expr::Collate(expr2, collation2)) => {
             // TODO: check correctness of comparing colation as strings
-            exprs_are_equivalent(expr1, expr2)
+            exprs_match(expr1, expr2, operands_can_swap, self_table)
                 && collation1
                     .as_str()
                     .eq_ignore_ascii_case(collation2.as_str())
@@ -858,6 +685,7 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 order_by: order1,
                 within_group: within1,
                 filter_over: filter1,
+                schema_expr: _,
             },
             Expr::FunctionCall {
                 name: name2,
@@ -866,50 +694,72 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 order_by: order2,
                 within_group: within2,
                 filter_over: filter2,
+                schema_expr: _,
             },
         ) => {
+            let sorted_columns_match =
+                |columns1: &[ast::SortedColumn], columns2: &[ast::SortedColumn]| {
+                    columns1.len() == columns2.len()
+                        && columns1.iter().zip(columns2).all(|(c1, c2)| {
+                            c1.order == c2.order
+                                && c1.nulls == c2.nulls
+                                && exprs_match(&c1.expr, &c2.expr, operands_can_swap, self_table)
+                        })
+                };
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
                 && distinct1 == distinct2
-                && args1 == args2
-                && order1 == order2
-                && within1 == within2
-                && filter1 == filter2
+                && args1.len() == args2.len()
+                && args1
+                    .iter()
+                    .zip(args2)
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap, self_table))
+                && sorted_columns_match(order1, order2)
+                && sorted_columns_match(within1, within2)
+                && options_match(&filter1.filter_clause, &filter2.filter_clause)
+                && filter1.over_clause == filter2.over_clause
         }
         (
             Expr::FunctionCallStar {
                 name: name1,
                 filter_over: filter1,
+                schema_expr: _,
             },
             Expr::FunctionCallStar {
                 name: name2,
                 filter_over: filter2,
+                schema_expr: _,
             },
         ) => {
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
-                && match (&filter1.filter_clause, &filter2.filter_clause) {
-                    (Some(expr1), Some(expr2)) => exprs_are_equivalent(expr1, expr2),
-                    (None, None) => true,
-                    _ => false,
-                }
+                && options_match(&filter1.filter_clause, &filter2.filter_clause)
                 && filter1.over_clause == filter2.over_clause
         }
-        (Expr::NotNull(expr1), Expr::NotNull(expr2)) => exprs_are_equivalent(expr1, expr2),
-        (Expr::IsNull(expr1), Expr::IsNull(expr2)) => exprs_are_equivalent(expr1, expr2),
+        (Expr::NotNull(expr1), Expr::NotNull(expr2)) => {
+            exprs_match(expr1, expr2, operands_can_swap, self_table)
+        }
+        (Expr::IsNull(expr1), Expr::IsNull(expr2)) => {
+            exprs_match(expr1, expr2, operands_can_swap, self_table)
+        }
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
-            op1 == op2 && exprs_are_equivalent(expr1, expr2)
+            op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table)
         }
-        (Expr::Variable(val), Expr::Variable(val2)) => val == val2,
+        (Expr::Parameter(val), Expr::Parameter(val2)) => val == val2,
         (Expr::Parenthesized(exprs1), Expr::Parenthesized(exprs2)) => {
             exprs1.len() == exprs2.len()
                 && exprs1
                     .iter()
                     .zip(exprs2)
-                    .all(|(e1, e2)| exprs_are_equivalent(e1, e2))
+                    .all(|(e1, e2)| exprs_match(e1, e2, operands_can_swap, self_table))
         }
-        (Expr::Parenthesized(exprs1), exprs2) | (exprs2, Expr::Parenthesized(exprs1)) => {
-            exprs1.len() == 1 && exprs_are_equivalent(&exprs1[0], exprs2)
+        // Two arms, not one, because `self_table` applies only to the first
+        // expression.
+        (Expr::Parenthesized(exprs1), expr2) => {
+            exprs1.len() == 1 && exprs_match(&exprs1[0], expr2, operands_can_swap, self_table)
+        }
+        (expr1, Expr::Parenthesized(exprs2)) => {
+            exprs2.len() == 1 && exprs_match(expr1, &exprs2[0], operands_can_swap, self_table)
         }
         (Expr::Qualified(tn1, cn1), Expr::Qualified(tn2, cn2)) => {
             check_ident_equivalency(tn1.as_str(), tn2.as_str())
@@ -933,12 +783,12 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
             },
         ) => {
             *not1 == *not2
-                && exprs_are_equivalent(lhs1, lhs2)
+                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
                 && rhs1.len() == rhs2.len()
                 && rhs1
                     .iter()
                     .zip(rhs2.iter())
-                    .all(|(a, b)| exprs_are_equivalent(a, b))
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap, self_table))
         }
         (
             Expr::Column {
@@ -953,9 +803,113 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 table: tbl_2,
                 column: col_2,
             },
-        ) => tbl_1 == tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2,
-        // fall back to naive equality check
-        _ => expr1 == expr2,
+        ) => table_of(*tbl_1, self_table) == *tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2,
+        // Planning gives the registers of a subquery to the copies of its
+        // expression that it walks. A copy that it does not walk, such as the
+        // call in an AggregateOfEnclosingQuery, is still the same subquery.
+        (
+            Expr::SubqueryResult {
+                subquery_id: id1,
+                lhs: lhs1,
+                not_in: not_in1,
+                ..
+            },
+            Expr::SubqueryResult {
+                subquery_id: id2,
+                lhs: lhs2,
+                not_in: not_in2,
+                ..
+            },
+        ) => {
+            id1 == id2
+                && not_in1 == not_in2
+                && match (lhs1, lhs2) {
+                    (Some(lhs1), Some(lhs2)) => {
+                        exprs_match(lhs1, lhs2, operands_can_swap, self_table)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        (
+            Expr::Like {
+                lhs: lhs1,
+                not: not1,
+                op: op1,
+                rhs: rhs1,
+                escape: escape1,
+            },
+            Expr::Like {
+                lhs: lhs2,
+                not: not2,
+                op: op2,
+                rhs: rhs2,
+                escape: escape2,
+            },
+        ) => {
+            not1 == not2
+                && op1 == op2
+                && exprs_match(lhs1, lhs2, operands_can_swap, self_table)
+                && exprs_match(rhs1, rhs2, operands_can_swap, self_table)
+                && options_match(escape1, escape2)
+        }
+        (
+            Expr::RowId {
+                database: db1,
+                table: tbl_1,
+            },
+            Expr::RowId {
+                database: db2,
+                table: tbl_2,
+            },
+        ) => table_of(*tbl_1, self_table) == *tbl_2 && db1 == db2,
+        (
+            Expr::FieldAccess {
+                base: base1,
+                field: field1,
+                resolved: resolved1,
+            },
+            Expr::FieldAccess {
+                base: base2,
+                field: field2,
+                resolved: resolved2,
+            },
+        ) => {
+            field1 == field2
+                && resolved1 == resolved2
+                && exprs_match(base1, base2, operands_can_swap, self_table)
+        }
+        (Expr::Raise(type1, message1), Expr::Raise(type2, message2)) => {
+            type1 == type2 && options_match(message1, message2)
+        }
+        // The other kinds of the first expression hold no column, or only the
+        // binder and the planner of a statement make them. The parser makes
+        // function calls of Array and Subscript.
+        _ => {
+            crate::turso_assert!(
+                self_table.is_none()
+                    || !matches!(
+                        expr1,
+                        Expr::Exists(_)
+                            | Expr::InSelect { .. }
+                            | Expr::InTable { .. }
+                            | Expr::Subquery(_)
+                            | Expr::MergedColumn(_)
+                            | Expr::AggregateOfEnclosingQuery { .. }
+                    ),
+                "a schema expression has no subquery and no node of a statement"
+            );
+            expr1 == expr2
+        }
+    }
+}
+
+/// The table that a column of `table` in the first expression of
+/// [exprs_match] belongs to.
+fn table_of(table: TableInternalId, self_table: Option<TableInternalId>) -> TableInternalId {
+    match self_table {
+        Some(self_table) if table.is_self_table() => self_table,
+        _ => table,
     }
 }
 
@@ -1005,19 +959,18 @@ pub(crate) fn type_from_name(type_name: &str) -> (Type, bool) {
     (Type::Numeric, false)
 }
 
-pub fn columns_from_create_table_body(
-    body: &turso_parser::ast::CreateTableBody,
-) -> crate::Result<Vec<Column>> {
-    let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
-        return Err(crate::LimboError::ParseError(
-            "CREATE TABLE body must contain columns and constraints".to_string(),
-        ));
-    };
-
-    columns
-        .iter()
-        .map(|column| Column::from_definition(column, FromDefinitionFlags::empty()))
-        .collect::<crate::Result<Vec<Column>>>()
+/// Older Turso versions kept the quotes of `"INTEGER"`, `'INTEGER'` and
+/// `` `INTEGER` `` when deciding whether an INTEGER PRIMARY KEY column is a
+/// rowid alias, and only removed the brackets of `[INTEGER]`. Existing
+/// databases depend on that, because a column that is not a rowid alias is
+/// stored in the record and has an automatic index.
+///
+/// An array type such as `INTEGER[]` is never a rowid alias, even though its
+/// element type name is `INTEGER`.
+pub(crate) fn is_rowid_alias_type(written_type: &ast::Type) -> bool {
+    !written_type.is_array()
+        && (written_type.name.eq_ignore_ascii_case("INTEGER")
+            || written_type.name.eq_ignore_ascii_case("[INTEGER]"))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1111,6 +1064,14 @@ fn normalize_windows_path(path: &str) -> String {
     normalized
 }
 
+/// Returns the path of the database file that the URI `uri` names.
+/// `Connection::from_uri` reads `uri` in the same way, but this function does
+/// not open the file. Thus a caller can examine the file before `from_uri`
+/// creates it or changes it.
+pub fn database_path_from_uri(uri: &str) -> Result<String> {
+    Ok(OpenOptions::parse(uri)?.path)
+}
+
 impl<'a> OpenOptions<'a> {
     /// Parses a SQLite URI, handling Windows and Unix paths separately.
     pub fn parse(uri: &'a str) -> Result<OpenOptions<'a>> {
@@ -1135,7 +1096,10 @@ impl<'a> OpenOptions<'a> {
 
         // handle authority + path separately
         if let Some(after_slashes) = without_query.strip_prefix("//") {
-            let (authority, path) = after_slashes.split_once('/').unwrap_or((after_slashes, ""));
+            let (authority, path) = match after_slashes.split_once('/') {
+                Some((authority, path)) => (authority, Some(path)),
+                None => (after_slashes, None),
+            };
 
             // sqlite allows only `localhost` or empty authority.
             if !(authority.is_empty() || authority == "localhost") {
@@ -1149,19 +1113,35 @@ impl<'a> OpenOptions<'a> {
                 Some(authority)
             };
 
-            if is_windows_path(path) {
-                opts.path = normalize_windows_path(&decode_percent(path));
-            } else if !path.is_empty() {
-                opts.path = format!("/{}", decode_percent(path));
-            } else {
-                opts.path = String::new();
-            }
+            opts.path = match path {
+                Some(path) if is_windows_path(path) => {
+                    normalize_windows_path(&decode_percent(path))
+                }
+                Some(path) => format!("/{}", decode_percent(path)),
+                None => String::new(),
+            };
         } else {
             // no authority, must be a normal absolute or relative path.
             opts.path = decode_percent(without_query);
         }
 
         Ok(opts)
+    }
+
+    pub fn encryption_opts(&self) -> Result<Option<EncryptionOpts>> {
+        match (&self.cipher, &self.hexkey) {
+            (Some(cipher), Some(hexkey)) => Ok(Some(EncryptionOpts {
+                cipher: cipher.clone(),
+                hexkey: hexkey.clone(),
+            })),
+            (Some(_), None) => Err(LimboError::InvalidArgument(
+                "hexkey is required when cipher is provided".to_string(),
+            )),
+            (None, Some(_)) => Err(LimboError::InvalidArgument(
+                "cipher is required when hexkey is provided".to_string(),
+            )),
+            (None, None) => Ok(None),
+        }
     }
 
     pub fn get_flags(&self) -> Result<OpenFlags> {
@@ -1305,6 +1285,14 @@ pub fn checked_cast_text_to_numeric(text: &str, lossless: bool) -> std::result::
         return Err(());
     }
 
+    // `str_to_f64` rounds the same way as sqlite3AtoF. `str::parse::<f64>` rounds
+    // correctly, which gives a different double for some inputs.
+    let parse_real = || {
+        f64::from(
+            crate::numeric::str_to_f64(text)
+                .expect("parse_numeric_str returns text with at least one digit"),
+        )
+    };
     match kind {
         ValueType::Integer => match text.parse::<i64>() {
             Ok(i) => Ok(Value::from_i64(i)),
@@ -1314,19 +1302,13 @@ pub fn checked_cast_text_to_numeric(text: &str, lossless: bool) -> std::result::
                     std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
                 ) {
                     // if overflow, we return the representation as a real.
-                    // we have to match sqlite exactly here, so we match sqlite3AtoF
-                    let value = text.parse::<f64>().unwrap_or_default();
-                    let factor = 10f64.powi(15 - value.abs().log10().ceil() as i32);
-                    Ok(Value::from_f64((value * factor).round() / factor))
+                    Ok(Value::from_f64(parse_real()))
                 } else {
                     Err(())
                 }
             }
         },
-        ValueType::Float => {
-            let value = text.parse::<f64>().unwrap_or(0.0);
-            Ok(real_to_numeric_value(value))
-        }
+        ValueType::Float => Ok(real_to_numeric_value(parse_real())),
         _ => unreachable!(),
     }
 }
@@ -1365,12 +1347,16 @@ fn parse_numeric_str(text: &str) -> Result<(ValueType, &str), ()> {
     let mut end = 0;
     let mut has_decimal = false;
     let mut has_exponent = false;
+    let mut has_mantissa_digit = false;
     if bytes[0] == b'-' || bytes[0] == b'+' {
         end = 1;
     }
     while end < bytes.len() {
         match bytes[end] {
-            b'0'..=b'9' => end += 1,
+            b'0'..=b'9' => {
+                has_mantissa_digit |= !has_exponent;
+                end += 1;
+            }
             b'.' if !has_decimal && !has_exponent => {
                 has_decimal = true;
                 end += 1;
@@ -1386,16 +1372,20 @@ fn parse_numeric_str(text: &str) -> Result<(ValueType, &str), ()> {
             _ => break,
         }
     }
-    if end == 0 || (end == 1 && (bytes[0] == b'-' || bytes[0] == b'+')) {
+    // like sqlite3AtoF, a number needs at least one digit before any exponent:
+    // ".", "-." and "+e5" are not numeric
+    if !has_mantissa_digit {
         return Err(());
     }
-    // edge case: if it ends with exponent, strip and cast valid digits as float
+    // like sqlite3AtoF, an exponent with no digits ("12e", "12e+") is not part of
+    // the number, so it does not make the text a real either
     let last = bytes[end - 1];
     if last.eq_ignore_ascii_case(&b'e') {
-        return Ok((ValueType::Float, &text[0..end - 1]));
-    // edge case: ends with extponent / sign
+        end -= 1;
+        has_exponent = false;
     } else if has_exponent && (last == b'-' || last == b'+') {
-        return Ok((ValueType::Float, &text[0..end - 2]));
+        end -= 2;
+        has_exponent = false;
     }
     Ok((
         if !has_decimal && !has_exponent {
@@ -1440,6 +1430,9 @@ pub fn cast_real_to_integer(float: f64) -> std::result::Result<i64, ()> {
 
 // we don't need to verify the numeric literal here, as it is already verified by the parser
 pub fn parse_numeric_literal(text: &str) -> Result<Value> {
+    if let Some(value) = parse_short_decimal_integer(text) {
+        return Ok(Value::from_i64(value));
+    }
     // a single extra underscore ("_") character can exist between any two digits
     let text = if text.contains('_') {
         std::borrow::Cow::Owned(text.replace('_', ""))
@@ -1472,6 +1465,24 @@ pub fn parse_numeric_literal(text: &str) -> Result<Value> {
         unreachable!();
     };
     Ok(Value::Numeric(crate::numeric::Numeric::Float(float)))
+}
+
+/// The value of `text` if it has only ASCII digits, at most 18 of them. Such
+/// a number always fits in an `i64`.
+fn parse_short_decimal_integer(text: &str) -> Option<i64> {
+    let digits = text.as_bytes();
+    if digits.is_empty() || digits.len() > 18 {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value * 10 + i64::from(digit);
+    }
+    Some(value)
 }
 
 pub fn parse_signed_number(expr: &Expr) -> Result<Value> {
@@ -1527,65 +1538,450 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
     ))
 }
 
-/// Extract column name from an expression (e.g., for SELECT clauses)
-pub fn extract_column_name_from_expr(expr: impl AsRef<ast::Expr>) -> Option<String> {
-    match expr.as_ref() {
-        ast::Expr::Id(name) => Some(name.as_str().to_string()),
-        ast::Expr::DoublyQualified(_, _, name) | ast::Expr::Qualified(_, name) => {
-            Some(normalize_ident(name.as_str()))
+/// Extract column name from an expression (e.g., for SELECT clauses).
+/// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
+/// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
+pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+    let name = crate::translate::expr::column_reference_name(expr)?;
+    match crate::translate::expr::skip_parens_and_collate(expr) {
+        ast::Expr::Id(_) => Some(name.as_str().to_string()),
+        _ => Some(normalize_ident(name.as_str())),
+    }
+}
+
+/// What a walk over a statement, a SELECT or a trigger reports. A closure
+/// over `&ast::Expr` is a visitor that only looks at expressions.
+pub trait AstVisitor {
+    /// Every expression, including the ones inside subqueries. `SkipChildren`
+    /// leaves out its sub-expressions and the subqueries in them.
+    fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl>;
+
+    /// Every table a FROM clause names.
+    fn table(&mut self, _name: &ast::QualifiedName) -> Result<()> {
+        Ok(())
+    }
+
+    /// Every table-valued function a FROM clause calls.
+    fn table_function(&mut self, _name: &ast::QualifiedName) -> Result<()> {
+        Ok(())
+    }
+
+    /// Before the CTEs and the body of a SELECT that has a WITH clause.
+    fn enter_with(&mut self, _with: &ast::With) {}
+
+    /// After the SELECT whose WITH clause `enter_with` reported.
+    fn leave_with(&mut self) {}
+
+    /// Visit in SQLite's name resolution order: each query level's FROM
+    /// clause before its SELECT list, and the left operand of `IN (SELECT ...)`
+    /// before the subquery. Off by default: the walk visits in source order so
+    /// that it also drives `?` / `:name` parameter numbering.
+    fn resolve_from_before_columns(&self) -> bool {
+        false
+    }
+
+    /// Descend into a named WINDOW clause's frame bounds. On by default.
+    fn enter_window_frame_bounds(&self) -> bool {
+        true
+    }
+
+    /// Report a trigger's own table and the target table of each of its
+    /// INSERT, UPDATE and DELETE commands through `table()`. Off by default.
+    fn report_target_tables(&self) -> bool {
+        false
+    }
+
+    /// A trigger's own table, when `report_target_tables` is on. By default it
+    /// goes to `table()` by its bare name. `trigger.target_database_id` holds
+    /// the database an `ON db.t` qualifier resolved to, for a visitor that
+    /// needs to look the table up there.
+    fn trigger_table(&mut self, trigger: &Trigger) -> Result<()> {
+        self.table(&ast::QualifiedName::single(ast::Name::exact(
+            trigger.table_name.clone(),
+        )))
+    }
+}
+
+impl<F> AstVisitor for F
+where
+    F: FnMut(&ast::Expr) -> Result<WalkControl>,
+{
+    fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
+        self(expr)
+    }
+}
+
+/// The schema object an expression stored in the schema belongs to.
+#[derive(Clone, Copy)]
+pub enum SchemaExprOwner<'a> {
+    ColumnDefault {
+        table: &'a Table,
+        column: &'a Column,
+    },
+    GeneratedColumn {
+        table: &'a Table,
+        column: &'a Column,
+    },
+    CheckConstraint {
+        table: &'a Table,
+        constraint: &'a CheckConstraint,
+    },
+    Policy {
+        table: &'a Table,
+        policy: &'a RowPolicy,
+    },
+    Index(&'a Index),
+    View(&'a str),
+    MaterializedView(&'a str),
+    Trigger(&'a Trigger),
+}
+
+impl std::fmt::Display for SchemaExprOwner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let column_name = |column: &Column| column.name.as_deref().unwrap_or("?").to_string();
+        match self {
+            Self::ColumnDefault { table, column } => write!(
+                f,
+                "the default of column {} in table {}",
+                column_name(column),
+                table.legacy_name()
+            ),
+            Self::GeneratedColumn { table, column } => write!(
+                f,
+                "generated column {} in table {}",
+                column_name(column),
+                table.legacy_name()
+            ),
+            Self::CheckConstraint { table, .. } => {
+                write!(f, "a CHECK constraint in table {}", table.legacy_name())
+            }
+            Self::Policy { table, policy } => {
+                write!(f, "policy {} on table {}", policy.name, table.legacy_name())
+            }
+            Self::Index(index) => write!(f, "index {}", index.name.as_str()),
+            Self::View(name) => write!(f, "view {name}"),
+            Self::MaterializedView(name) => write!(f, "materialized view {name}"),
+            Self::Trigger(trigger) => write!(f, "trigger {}", trigger.name),
         }
-        _ => None,
     }
 }
 
-/// Information about a table referenced in a view
-#[derive(Debug, Clone)]
-pub struct ViewTable {
-    /// Unqualified table name, normalized.
-    pub name: String,
-    /// Database qualifier if present, normalized.
-    pub db_name: Option<String>,
-    /// Optional alias (e.g., "c" in "FROM customers c")
-    pub alias: Option<String>,
-}
-
-/// Information about a column in the view's output
-#[derive(Debug, Clone)]
-pub struct ViewColumn {
-    /// Index into ViewColumnSchema.tables indicating which table this column comes from
-    /// For computed columns or constants, this will be usize::MAX
-    pub table_index: usize,
-    /// The actual column definition
-    pub column: Column,
-}
-
-/// Schema information for a view, tracking which columns come from which tables
-#[derive(Debug, Clone)]
-pub struct ViewColumnSchema {
-    /// All tables referenced by the view (in order of appearance)
-    pub tables: Vec<ViewTable>,
-    /// The view's output columns with their table associations
-    pub columns: Vec<ViewColumn>,
-}
-
-impl ViewColumnSchema {
-    /// Get all columns as a flat vector (without table association info)
-    pub fn flat_columns(&self) -> crate::alloc::Vec<Column> {
-        self.columns
-            .iter()
-            .map(|vc| vc.column.clone())
-            .try_collect()
-            .expect(crate::alloc::ALLOC_ERR_MSG)
+/// Call `func` on every expression the schema stores, with the object it
+/// belongs to and that object's namespace: column defaults, generated
+/// columns, CHECK constraints, the row security policies that `dialect`
+/// stores, index keys and WHERE clauses, view and materialized view bodies,
+/// and trigger WHEN clauses and bodies, subqueries included.
+pub fn walk_schema_expressions<F>(
+    schema: &Schema,
+    dialect: &dyn Dialect,
+    func: &mut F,
+) -> Result<()>
+where
+    F: FnMut(NamespaceId, SchemaExprOwner<'_>, &ast::Expr) -> Result<WalkControl>,
+{
+    for namespace in schema.namespace_ids() {
+        for table in schema.tables(namespace) {
+            let table: &Table = table;
+            for column in table.columns() {
+                if let Some(default) = &column.default {
+                    walk_expr_with_subqueries(default, &mut |expr| {
+                        func(
+                            namespace,
+                            SchemaExprOwner::ColumnDefault { table, column },
+                            expr,
+                        )
+                    })?;
+                }
+                if let Some(expr) = column.generated_expr() {
+                    walk_expr_with_subqueries(expr, &mut |expr| {
+                        func(
+                            namespace,
+                            SchemaExprOwner::GeneratedColumn { table, column },
+                            expr,
+                        )
+                    })?;
+                }
+            }
+            if let Table::BTree(btree) = table {
+                for constraint in &btree.check_constraints {
+                    walk_expr_with_subqueries(&constraint.expr, &mut |expr| {
+                        func(
+                            namespace,
+                            SchemaExprOwner::CheckConstraint { table, constraint },
+                            expr,
+                        )
+                    })?;
+                }
+            }
+            for policy in dialect.row_security_policies(schema, namespace, &table.legacy_name()) {
+                for policy_expr in [&policy.using_expr, &policy.check_expr]
+                    .into_iter()
+                    .flatten()
+                {
+                    walk_expr_with_subqueries(policy_expr, &mut |expr| {
+                        func(namespace, SchemaExprOwner::Policy { table, policy }, expr)
+                    })?;
+                }
+            }
+            if let Some(view) = schema.get_materialized_view(namespace, table.name()) {
+                let name = table.legacy_name();
+                walk_select_expressions(&view.lock().select_stmt, &mut |expr| {
+                    func(namespace, SchemaExprOwner::MaterializedView(&name), expr)
+                })?;
+            }
+        }
+        for index in schema.indexes(namespace) {
+            let index_exprs = index
+                .columns
+                .iter()
+                .filter_map(|column| column.expr.as_deref())
+                .chain(index.where_clause.as_deref());
+            for expr in index_exprs {
+                walk_expr_with_subqueries(expr, &mut |expr| {
+                    func(namespace, SchemaExprOwner::Index(index), expr)
+                })?;
+            }
+        }
+        for (name, view) in schema.views(namespace) {
+            walk_select_expressions(&view.select_stmt, &mut |expr| {
+                func(namespace, SchemaExprOwner::View(name), expr)
+            })?;
+        }
+        for trigger in schema.triggers(namespace) {
+            visit_trigger(trigger, &mut |expr: &ast::Expr| {
+                func(namespace, SchemaExprOwner::Trigger(trigger), expr)
+            })?;
+        }
     }
+    Ok(())
+}
 
-    /// Get columns that belong to a specific table
-    pub fn table_columns(&self, table_index: usize) -> Vec<Column> {
-        self.columns
-            .iter()
-            .filter(|vc| vc.table_index == table_index)
-            .map(|vc| vc.column.clone())
-            .collect()
+/// Walk all expressions in a statement, including subqueries.
+pub fn walk_stmt_expressions<F>(stmt: &ast::Stmt, func: &mut F) -> Result<()>
+where
+    F: FnMut(&ast::Expr) -> Result<WalkControl>,
+{
+    visit_stmt(stmt, func)
+}
+
+/// Walk a statement: the tables it reads and all of its expressions,
+/// including subqueries.
+pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
+    match stmt {
+        ast::Stmt::Select(select) => visit_select(select, visitor)?,
+        ast::Stmt::Insert {
+            with,
+            body,
+            returning,
+            ..
+        } => {
+            visit_with(with.as_ref(), visitor)?;
+            if let ast::InsertBody::Select(select, upsert) = body {
+                visit_select(select, visitor)?;
+                visit_upsert(upsert.as_deref(), visitor)?;
+            }
+            visit_result_columns(returning, visitor)?;
+        }
+        ast::Stmt::Update(update) => {
+            visit_with(update.with.as_ref(), visitor)?;
+            for set in &update.sets {
+                visit_expr_with_subqueries(&set.expr, visitor)?;
+            }
+            if let Some(from_clause) = &update.from {
+                visit_from_clause(from_clause, visitor)?;
+            }
+            if let Some(where_clause) = &update.where_clause {
+                visit_expr_with_subqueries(where_clause, visitor)?;
+            }
+            visit_result_columns(&update.returning, visitor)?;
+        }
+        ast::Stmt::Delete {
+            with,
+            where_clause,
+            returning,
+            ..
+        } => {
+            visit_with(with.as_ref(), visitor)?;
+            if let Some(where_clause) = where_clause {
+                visit_expr_with_subqueries(where_clause, visitor)?;
+            }
+            visit_result_columns(returning, visitor)?;
+        }
+        ast::Stmt::Attach { expr, db_name, key } => {
+            visit_expr_with_subqueries(expr, visitor)?;
+            visit_expr_with_subqueries(db_name, visitor)?;
+            if let Some(key) = key {
+                visit_expr_with_subqueries(key, visitor)?;
+            }
+        }
+        ast::Stmt::Detach { name } => visit_expr_with_subqueries(name, visitor)?,
+        ast::Stmt::Vacuum { into, .. } => {
+            if let Some(into) = into {
+                visit_expr_with_subqueries(into, visitor)?;
+            }
+        }
+        ast::Stmt::Pragma { body, .. } => {
+            if let Some(ast::PragmaBody::Equals(value) | ast::PragmaBody::Call(value)) = body {
+                visit_expr_with_subqueries(value, visitor)?;
+            }
+        }
+        ast::Stmt::CreateTable {
+            body: ast::CreateTableBody::AsSelect(select),
+            ..
+        } => visit_select(select, visitor)?,
+        ast::Stmt::AlterTable(_)
+        | ast::Stmt::AlterType { .. }
+        | ast::Stmt::Analyze { .. }
+        | ast::Stmt::Begin { .. }
+        | ast::Stmt::Commit { .. }
+        | ast::Stmt::CreateIndex { .. }
+        | ast::Stmt::CreateTable { .. }
+        | ast::Stmt::CreateTrigger { .. }
+        | ast::Stmt::CreateView { .. }
+        | ast::Stmt::CreateMaterializedView { .. }
+        | ast::Stmt::CreateVirtualTable(_)
+        | ast::Stmt::CreateType { .. }
+        | ast::Stmt::CreateDomain { .. }
+        | ast::Stmt::DropIndex { .. }
+        | ast::Stmt::DropTable { .. }
+        | ast::Stmt::DropTrigger { .. }
+        | ast::Stmt::DropView { .. }
+        | ast::Stmt::DropType { .. }
+        | ast::Stmt::DropDomain { .. }
+        | ast::Stmt::Reindex { .. }
+        | ast::Stmt::Release { .. }
+        | ast::Stmt::Rollback { .. }
+        | ast::Stmt::Savepoint { .. }
+        | ast::Stmt::Optimize { .. }
+        | ast::Stmt::CreateSequence { .. }
+        | ast::Stmt::DropSequence { .. }
+        | ast::Stmt::AlterSequenceOwnedBy { .. }
+        | ast::Stmt::CreateSchema { .. }
+        | ast::Stmt::CreateRole { .. }
+        | ast::Stmt::DropRole { .. }
+        | ast::Stmt::Grant(_)
+        | ast::Stmt::CreatePolicy(_)
+        | ast::Stmt::DropPolicy { .. }
+        | ast::Stmt::DropSchema { .. } => {}
     }
+    Ok(())
+}
+
+/// Walk a trigger: its WHEN clause and its commands, and its own table first
+/// when the visitor asks for target tables.
+pub fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -> Result<()> {
+    if visitor.report_target_tables() {
+        visitor.trigger_table(trigger)?;
+    }
+    if let Some(when_clause) = &trigger.when_clause {
+        visit_expr_with_subqueries(when_clause, visitor)?;
+    }
+    for command in &trigger.commands {
+        visit_trigger_cmd(command, visitor)?;
+    }
+    Ok(())
+}
+
+fn visit_trigger_cmd<V: AstVisitor>(cmd: &ast::TriggerCmd, visitor: &mut V) -> Result<()> {
+    match cmd {
+        ast::TriggerCmd::Update {
+            tbl_name,
+            sets,
+            from,
+            where_clause,
+            ..
+        } => {
+            if visitor.report_target_tables() {
+                visitor.table(&ast::QualifiedName::single(tbl_name.clone()))?;
+            }
+            // Name resolution sees the FROM clause before the SET expressions.
+            if visitor.resolve_from_before_columns() {
+                if let Some(from_clause) = from {
+                    visit_from_clause(from_clause, visitor)?;
+                }
+            }
+            for set in sets {
+                visit_expr_with_subqueries(&set.expr, visitor)?;
+            }
+            if !visitor.resolve_from_before_columns() {
+                if let Some(from_clause) = from {
+                    visit_from_clause(from_clause, visitor)?;
+                }
+            }
+            if let Some(where_clause) = where_clause {
+                visit_expr_with_subqueries(where_clause, visitor)?;
+            }
+        }
+        ast::TriggerCmd::Insert {
+            tbl_name,
+            select,
+            upsert,
+            returning,
+            ..
+        } => {
+            if visitor.report_target_tables() {
+                visitor.table(&ast::QualifiedName::single(tbl_name.clone()))?;
+            }
+            visit_select(select, visitor)?;
+            visit_upsert(upsert.as_deref(), visitor)?;
+            visit_result_columns(returning, visitor)?;
+        }
+        ast::TriggerCmd::Delete {
+            tbl_name,
+            where_clause,
+        } => {
+            if visitor.report_target_tables() {
+                visitor.table(&ast::QualifiedName::single(tbl_name.clone()))?;
+            }
+            if let Some(where_clause) = where_clause {
+                visit_expr_with_subqueries(where_clause, visitor)?;
+            }
+        }
+        ast::TriggerCmd::Select(select) => visit_select(select, visitor)?,
+    }
+    Ok(())
+}
+
+fn visit_upsert<V: AstVisitor>(mut upsert: Option<&ast::Upsert>, visitor: &mut V) -> Result<()> {
+    while let Some(clause) = upsert {
+        if let Some(index) = &clause.index {
+            for target in &index.targets {
+                visit_expr_with_subqueries(&target.expr, visitor)?;
+            }
+            if let Some(where_clause) = &index.where_clause {
+                visit_expr_with_subqueries(where_clause, visitor)?;
+            }
+        }
+        if let ast::UpsertDo::Set { sets, where_clause } = &clause.do_clause {
+            for set in sets {
+                visit_expr_with_subqueries(&set.expr, visitor)?;
+            }
+            if let Some(where_clause) = where_clause {
+                visit_expr_with_subqueries(where_clause, visitor)?;
+            }
+        }
+        upsert = clause.next.as_deref();
+    }
+    Ok(())
+}
+
+fn visit_with<V: AstVisitor>(with: Option<&ast::With>, visitor: &mut V) -> Result<()> {
+    for cte in with.iter().flat_map(|with| &with.ctes) {
+        visit_select(&cte.select, visitor)?;
+    }
+    Ok(())
+}
+
+fn visit_result_columns<V: AstVisitor>(
+    columns: &[ast::ResultColumn],
+    visitor: &mut V,
+) -> Result<()> {
+    for column in columns {
+        if let ast::ResultColumn::Expr(expr, _) = column {
+            visit_expr_with_subqueries(expr, visitor)?;
+        }
+    }
+    Ok(())
 }
 
 /// Walk all expressions in a SELECT statement, including subqueries.
@@ -1593,42 +1989,41 @@ pub fn walk_select_expressions<F>(select: &ast::Select, func: &mut F) -> Result<
 where
     F: FnMut(&ast::Expr) -> Result<WalkControl>,
 {
-    walk_select_expressions_inner(select, func)
+    visit_select(select, func)
 }
 
-fn walk_select_expressions_inner<F>(select: &ast::Select, func: &mut F) -> Result<()>
-where
-    F: FnMut(&ast::Expr) -> Result<WalkControl>,
-{
-    if let Some(with_clause) = &select.with {
-        for cte in &with_clause.ctes {
-            walk_select_expressions_inner(&cte.select, func)?;
-        }
+/// Walk a SELECT: the tables it reads and all of its expressions, including
+/// subqueries.
+pub fn visit_select<V: AstVisitor>(select: &ast::Select, visitor: &mut V) -> Result<()> {
+    if let Some(with) = &select.with {
+        visitor.enter_with(with);
     }
+    visit_with(select.with.as_ref(), visitor)?;
 
-    walk_one_select_expressions(&select.body.select, func)?;
+    visit_one_select(&select.body.select, visitor)?;
     for compound in &select.body.compounds {
-        walk_one_select_expressions(&compound.select, func)?;
+        visit_one_select(&compound.select, visitor)?;
     }
 
     for sorted_col in &select.order_by {
-        walk_expr_with_subqueries(&sorted_col.expr, func)?;
+        visit_expr_with_subqueries(&sorted_col.expr, visitor)?;
     }
 
     if let Some(limit) = &select.limit {
-        walk_expr_with_subqueries(&limit.expr, func)?;
+        visit_expr_with_subqueries(&limit.expr, visitor)?;
         if let Some(offset) = &limit.offset {
-            walk_expr_with_subqueries(offset, func)?;
+            visit_expr_with_subqueries(offset, visitor)?;
         }
+    }
+
+    if select.with.is_some() {
+        visitor.leave_with();
     }
 
     Ok(())
 }
 
-fn walk_one_select_expressions<F>(one_select: &ast::OneSelect, func: &mut F) -> Result<()>
-where
-    F: FnMut(&ast::Expr) -> Result<WalkControl>,
-{
+fn visit_one_select<V: AstVisitor>(one_select: &ast::OneSelect, visitor: &mut V) -> Result<()> {
     match one_select {
         ast::OneSelect::Select {
             columns,
@@ -1636,39 +2031,50 @@ where
             where_clause,
             group_by,
             window_clause,
-            ..
+            distinctness,
         } => {
-            for col in columns {
-                if let ast::ResultColumn::Expr(expr, _) = col {
-                    walk_expr_with_subqueries(expr, func)?;
+            // Source order is SELECT list then FROM; name resolution is the
+            // reverse, which a visitor can ask for.
+            if visitor.resolve_from_before_columns() {
+                if let Some(from_clause) = from {
+                    visit_from_clause(from_clause, visitor)?;
+                }
+                visit_result_columns(columns, visitor)?;
+            } else {
+                visit_result_columns(columns, visitor)?;
+                if let Some(from_clause) = from {
+                    visit_from_clause(from_clause, visitor)?;
                 }
             }
 
-            if let Some(from_clause) = from {
-                walk_from_clause_expressions(from_clause, func)?;
-            }
-
             if let Some(where_expr) = where_clause {
-                walk_expr_with_subqueries(where_expr, func)?;
+                visit_expr_with_subqueries(where_expr, visitor)?;
             }
 
             if let Some(group_by) = group_by {
                 for expr in &group_by.exprs {
-                    walk_expr_with_subqueries(expr, func)?;
+                    visit_expr_with_subqueries(expr, visitor)?;
                 }
                 if let Some(having_expr) = &group_by.having {
-                    walk_expr_with_subqueries(having_expr, func)?;
+                    visit_expr_with_subqueries(having_expr, visitor)?;
                 }
             }
 
             for window_def in window_clause {
-                walk_window_expressions(&window_def.window, func)?;
+                visit_window(&window_def.window, visitor)?;
+            }
+
+            for expr in distinctness
+                .iter()
+                .flat_map(|distinctness| distinctness.exprs())
+            {
+                visit_expr_with_subqueries(expr, visitor)?;
             }
         }
         ast::OneSelect::Values(values) => {
             for row in values {
                 for expr in row {
-                    walk_expr_with_subqueries(expr, func)?;
+                    visit_expr_with_subqueries(expr, visitor)?;
                 }
             }
         }
@@ -1677,69 +2083,63 @@ where
     Ok(())
 }
 
-fn walk_from_clause_expressions<F>(from_clause: &ast::FromClause, func: &mut F) -> Result<()>
-where
-    F: FnMut(&ast::Expr) -> Result<WalkControl>,
-{
-    walk_select_table_expressions(&from_clause.select, func)?;
+fn visit_from_clause<V: AstVisitor>(from_clause: &ast::FromClause, visitor: &mut V) -> Result<()> {
+    visit_select_table(&from_clause.select, visitor)?;
 
     for join in &from_clause.joins {
-        walk_select_table_expressions(&join.table, func)?;
+        visit_select_table(&join.table, visitor)?;
 
         if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-            walk_expr_with_subqueries(expr, func)?;
+            visit_expr_with_subqueries(expr, visitor)?;
         }
     }
 
     Ok(())
 }
 
-fn walk_select_table_expressions<F>(select_table: &ast::SelectTable, func: &mut F) -> Result<()>
-where
-    F: FnMut(&ast::Expr) -> Result<WalkControl>,
-{
+fn visit_select_table<V: AstVisitor>(
+    select_table: &ast::SelectTable,
+    visitor: &mut V,
+) -> Result<()> {
     match select_table {
-        ast::SelectTable::Select(select, _) => walk_select_expressions_inner(select, func),
-        ast::SelectTable::Sub(from_clause, _) => walk_from_clause_expressions(from_clause, func),
-        ast::SelectTable::TableCall(_, args, _) => {
+        ast::SelectTable::Table(name, _, _) => visitor.table(name),
+        ast::SelectTable::Select { select, .. } => visit_select(select, visitor),
+        ast::SelectTable::Sub(from_clause, _) => visit_from_clause(from_clause, visitor),
+        ast::SelectTable::TableCall(name, args, _) => {
+            visitor.table_function(name)?;
             for arg in args {
-                walk_expr_with_subqueries(arg, func)?;
+                visit_expr_with_subqueries(arg, visitor)?;
             }
             Ok(())
         }
-        ast::SelectTable::Table(_, _, _) => Ok(()),
     }
 }
 
-fn walk_window_expressions<F>(window: &ast::Window, func: &mut F) -> Result<()>
-where
-    F: FnMut(&ast::Expr) -> Result<WalkControl>,
-{
+fn visit_window<V: AstVisitor>(window: &ast::Window, visitor: &mut V) -> Result<()> {
     for expr in &window.partition_by {
-        walk_expr_with_subqueries(expr, func)?;
+        visit_expr_with_subqueries(expr, visitor)?;
     }
 
     for sorted_col in &window.order_by {
-        walk_expr_with_subqueries(&sorted_col.expr, func)?;
+        visit_expr_with_subqueries(&sorted_col.expr, visitor)?;
     }
 
-    if let Some(frame_clause) = &window.frame_clause {
-        walk_frame_bound_expressions(&frame_clause.start, func)?;
-        if let Some(end_bound) = &frame_clause.end {
-            walk_frame_bound_expressions(end_bound, func)?;
+    if visitor.enter_window_frame_bounds() {
+        if let Some(frame_clause) = &window.frame_clause {
+            visit_frame_bound(&frame_clause.start, visitor)?;
+            if let Some(end_bound) = &frame_clause.end {
+                visit_frame_bound(end_bound, visitor)?;
+            }
         }
     }
 
     Ok(())
 }
 
-fn walk_frame_bound_expressions<F>(bound: &ast::FrameBound, func: &mut F) -> Result<()>
-where
-    F: FnMut(&ast::Expr) -> Result<WalkControl>,
-{
+fn visit_frame_bound<V: AstVisitor>(bound: &ast::FrameBound, visitor: &mut V) -> Result<()> {
     match bound {
         ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => {
-            walk_expr_with_subqueries(expr, func)
+            visit_expr_with_subqueries(expr, visitor)
         }
         ast::FrameBound::CurrentRow
         | ast::FrameBound::UnboundedFollowing
@@ -1751,15 +2151,27 @@ pub fn walk_expr_with_subqueries<F>(expr: &ast::Expr, func: &mut F) -> Result<()
 where
     F: FnMut(&ast::Expr) -> Result<WalkControl>,
 {
+    visit_expr_with_subqueries(expr, func)
+}
+
+/// Walk an expression and the subqueries in it.
+pub fn visit_expr_with_subqueries<V: AstVisitor>(expr: &ast::Expr, visitor: &mut V) -> Result<()> {
     walk_expr(expr, &mut |e| {
-        let control = func(e)?;
+        let control = visitor.expr(e)?;
         if matches!(control, WalkControl::Continue) {
             match e {
                 ast::Expr::Subquery(select) | ast::Expr::Exists(select) => {
-                    walk_select_expressions_inner(select, func)?;
+                    visit_select(select, visitor)?;
                 }
-                ast::Expr::InSelect { rhs, .. } => {
-                    walk_select_expressions_inner(rhs, func)?;
+                ast::Expr::InSelect { lhs, rhs, .. } => {
+                    if visitor.resolve_from_before_columns() {
+                        // Name resolution reaches the left operand before the
+                        // IN subquery; walk_expr would visit it after.
+                        visit_expr_with_subqueries(lhs, visitor)?;
+                        visit_select(rhs, visitor)?;
+                        return Ok(WalkControl::SkipChildren);
+                    }
+                    visit_select(rhs, visitor)?;
                 }
                 _ => {}
             }
@@ -1769,62 +2181,325 @@ where
     Ok(())
 }
 
-fn validate_no_cross_db_references(
-    select_stmt: &ast::Select,
-    view_db_name: Option<&ast::Name>,
-) -> Result<()> {
-    if let Some(with_clause) = &select_stmt.with {
-        for cte in &with_clause.ctes {
-            validate_no_cross_db_references(&cte.select, view_db_name)?;
+/// Rewrite all expressions in a SELECT tree, including CTEs, compounds, ORDER BY,
+/// LIMIT/OFFSET, FROM/JOIN subqueries, and window clauses.
+pub(crate) fn rewrite_select_expressions<F>(
+    select: &mut ast::Select,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    // Rewrite WITH clause (CTEs)
+    if let Some(with_clause) = &mut select.with {
+        for cte in &mut with_clause.ctes {
+            rewrite_select_expressions(&mut cte.select, rewrite_expr)?;
         }
     }
 
-    validate_one_select_no_cross_db(&select_stmt.body.select, view_db_name)?;
+    rewrite_one_select_expressions(&mut select.body.select, rewrite_expr)?;
 
-    for compound in &select_stmt.body.compounds {
-        validate_one_select_no_cross_db(&compound.select, view_db_name)?;
+    // Rewrite compound SELECT arms (UNION/EXCEPT/INTERSECT)
+    for compound in &mut select.body.compounds {
+        rewrite_one_select_expressions(&mut compound.select, rewrite_expr)?;
+    }
+
+    // Rewrite top-level ORDER BY
+    for sorted_col in &mut select.order_by {
+        rewrite_expression_tree(&mut sorted_col.expr, rewrite_expr)?;
+    }
+
+    // Rewrite top-level LIMIT/OFFSET
+    if let Some(limit) = &mut select.limit {
+        rewrite_expression_tree(&mut limit.expr, rewrite_expr)?;
+        if let Some(offset) = &mut limit.offset {
+            rewrite_expression_tree(offset, rewrite_expr)?;
+        }
     }
 
     Ok(())
 }
 
-fn validate_one_select_no_cross_db(
-    one_select: &ast::OneSelect,
-    view_db_name: Option<&ast::Name>,
-) -> Result<()> {
+fn rewrite_one_select_expressions<F>(
+    one_select: &mut ast::OneSelect,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
     match one_select {
-        ast::OneSelect::Select { from, .. } => {
+        ast::OneSelect::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            window_clause,
+            distinctness,
+        } => {
+            for expr in distinctness
+                .iter_mut()
+                .flat_map(|distinctness| distinctness.exprs_mut())
+            {
+                rewrite_expression_tree(expr, rewrite_expr)?;
+            }
+
+            for col in columns {
+                if let ast::ResultColumn::Expr(expr, alias) = col {
+                    let written_name = expr::column_reference_name(expr).cloned();
+                    rewrite_expression_tree(expr, rewrite_expr)?;
+                    // A FROM subquery names its column by the name of a column
+                    // reference as written, also after the rewrite replaced it.
+                    if let Some(name) = written_name {
+                        let has_alias = alias.as_ref().is_some_and(ast::As::is_explicit);
+                        if !has_alias && expr::column_reference_name(expr).is_none() {
+                            *alias = Some(ast::As::ReplacedColumnName(name));
+                        }
+                    }
+                }
+            }
+
             if let Some(from_clause) = from {
-                validate_from_clause_no_cross_db(from_clause, view_db_name)?;
+                rewrite_from_clause_expressions(from_clause, rewrite_expr)?;
+            }
+
+            if let Some(where_expr) = where_clause {
+                rewrite_expression_tree(where_expr, rewrite_expr)?;
+            }
+
+            if let Some(group_by) = group_by {
+                for expr in &mut group_by.exprs {
+                    rewrite_expression_tree(expr, rewrite_expr)?;
+                }
+                if let Some(having_expr) = &mut group_by.having {
+                    rewrite_expression_tree(having_expr, rewrite_expr)?;
+                }
+            }
+
+            for window_def in window_clause {
+                rewrite_window_expressions(&mut window_def.window, rewrite_expr)?;
             }
         }
-        ast::OneSelect::Values(_) => {}
+        ast::OneSelect::Values(values) => {
+            for row in values {
+                for expr in row {
+                    rewrite_expression_tree(expr, rewrite_expr)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn rewrite_from_clause_expressions<F>(
+    from_clause: &mut ast::FromClause,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    rewrite_select_table_expressions(&mut from_clause.select, rewrite_expr)?;
+
+    for join in &mut from_clause.joins {
+        rewrite_select_table_expressions(&mut join.table, rewrite_expr)?;
+        if let Some(ast::JoinConstraint::On(expr)) = &mut join.constraint {
+            rewrite_expression_tree(expr, rewrite_expr)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn rewrite_select_table_expressions<F>(
+    select_table: &mut ast::SelectTable,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    match select_table {
+        ast::SelectTable::Table(..) => {}
+        ast::SelectTable::TableCall(_, args, _) => {
+            for arg in args {
+                rewrite_expression_tree(arg, rewrite_expr)?;
+            }
+        }
+        ast::SelectTable::Select { select, .. } => {
+            rewrite_select_expressions(select, rewrite_expr)?;
+        }
+        ast::SelectTable::Sub(from_clause, _) => {
+            rewrite_from_clause_expressions(from_clause, rewrite_expr)?;
+        }
     }
     Ok(())
 }
 
-fn validate_from_clause_no_cross_db(
-    from_clause: &ast::FromClause,
-    view_db_name: Option<&ast::Name>,
+fn rewrite_window_expressions<F>(window: &mut ast::Window, rewrite_expr: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    for expr in &mut window.partition_by {
+        rewrite_expression_tree(expr, rewrite_expr)?;
+    }
+
+    for sorted_col in &mut window.order_by {
+        rewrite_expression_tree(&mut sorted_col.expr, rewrite_expr)?;
+    }
+
+    if let Some(frame_clause) = &mut window.frame_clause {
+        rewrite_frame_bound_expressions(&mut frame_clause.start, rewrite_expr)?;
+        if let Some(end) = &mut frame_clause.end {
+            rewrite_frame_bound_expressions(end, rewrite_expr)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn rewrite_frame_bound_expressions<F>(
+    frame_bound: &mut ast::FrameBound,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    match frame_bound {
+        ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => {
+            rewrite_expression_tree(expr, rewrite_expr)?;
+        }
+        ast::FrameBound::CurrentRow
+        | ast::FrameBound::UnboundedFollowing
+        | ast::FrameBound::UnboundedPreceding => {}
+    }
+    Ok(())
+}
+
+fn rewrite_expression_tree<F>(expr: &mut ast::Expr, rewrite_expr: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    walk_expr_mut(
+        expr,
+        &mut |e: &mut ast::Expr| -> Result<expr::WalkControl> {
+            rewrite_expr(e)?;
+            Ok(WalkControl::Continue)
+        },
+    )?;
+
+    Ok(())
+}
+
+pub fn validate_select_for_views(
+    select_stmt: &ast::Select,
+    resolver: &Resolver,
+    view_database_id: usize,
 ) -> Result<()> {
-    validate_select_table_no_cross_db(&from_clause.select, view_db_name)?;
-    for join in &from_clause.joins {
-        validate_select_table_no_cross_db(&join.table, view_db_name)?;
-    }
-    Ok(())
+    visit_select(
+        select_stmt,
+        &mut CrossDbReferences {
+            resolver,
+            view_database_id,
+        },
+    )?;
+
+    // Expression subqueries are checked here, in source order and interleaved
+    // with the window ORDER BY check, so the first problem in the text wins.
+    walk_select_expressions(select_stmt, &mut |expr| {
+        match expr {
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                order_by,
+                filter_over,
+                ..
+            } if !order_by.is_empty() && filter_over.over_clause.is_some() => {
+                // SQLite gives this message for each function. The error
+                // has its own kind when the function is not an aggregate.
+                return match crate::translate::expr::validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    true,
+                    &resolver.catalog,
+                ) {
+                    Err(err @ LimboError::InvalidFunctionType { .. }) => Err(err),
+                    _ => Err(LimboError::ParseError(format!(
+                        "ORDER BY may not be used with non-aggregate {}()",
+                        name.as_str()
+                    ))),
+                };
+            }
+            ast::Expr::Subquery(subquery) | ast::Expr::Exists(subquery) => {
+                visit_select(
+                    subquery,
+                    &mut CrossDbReferences {
+                        resolver,
+                        view_database_id,
+                    },
+                )?;
+            }
+            ast::Expr::InSelect { rhs, .. } => {
+                visit_select(
+                    rhs,
+                    &mut CrossDbReferences {
+                        resolver,
+                        view_database_id,
+                    },
+                )?;
+            }
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })
 }
 
+/// Rejects every table or table-valued function of another database that a
+/// view body names.
+struct CrossDbReferences<'r, 'a> {
+    resolver: &'r Resolver<'a>,
+    view_database_id: usize,
+}
+
+impl AstVisitor for CrossDbReferences<'_, '_> {
+    /// Checks one query level: its FROM clause, joins, FROM subqueries,
+    /// compounds and CTEs. Expression subqueries are left to
+    /// `validate_select_for_views`, which checks them in source order and
+    /// interleaved with the window ORDER BY check, so the first problem in
+    /// the text is the one reported.
+    fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
+        Ok(match expr {
+            ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
+                WalkControl::SkipChildren
+            }
+            _ => WalkControl::Continue,
+        })
+    }
+
+    fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        reject_cross_db_qualified_name(name, self.resolver, self.view_database_id)
+    }
+
+    fn table_function(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        reject_cross_db_qualified_name(name, self.resolver, self.view_database_id)
+    }
+}
+
+/// A view may read any namespace of the database it is in, so a name is
+/// cross-database when its namespace is of another database. A temp view
+/// may read any database, as in SQLite.
 fn reject_cross_db_qualified_name(
     qualified_name: &ast::QualifiedName,
-    view_db_name: Option<&ast::Name>,
+    resolver: &Resolver,
+    view_database_id: usize,
 ) -> Result<()> {
-    if let Some(table_db_name) = &qualified_name.db_name {
-        let is_cross_db = match view_db_name {
-            Some(view_db) => !view_db
-                .as_str()
-                .eq_ignore_ascii_case(table_db_name.as_str()),
-            None => !table_db_name.as_str().eq_ignore_ascii_case("main"),
-        };
+    if view_database_id == crate::TEMP_DB_ID {
+        return Ok(());
+    }
+    if let Some(table_db_name) = &qualified_name.namespace {
+        let is_cross_db = resolver
+            .catalog
+            .namespace_database_id(&normalize_ident(table_db_name.as_str()))
+            != Some(view_database_id);
         if is_cross_db {
             return Err(crate::LimboError::ParseError(format!(
                 "view cannot reference table in attached database: {qualified_name}"
@@ -1832,467 +2507,6 @@ fn reject_cross_db_qualified_name(
         }
     }
     Ok(())
-}
-
-fn validate_select_table_no_cross_db(
-    select_table: &ast::SelectTable,
-    view_db_name: Option<&ast::Name>,
-) -> Result<()> {
-    match select_table {
-        ast::SelectTable::Table(name, _, _) | ast::SelectTable::TableCall(name, _, _) => {
-            reject_cross_db_qualified_name(name, view_db_name)?;
-        }
-        ast::SelectTable::Select(select, _) => {
-            validate_no_cross_db_references(select, view_db_name)?;
-        }
-        ast::SelectTable::Sub(from_clause, _) => {
-            validate_from_clause_no_cross_db(from_clause, view_db_name)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_select_for_unsupported_features(select_stmt: &ast::Select) -> Result<()> {
-    walk_select_expressions(select_stmt, &mut |expr| {
-        if let ast::Expr::FunctionCall { order_by, .. } = expr {
-            if !order_by.is_empty() {
-                crate::bail_parse_error!(
-                    "ORDER BY clause is not supported yet in aggregate functions"
-                );
-            }
-        }
-        Ok(WalkControl::Continue)
-    })
-}
-
-pub fn validate_select_for_views(
-    select_stmt: &ast::Select,
-    view_db_name: Option<&ast::Name>,
-) -> Result<()> {
-    validate_select_for_unsupported_features(select_stmt)?;
-
-    validate_no_cross_db_references(select_stmt, view_db_name)?;
-
-    walk_select_expressions(select_stmt, &mut |expr| {
-        match expr {
-            ast::Expr::Subquery(subquery_select) | ast::Expr::Exists(subquery_select) => {
-                validate_no_cross_db_references(subquery_select, view_db_name)?;
-            }
-            ast::Expr::InSelect { rhs, .. } => {
-                validate_no_cross_db_references(rhs, view_db_name)?;
-            }
-            _ => {}
-        }
-
-        Ok(WalkControl::Continue)
-    })?;
-
-    Ok(())
-}
-
-#[derive(Clone)]
-struct ViewSource {
-    qualifiers: Vec<String>,
-    columns: Vec<ViewColumn>,
-}
-
-fn append_view_column_schema(
-    schema: ViewColumnSchema,
-    tables: &mut Vec<ViewTable>,
-) -> Vec<ViewColumn> {
-    let table_offset = tables.len();
-    tables.extend(schema.tables);
-    schema
-        .columns
-        .into_iter()
-        .map(|mut column| {
-            if column.table_index != usize::MAX {
-                column.table_index += table_offset;
-            }
-            column
-        })
-        .collect()
-}
-
-fn view_source_from_select_table(
-    select_table: &ast::SelectTable,
-    schema: &Schema,
-    ctes: &HashMap<String, ViewColumnSchema>,
-    tables: &mut Vec<ViewTable>,
-) -> Result<ViewSource> {
-    match select_table {
-        ast::SelectTable::Table(name, alias, _) => {
-            let table_name = normalize_ident(name.name.as_str());
-            let table_alias = alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
-            let qualifiers = table_alias
-                .clone()
-                .map_or_else(|| vec![table_name.clone()], |alias| vec![alias]);
-
-            if name.db_name.is_none() {
-                if let Some(cte) = ctes.get(&table_name) {
-                    return Ok(ViewSource {
-                        qualifiers,
-                        columns: append_view_column_schema(cte.clone(), tables),
-                    });
-                }
-            }
-
-            let table_index = tables.len();
-            tables.push(ViewTable {
-                name: table_name.clone(),
-                db_name: name.db_name.as_ref().map(|db| normalize_ident(db.as_str())),
-                alias: table_alias,
-            });
-            let columns = schema
-                .get_table(&table_name)
-                .map(|table| {
-                    table
-                        .columns()
-                        .iter()
-                        .cloned()
-                        .map(|column| ViewColumn {
-                            table_index,
-                            column,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Ok(ViewSource {
-                qualifiers,
-                columns,
-            })
-        }
-        ast::SelectTable::Select(select, alias) => {
-            let derived = extract_view_columns_inner(select, schema, ctes)?;
-            Ok(ViewSource {
-                qualifiers: alias
-                    .as_ref()
-                    .map(|a| vec![normalize_ident(a.name().as_str())])
-                    .unwrap_or_default(),
-                columns: append_view_column_schema(derived, tables),
-            })
-        }
-        ast::SelectTable::Sub(from, alias) => {
-            let sources = view_sources_from_clause(from, schema, ctes, tables)?;
-            Ok(ViewSource {
-                qualifiers: alias
-                    .as_ref()
-                    .map(|a| vec![normalize_ident(a.name().as_str())])
-                    .unwrap_or_default(),
-                columns: expand_view_star(&sources),
-            })
-        }
-        ast::SelectTable::TableCall(name, _, alias) => {
-            let table_name = normalize_ident(name.name.as_str());
-            let table_alias = alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
-            let qualifiers = table_alias
-                .clone()
-                .map_or_else(|| vec![table_name.clone()], |alias| vec![alias]);
-            let table_index = tables.len();
-            tables.push(ViewTable {
-                name: table_name.clone(),
-                db_name: name.db_name.as_ref().map(|db| normalize_ident(db.as_str())),
-                alias: table_alias,
-            });
-            let columns = schema
-                .get_table(&table_name)
-                .map(|table| {
-                    table
-                        .columns()
-                        .iter()
-                        .cloned()
-                        .map(|column| ViewColumn {
-                            table_index,
-                            column,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Ok(ViewSource {
-                qualifiers,
-                columns,
-            })
-        }
-    }
-}
-
-fn view_column_name(column: &ViewColumn) -> Option<&str> {
-    column.column.name.as_deref()
-}
-
-fn view_output_column(source: &ViewColumn) -> ViewColumn {
-    ViewColumn {
-        table_index: source.table_index,
-        column: Column::new(
-            source.column.name.clone(),
-            source.column.ty_str.clone(),
-            None,
-            None,
-            source.column.ty(),
-            source.column.collation_opt(),
-            ColDef::default(),
-        ),
-    }
-}
-
-fn view_sources_from_clause(
-    from: &ast::FromClause,
-    schema: &Schema,
-    ctes: &HashMap<String, ViewColumnSchema>,
-    tables: &mut Vec<ViewTable>,
-) -> Result<Vec<(ViewSource, Vec<String>)>> {
-    let first = view_source_from_select_table(&from.select, schema, ctes, tables)?;
-    let mut visible_names: Vec<String> = first
-        .columns
-        .iter()
-        .filter_map(view_column_name)
-        .map(ToOwned::to_owned)
-        .collect();
-    let mut sources = vec![(first, Vec::new())];
-
-    for join in &from.joins {
-        let right = view_source_from_select_table(&join.table, schema, ctes, tables)?;
-        let natural = matches!(
-            join.operator,
-            ast::JoinOperator::TypedJoin(Some(join_type))
-                if join_type.contains(ast::JoinType::NATURAL)
-        );
-        let merged = if natural {
-            if join.constraint.is_some() {
-                return Err(LimboError::ParseError(
-                    "a NATURAL join may not have an ON or USING clause".to_string(),
-                ));
-            }
-            right
-                .columns
-                .iter()
-                .filter(|column| !column.column.hidden())
-                .filter_map(view_column_name)
-                .filter(|right_name| {
-                    sources
-                        .iter()
-                        .flat_map(|(source, _)| &source.columns)
-                        .filter(|column| !column.column.hidden())
-                        .filter_map(view_column_name)
-                        .any(|left_name| left_name.eq_ignore_ascii_case(right_name))
-                })
-                .map(normalize_ident)
-                .collect()
-        } else if let Some(ast::JoinConstraint::Using(names)) = &join.constraint {
-            let mut merged = Vec::with_capacity(names.len());
-            for name in names {
-                let normalized = normalize_ident(name.as_str());
-                let in_left = visible_names
-                    .iter()
-                    .any(|column| column.eq_ignore_ascii_case(&normalized));
-                let in_right = right
-                    .columns
-                    .iter()
-                    .filter_map(view_column_name)
-                    .any(|column| column.eq_ignore_ascii_case(&normalized));
-                if !in_left || !in_right {
-                    return Err(LimboError::ParseError(format!(
-                        "cannot join using column {} - column not present in both tables",
-                        name.as_str()
-                    )));
-                }
-                merged.push(normalized);
-            }
-            merged
-        } else {
-            Vec::new()
-        };
-
-        visible_names.extend(
-            right
-                .columns
-                .iter()
-                .filter_map(view_column_name)
-                .filter(|name| {
-                    !merged
-                        .iter()
-                        .any(|merged_name| merged_name.eq_ignore_ascii_case(name))
-                })
-                .map(ToOwned::to_owned),
-        );
-        sources.push((right, merged));
-    }
-    Ok(sources)
-}
-
-fn expand_view_star(sources: &[(ViewSource, Vec<String>)]) -> Vec<ViewColumn> {
-    sources
-        .iter()
-        .flat_map(|(source, merged)| {
-            source.columns.iter().filter(|column| {
-                !view_column_name(column).is_some_and(|name| {
-                    merged
-                        .iter()
-                        .any(|merged_name| merged_name.eq_ignore_ascii_case(name))
-                })
-            })
-        })
-        .map(view_output_column)
-        .collect()
-}
-
-fn deduplicate_view_column_name(column: &mut ViewColumn, counts: &mut HashMap<String, usize>) {
-    let name = column
-        .column
-        .name
-        .clone()
-        .unwrap_or_else(|| "?".to_string());
-    let count = counts.entry(normalize_ident(&name)).or_insert(0);
-    if *count > 0 {
-        column.column.name = Some(format!("{name}:{count}"));
-    } else {
-        column.column.name = Some(name);
-    }
-    *count += 1;
-}
-
-fn extract_view_columns_inner(
-    select_stmt: &ast::Select,
-    schema: &Schema,
-    outer_ctes: &HashMap<String, ViewColumnSchema>,
-) -> Result<ViewColumnSchema> {
-    let mut ctes = outer_ctes.clone();
-    if let Some(with) = &select_stmt.with {
-        for cte in &with.ctes {
-            let mut derived = extract_view_columns_inner(&cte.select, schema, &ctes)?;
-            for (column, explicit_name) in derived.columns.iter_mut().zip(&cte.columns) {
-                column.column.name = Some(explicit_name.col_name.as_str().to_string());
-            }
-            ctes.insert(normalize_ident(cte.tbl_name.as_str()), derived);
-        }
-    }
-
-    let mut tables = Vec::new();
-    let mut columns = Vec::new();
-    let mut column_name_counts = HashMap::default();
-
-    let ast::OneSelect::Select {
-        from,
-        columns: select_columns,
-        ..
-    } = &select_stmt.body.select
-    else {
-        return Ok(ViewColumnSchema { tables, columns });
-    };
-
-    let sources = from
-        .as_ref()
-        .map(|from| view_sources_from_clause(from, schema, &ctes, &mut tables))
-        .transpose()?
-        .unwrap_or_default();
-
-    for result_column in select_columns {
-        match result_column {
-            ast::ResultColumn::Expr(expr, alias) => {
-                let source_column = match expr.as_ref() {
-                    ast::Expr::Qualified(qualifier, column_name) => sources
-                        .iter()
-                        .find(|(source, _)| {
-                            source
-                                .qualifiers
-                                .iter()
-                                .any(|candidate| candidate.eq_ignore_ascii_case(qualifier.as_str()))
-                        })
-                        .and_then(|(source, _)| {
-                            source.columns.iter().find(|column| {
-                                view_column_name(column).is_some_and(|candidate| {
-                                    candidate.eq_ignore_ascii_case(column_name.as_str())
-                                })
-                            })
-                        }),
-                    ast::Expr::Id(column_name) => sources.iter().find_map(|(source, _)| {
-                        source.columns.iter().find(|column| {
-                            view_column_name(column).is_some_and(|candidate| {
-                                candidate.eq_ignore_ascii_case(column_name.as_str())
-                            })
-                        })
-                    }),
-                    _ => None,
-                };
-                let name = alias
-                    .as_ref()
-                    .filter(|alias| !matches!(alias, ast::As::ImplicitColumnName(_)))
-                    .map(|alias| alias.name().as_str().to_string())
-                    .or_else(|| extract_column_name_from_expr(expr))
-                    .unwrap_or_else(|| expr.to_string());
-                let mut column =
-                    source_column
-                        .map(view_output_column)
-                        .unwrap_or_else(|| ViewColumn {
-                            table_index: usize::MAX,
-                            column: Column::new_default_text(None, "TEXT".to_string(), None),
-                        });
-                column.column.name = Some(name);
-                deduplicate_view_column_name(&mut column, &mut column_name_counts);
-                columns.push(column);
-            }
-            ast::ResultColumn::Star => {
-                let mut expanded = expand_view_star(&sources);
-                if expanded.is_empty() {
-                    expanded.push(ViewColumn {
-                        table_index: usize::MAX,
-                        column: Column::new_default_text(
-                            Some("*".to_string()),
-                            "TEXT".to_string(),
-                            None,
-                        ),
-                    });
-                }
-                for mut column in expanded {
-                    deduplicate_view_column_name(&mut column, &mut column_name_counts);
-                    columns.push(column);
-                }
-            }
-            ast::ResultColumn::TableStar(table_ref) => {
-                let qualifier = normalize_ident(table_ref.as_str());
-                if let Some((source, _)) = sources.iter().find(|(source, _)| {
-                    source
-                        .qualifiers
-                        .iter()
-                        .any(|candidate| candidate.eq_ignore_ascii_case(&qualifier))
-                }) {
-                    for mut column in source.columns.iter().map(view_output_column) {
-                        deduplicate_view_column_name(&mut column, &mut column_name_counts);
-                        columns.push(column);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(ViewColumnSchema { tables, columns })
-}
-
-/// Extract column information from a SELECT statement for view creation.
-///
-/// Bare-star expansion follows the join's visible row shape: columns merged
-/// by NATURAL or USING appear once, while `table.*` still includes every
-/// column from that particular source.
-pub fn extract_view_columns(
-    select_stmt: &ast::Select,
-    schema: &Schema,
-) -> Result<ViewColumnSchema> {
-    extract_view_columns_inner(select_stmt, schema, &HashMap::default())
-}
-
-pub fn rewrite_fk_parent_cols_if_self_ref(
-    clause: &mut ast::ForeignKeyClause,
-    table: &str,
-    from: &str,
-    to: &str,
-) {
-    if clause.tbl_name.as_str().eq_ignore_ascii_case(table) {
-        for c in &mut clause.columns {
-            if c.col_name.as_str().eq_ignore_ascii_case(from) {
-                c.col_name = ast::Name::exact(to.to_owned());
-            }
-        }
-    }
 }
 
 /// Returns true if the expression tree references a column whose normalized
@@ -2324,2754 +2538,13 @@ pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str)
     found
 }
 
-/// Rewrite column name references; used in e.g. ALTER TABLE RENAME COLUMN
-/// to rewrite references to the old column name to the new column name.
-/// Replaces `Id(old)` and `Name(old)` with `Id(new)`, and updates the
-/// column name in `Qualified(tbl, old)` references.
-pub fn rename_identifiers(expr: &mut ast::Expr, from: &str, to: &str) {
-    // The closure is infallible, so walk_expr_mut cannot fail.
-    let _ = walk_expr_mut(
-        expr,
-        &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
-            match e {
-                ast::Expr::Id(ref name) | ast::Expr::Name(ref name)
-                    if name.as_str().eq_ignore_ascii_case(from) =>
-                {
-                    *e = ast::Expr::Id(ast::Name::exact(to.to_owned()));
-                }
-                ast::Expr::Qualified(ref tbl, ref col_name)
-                    if col_name.as_str().eq_ignore_ascii_case(from) =>
-                {
-                    let tbl = tbl.clone();
-                    *e = ast::Expr::Qualified(tbl, ast::Name::exact(to.to_owned()));
-                }
-                _ => {}
-            }
-            Ok(WalkControl::Continue)
-        },
-    );
-}
-
-/// Like `rename_identifiers` but scope-aware: only renames qualified refs
-/// (e.g. `t1.b`) when the qualifier matches the target table or is NEW/OLD
-/// (which always refer to the trigger's owning table). Unqualified refs
-/// are renamed unconditionally (caller must ensure they're in the right scope).
-/// Also enters Subquery/Exists/InSelect expressions that walk_expr_mut skips.
-pub fn rename_identifiers_scoped(
-    expr: &mut ast::Expr,
-    target_table: &str,
-    trigger_table: &str,
-    from: &str,
-    to: &str,
-) {
-    rename_identifiers_scoped_inner(expr, target_table, trigger_table, from, to, true, None);
-}
-
-/// Rename column references in a trigger WHEN clause.
-/// Only renames qualified NEW.col / OLD.col references — bare column names
-/// are invalid in WHEN clauses per SQLite semantics and must not be renamed.
-pub fn rename_identifiers_scoped_when_clause(
-    expr: &mut ast::Expr,
-    target_table: &str,
-    trigger_table: &str,
-    from: &str,
-    to: &str,
-) {
-    rename_identifiers_scoped_inner(expr, target_table, trigger_table, from, to, false, None);
-}
-
-/// Inner implementation with `rename_unqualified` flag controlling whether bare `Expr::Id`
-/// references should be renamed. When `false`, only qualified refs (table.col, NEW.col, OLD.col)
-/// are renamed — used when the enclosing SELECT's FROM clause does NOT reference the target table.
-fn rename_identifiers_scoped_inner(
-    expr: &mut ast::Expr,
-    target_table: &str,
-    trigger_table: &str,
-    from: &str,
-    to: &str,
-    rename_unqualified: bool,
-    target_qualifiers: Option<&[String]>,
-) {
-    let is_renaming_trigger_table = target_table.eq_ignore_ascii_case(trigger_table);
-    let _ = walk_expr_mut(
-        expr,
-        &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
-            match e {
-                ast::Expr::Subquery(select) | ast::Expr::Exists(select) => {
-                    let mut quals = target_qualifiers.unwrap_or(&[]).to_vec();
-                    rewrite_select_column_refs_scoped(
-                        select,
-                        target_table,
-                        trigger_table,
-                        from,
-                        to,
-                        &mut quals,
-                    );
-                }
-                ast::Expr::InSelect { rhs, .. } => {
-                    let mut quals = target_qualifiers.unwrap_or(&[]).to_vec();
-                    rewrite_select_column_refs_scoped(
-                        rhs,
-                        target_table,
-                        trigger_table,
-                        from,
-                        to,
-                        &mut quals,
-                    );
-                    // lhs will be walked by walk_expr_mut
-                }
-                ast::Expr::Id(ref name) | ast::Expr::Name(ref name)
-                    if rename_unqualified && name.as_str().eq_ignore_ascii_case(from) =>
-                {
-                    *e = ast::Expr::Id(ast::Name::exact(to.to_owned()));
-                }
-                ast::Expr::Qualified(ref tbl, ref col_name)
-                    if col_name.as_str().eq_ignore_ascii_case(from) =>
-                {
-                    let tbl_norm = normalize_ident(tbl.as_str());
-                    let should_rename = if tbl_norm == "new" || tbl_norm == "old" {
-                        is_renaming_trigger_table
-                    } else {
-                        target_qualifiers.is_some_and(|qualifiers| qualifiers.contains(&tbl_norm))
-                            || tbl_norm.eq_ignore_ascii_case(target_table)
-                    };
-                    if should_rename {
-                        let tbl = tbl.clone();
-                        *e = ast::Expr::Qualified(tbl, ast::Name::exact(to.to_owned()));
-                    }
-                }
-                _ => {}
-            }
-            Ok(WalkControl::Continue)
-        },
-    );
-}
-
-mod rename_column_view {
-    use super::*;
-
-    #[derive(Debug, Clone)]
-    pub struct RewrittenView {
-        pub sql: String,
-        pub select_stmt: ast::Select,
-        pub columns: crate::alloc::Vec<Column>,
-    }
-
-    pub fn rewrite_view_sql_for_column_rename(
-        view_sql: &str,
-        schema: &Schema,
-        target_table: &str,
-        target_db_name: &str,
-        old_column: &str,
-        new_column: &str,
-    ) -> Result<Option<RewrittenView>> {
-        let mut visiting_views = HashSet::default();
-        rewrite_view_sql_for_column_rename_inner(
-            view_sql,
-            schema,
-            target_table,
-            target_db_name,
-            old_column,
-            new_column,
-            &mut visiting_views,
-        )
-    }
-
-    fn rewrite_view_sql_for_column_rename_inner(
-        view_sql: &str,
-        schema: &Schema,
-        target_table: &str,
-        target_db_name: &str,
-        old_column: &str,
-        new_column: &str,
-        visiting_views: &mut HashSet<String>,
-    ) -> Result<Option<RewrittenView>> {
-        let mut parser = Parser::new(view_sql.as_bytes());
-        let cmd = parser
-            .next_cmd()
-            .map_err(|e| LimboError::ParseError(format!("failed to parse view SQL: {e}")))?;
-        let Some(ast::Cmd::Stmt(ast::Stmt::CreateView {
-            temporary,
-            if_not_exists,
-            view_name,
-            columns: view_columns,
-            mut select,
-        })) = cmd
-        else {
-            return Ok(None);
-        };
-
-        let current_view_name = normalize_ident(view_name.name.as_str());
-        if !visiting_views.insert(current_view_name.clone()) {
-            return Err(LimboError::ParseError(format!(
-                "view {current_view_name} is circularly defined"
-            )));
-        }
-
-        let rewrite_result = (|| -> Result<Option<RewrittenView>> {
-            let original_select = select.clone();
-            let original_columns =
-                view_columns_from_select(&original_select, schema, &view_columns)?;
-
-            let ctx =
-                ViewRewriteCtx::new(schema, target_table, target_db_name, old_column, new_column);
-            let sql_changed =
-                rewrite_view_select_for_column_rename(&mut select, &ctx, &[], visiting_views)?;
-
-            let view_column_schema = extract_view_columns(&select, schema)?;
-            let mut final_columns = apply_view_column_rename(view_column_schema, &ctx);
-
-            for (i, indexed_col) in view_columns.iter().enumerate() {
-                if let Some(col) = final_columns.get_mut(i) {
-                    col.name = Some(indexed_col.col_name.as_str().to_string());
-                }
-            }
-
-            let columns_changed = !columns_equivalent(&original_columns, &final_columns);
-
-            if !sql_changed && !columns_changed {
-                return Ok(None);
-            }
-
-            let new_sql = if sql_changed {
-                let new_stmt = ast::Stmt::CreateView {
-                    temporary,
-                    if_not_exists,
-                    view_name,
-                    columns: view_columns,
-                    select: select.clone(),
-                };
-                new_stmt.to_string()
-            } else {
-                view_sql.to_string()
-            };
-
-            Ok(Some(RewrittenView {
-                sql: new_sql,
-                select_stmt: select,
-                columns: final_columns,
-            }))
-        })();
-        visiting_views.remove(&current_view_name);
-        rewrite_result
-    }
-
-    fn apply_view_column_rename(
-        view_columns: ViewColumnSchema,
-        ctx: &ViewRewriteCtx,
-    ) -> crate::alloc::Vec<Column> {
-        let target_norm = ctx.target_table_norm.as_str();
-        let mut columns = view_columns.columns;
-
-        for view_column in &mut columns {
-            if view_column.table_index == usize::MAX {
-                continue;
-            }
-            let table = &view_columns.tables[view_column.table_index];
-            if table_name_matches_target(
-                &table.name,
-                table.db_name.as_deref(),
-                target_norm,
-                &ctx.target_db_norm,
-            ) {
-                if let Some(ref mut name) = view_column.column.name {
-                    if name.as_str().eq_ignore_ascii_case(ctx.old_column) {
-                        *name = ctx.new_column.to_string();
-                    }
-                }
-            }
-        }
-
-        columns
-            .into_iter()
-            .map(|vc| vc.column)
-            .try_collect()
-            .expect(crate::alloc::ALLOC_ERR_MSG)
-    }
-
-    fn view_columns_from_select(
-        select: &ast::Select,
-        schema: &Schema,
-        explicit: &[ast::IndexedColumn],
-    ) -> Result<crate::alloc::Vec<Column>> {
-        let view_column_schema = extract_view_columns(select, schema)?;
-        let mut columns = view_column_schema.flat_columns();
-        for (i, indexed_col) in explicit.iter().enumerate() {
-            if let Some(col) = columns.get_mut(i) {
-                col.name = Some(indexed_col.col_name.as_str().to_string());
-            }
-        }
-        Ok(columns)
-    }
-
-    fn columns_equivalent(left: &[Column], right: &[Column]) -> bool {
-        if left.len() != right.len() {
-            return false;
-        }
-        left.iter().zip(right.iter()).all(|(l, r)| {
-            let l_name = l.name.as_deref().unwrap_or("");
-            let r_name = r.name.as_deref().unwrap_or("");
-            l_name.eq_ignore_ascii_case(r_name)
-        })
-    }
-
-    #[derive(Clone)]
-    struct ViewSourceInfo {
-        qualifiers: Vec<String>,
-        columns_before: HashSet<String>,
-        rename_map: HashMap<String, String>,
-        is_target_table: bool,
-        db_name: Option<String>,
-    }
-
-    impl ViewSourceInfo {
-        fn matches_qualifier(&self, qualifier: &str) -> bool {
-            self.qualifiers.iter().any(|q| q == qualifier)
-        }
-    }
-
-    fn alias_name(alias: &ast::As) -> &str {
-        alias.name().as_str()
-    }
-
-    #[derive(Clone)]
-    struct CteInfo {
-        columns_before: HashSet<String>,
-        rename_map: HashMap<String, String>,
-    }
-
-    struct ViewRewriteCtx<'a> {
-        schema: &'a Schema,
-        target_table: &'a str,
-        target_table_norm: String,
-        target_db_norm: String,
-        old_column: &'a str,
-        old_column_norm: String,
-        new_column: &'a str,
-    }
-
-    impl<'a> ViewRewriteCtx<'a> {
-        fn new(
-            schema: &'a Schema,
-            target_table: &'a str,
-            target_db_name: &'a str,
-            old_column: &'a str,
-            new_column: &'a str,
-        ) -> Self {
-            Self {
-                schema,
-                target_table,
-                target_table_norm: normalize_ident(target_table),
-                target_db_norm: normalize_ident(target_db_name),
-                old_column,
-                old_column_norm: normalize_ident(old_column),
-                new_column,
-            }
-        }
-    }
-
-    fn rewrite_view_select_for_column_rename(
-        select: &mut ast::Select,
-        ctx: &ViewRewriteCtx,
-        outer_scopes: &[&[ViewSourceInfo]],
-        visiting_views: &mut HashSet<String>,
-    ) -> Result<bool> {
-        let mut changed = false;
-
-        let mut ctes: HashMap<String, CteInfo> = HashMap::default();
-        if let Some(ref mut with_clause) = select.with {
-            for cte in &mut with_clause.ctes {
-                let mut before_cols = select_output_columns(&cte.select, ctx, false)?;
-                apply_explicit_column_names(&mut before_cols, &cte.columns);
-                let cte_changed = rewrite_view_select_for_column_rename(
-                    &mut cte.select,
-                    ctx,
-                    &[],
-                    visiting_views,
-                )?;
-                changed |= cte_changed;
-                let mut after_cols = select_output_columns(&cte.select, ctx, true)?;
-                apply_explicit_column_names(&mut after_cols, &cte.columns);
-                let rename_map = build_rename_map(&before_cols, &after_cols, &ctx.old_column_norm);
-                ctes.insert(
-                    normalize_ident(cte.tbl_name.as_str()),
-                    CteInfo {
-                        columns_before: before_cols
-                            .into_iter()
-                            .map(|c| normalize_ident(&c))
-                            .collect(),
-                        rename_map,
-                    },
-                );
-            }
-        }
-
-        let mut scope_sources = rewrite_one_select_for_column_rename(
-            &mut select.body.select,
-            ctx,
-            &ctes,
-            outer_scopes,
-            &mut changed,
-            visiting_views,
-        )?;
-
-        for compound in &mut select.body.compounds {
-            let compound_sources = rewrite_one_select_for_column_rename(
-                &mut compound.select,
-                ctx,
-                &ctes,
-                outer_scopes,
-                &mut changed,
-                visiting_views,
-            )?;
-            if scope_sources.is_none() {
-                scope_sources = compound_sources;
-            }
-        }
-
-        if let Some(ref sources) = scope_sources {
-            for sorted_col in &mut select.order_by {
-                rewrite_expr_in_scope(
-                    &mut sorted_col.expr,
-                    sources,
-                    outer_scopes,
-                    ctx,
-                    &mut changed,
-                    visiting_views,
-                )?;
-            }
-            if let Some(ref mut limit) = select.limit {
-                rewrite_expr_in_scope(
-                    &mut limit.expr,
-                    sources,
-                    outer_scopes,
-                    ctx,
-                    &mut changed,
-                    visiting_views,
-                )?;
-                if let Some(ref mut offset) = limit.offset {
-                    rewrite_expr_in_scope(
-                        offset,
-                        sources,
-                        outer_scopes,
-                        ctx,
-                        &mut changed,
-                        visiting_views,
-                    )?;
-                }
-            }
-        }
-
-        Ok(changed)
-    }
-
-    fn rewrite_one_select_for_column_rename(
-        one_select: &mut ast::OneSelect,
-        ctx: &ViewRewriteCtx,
-        ctes: &HashMap<String, CteInfo>,
-        outer_scopes: &[&[ViewSourceInfo]],
-        changed: &mut bool,
-        visiting_views: &mut HashSet<String>,
-    ) -> Result<Option<Vec<ViewSourceInfo>>> {
-        match one_select {
-            ast::OneSelect::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                window_clause,
-                ..
-            } => {
-                let sources = if let Some(ref mut from_clause) = from {
-                    rewrite_from_clause_for_column_rename(
-                        from_clause,
-                        ctx,
-                        ctes,
-                        outer_scopes,
-                        changed,
-                        visiting_views,
-                    )?
-                } else {
-                    Vec::new()
-                };
-
-                for col in columns {
-                    if let ast::ResultColumn::Expr(expr, _) = col {
-                        rewrite_expr_in_scope(
-                            expr,
-                            &sources,
-                            outer_scopes,
-                            ctx,
-                            changed,
-                            visiting_views,
-                        )?;
-                    }
-                }
-
-                if let Some(ref mut where_expr) = where_clause {
-                    rewrite_expr_in_scope(
-                        where_expr,
-                        &sources,
-                        outer_scopes,
-                        ctx,
-                        changed,
-                        visiting_views,
-                    )?;
-                }
-
-                if let Some(ref mut group_by) = group_by {
-                    for expr in &mut group_by.exprs {
-                        rewrite_expr_in_scope(
-                            expr,
-                            &sources,
-                            outer_scopes,
-                            ctx,
-                            changed,
-                            visiting_views,
-                        )?;
-                    }
-                    if let Some(ref mut having_expr) = group_by.having {
-                        rewrite_expr_in_scope(
-                            having_expr,
-                            &sources,
-                            outer_scopes,
-                            ctx,
-                            changed,
-                            visiting_views,
-                        )?;
-                    }
-                }
-
-                for window_def in window_clause {
-                    for expr in &mut window_def.window.partition_by {
-                        rewrite_expr_in_scope(
-                            expr,
-                            &sources,
-                            outer_scopes,
-                            ctx,
-                            changed,
-                            visiting_views,
-                        )?;
-                    }
-                    for sorted in &mut window_def.window.order_by {
-                        rewrite_expr_in_scope(
-                            &mut sorted.expr,
-                            &sources,
-                            outer_scopes,
-                            ctx,
-                            changed,
-                            visiting_views,
-                        )?;
-                    }
-                }
-
-                Ok(Some(sources))
-            }
-            ast::OneSelect::Values(values) => {
-                for row in values {
-                    for expr in row {
-                        rewrite_expr_in_scope(
-                            expr,
-                            &[],
-                            outer_scopes,
-                            ctx,
-                            changed,
-                            visiting_views,
-                        )?;
-                    }
-                }
-                Ok(None)
-            }
-        }
-    }
-
-    fn rewrite_from_clause_for_column_rename(
-        from_clause: &mut ast::FromClause,
-        ctx: &ViewRewriteCtx,
-        ctes: &HashMap<String, CteInfo>,
-        outer_scopes: &[&[ViewSourceInfo]],
-        changed: &mut bool,
-        visiting_views: &mut HashSet<String>,
-    ) -> Result<Vec<ViewSourceInfo>> {
-        let mut sources = Vec::new();
-        let first_source = rewrite_select_table_for_column_rename(
-            &mut from_clause.select,
-            &[],
-            ctx,
-            ctes,
-            outer_scopes,
-            changed,
-            visiting_views,
-        )?;
-        sources.push(first_source);
-
-        for join in &mut from_clause.joins {
-            let right_source = rewrite_select_table_for_column_rename(
-                &mut join.table,
-                &sources,
-                ctx,
-                ctes,
-                outer_scopes,
-                changed,
-                visiting_views,
-            )?;
-            sources.push(right_source);
-            let (right_source, left_sources) = sources
-                .split_last()
-                .expect("sources should include the right-hand side join source");
-            if let Some(ref mut constraint) = join.constraint {
-                match constraint {
-                    ast::JoinConstraint::On(expr) => {
-                        rewrite_expr_in_scope(
-                            expr,
-                            &sources,
-                            outer_scopes,
-                            ctx,
-                            changed,
-                            visiting_views,
-                        )?;
-                    }
-                    ast::JoinConstraint::Using(cols) => {
-                        *changed |= rewrite_using_columns(
-                            cols,
-                            left_sources,
-                            right_source,
-                            &ctx.old_column_norm,
-                            ctx.new_column,
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok(sources)
-    }
-
-    fn rewrite_select_table_for_column_rename(
-        select_table: &mut ast::SelectTable,
-        visible_sources: &[ViewSourceInfo],
-        ctx: &ViewRewriteCtx,
-        ctes: &HashMap<String, CteInfo>,
-        outer_scopes: &[&[ViewSourceInfo]],
-        changed: &mut bool,
-        visiting_views: &mut HashSet<String>,
-    ) -> Result<ViewSourceInfo> {
-        match select_table {
-            ast::SelectTable::Table(tbl_name, alias, _) => {
-                let table_name_norm = normalize_ident(tbl_name.name.as_str());
-                let table_db_norm = tbl_name
-                    .db_name
-                    .as_ref()
-                    .map(|db| normalize_ident(db.as_str()));
-                let mut qualifiers = Vec::new();
-                qualifiers.push(table_name_norm.clone());
-                if let Some(ref alias) = alias {
-                    qualifiers.push(normalize_ident(alias_name(alias)));
-                }
-                if table_db_norm.is_none() {
-                    if let Some(cte) = ctes.get(&table_name_norm) {
-                        return Ok(ViewSourceInfo {
-                            qualifiers,
-                            columns_before: cte.columns_before.clone(),
-                            rename_map: cte.rename_map.clone(),
-                            is_target_table: false,
-                            db_name: None,
-                        });
-                    }
-                }
-
-                let is_local = table_db_norm
-                    .as_deref()
-                    .is_none_or(|db| db == ctx.target_db_norm);
-
-                if is_local {
-                    if let Some(view) = ctx.schema.views.get(&table_name_norm) {
-                        let columns_before = view
-                            .columns
-                            .iter()
-                            .filter_map(|col| col.name.clone())
-                            .map(|name| normalize_ident(&name))
-                            .collect();
-
-                        let mut rename_map = HashMap::default();
-                        if let Some(rewritten) = rewrite_view_sql_for_column_rename_inner(
-                            &view.sql,
-                            ctx.schema,
-                            ctx.target_table,
-                            &ctx.target_db_norm,
-                            ctx.old_column,
-                            ctx.new_column,
-                            visiting_views,
-                        )? {
-                            rename_map = build_rename_map_from_columns(
-                                &view.columns,
-                                &rewritten.columns,
-                                &ctx.old_column_norm,
-                            );
-                        }
-
-                        return Ok(ViewSourceInfo {
-                            qualifiers,
-                            columns_before,
-                            rename_map,
-                            is_target_table: false,
-                            db_name: table_db_norm,
-                        });
-                    }
-                }
-                let is_target = table_name_matches_target(
-                    &table_name_norm,
-                    table_db_norm.as_deref(),
-                    &ctx.target_table_norm,
-                    &ctx.target_db_norm,
-                );
-                let columns_before = if is_local {
-                    table_source_columns(ctx.schema, &table_name_norm)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|c| normalize_ident(&c))
-                        .collect()
-                } else {
-                    HashSet::default()
-                };
-
-                Ok(ViewSourceInfo {
-                    qualifiers,
-                    columns_before,
-                    rename_map: HashMap::default(),
-                    is_target_table: is_target,
-                    db_name: table_db_norm,
-                })
-            }
-            ast::SelectTable::Select(select, alias) => {
-                let before_cols = select_output_columns(select, ctx, false)?;
-                *changed |=
-                    rewrite_view_select_for_column_rename(select, ctx, &[], visiting_views)?;
-                let after_cols = select_output_columns(select, ctx, true)?;
-                let rename_map = build_rename_map(&before_cols, &after_cols, &ctx.old_column_norm);
-                let qualifiers = alias
-                    .as_ref()
-                    .map(|alias| vec![normalize_ident(alias_name(alias))])
-                    .unwrap_or_default();
-                Ok(ViewSourceInfo {
-                    qualifiers,
-                    columns_before: before_cols
-                        .into_iter()
-                        .map(|c| normalize_ident(&c))
-                        .collect(),
-                    rename_map,
-                    is_target_table: false,
-                    db_name: None,
-                })
-            }
-            ast::SelectTable::Sub(from_clause, alias) => {
-                let before_cols = from_clause_output_columns(from_clause, ctx, false)?;
-                let _ = rewrite_from_clause_for_column_rename(
-                    from_clause,
-                    ctx,
-                    ctes,
-                    outer_scopes,
-                    changed,
-                    visiting_views,
-                )?;
-                let after_cols = from_clause_output_columns(from_clause, ctx, true)?;
-                let rename_map = build_rename_map(&before_cols, &after_cols, &ctx.old_column_norm);
-                let qualifiers = alias
-                    .as_ref()
-                    .map(|alias| vec![normalize_ident(alias_name(alias))])
-                    .unwrap_or_default();
-                Ok(ViewSourceInfo {
-                    qualifiers,
-                    columns_before: before_cols
-                        .into_iter()
-                        .map(|c| normalize_ident(&c))
-                        .collect(),
-                    rename_map,
-                    is_target_table: false,
-                    db_name: None,
-                })
-            }
-            ast::SelectTable::TableCall(_, args, alias) => {
-                for arg in args {
-                    rewrite_expr_in_scope(
-                        arg,
-                        visible_sources,
-                        outer_scopes,
-                        ctx,
-                        changed,
-                        visiting_views,
-                    )?;
-                }
-                let qualifiers = alias
-                    .as_ref()
-                    .map(|alias| vec![normalize_ident(alias_name(alias))])
-                    .unwrap_or_default();
-                Ok(ViewSourceInfo {
-                    qualifiers,
-                    columns_before: HashSet::default(),
-                    rename_map: HashMap::default(),
-                    is_target_table: false,
-                    db_name: None,
-                })
-            }
-        }
-    }
-
-    fn rewrite_expr_in_scope(
-        expr: &mut ast::Expr,
-        sources: &[ViewSourceInfo],
-        outer_scopes: &[&[ViewSourceInfo]],
-        ctx: &ViewRewriteCtx,
-        changed: &mut bool,
-        visiting_views: &mut HashSet<String>,
-    ) -> Result<()> {
-        let mut outer_scopes_for_subqueries: Vec<&[ViewSourceInfo]> =
-            Vec::with_capacity(outer_scopes.len() + 1);
-        if !sources.is_empty() {
-            outer_scopes_for_subqueries.push(sources);
-        }
-        outer_scopes_for_subqueries.extend_from_slice(outer_scopes);
-        walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-            if rewrite_expr_column_ref_view(
-                e,
-                sources,
-                outer_scopes,
-                &ctx.target_db_norm,
-                &ctx.old_column_norm,
-                ctx.new_column,
-            ) {
-                *changed = true;
-            }
-            match e {
-                ast::Expr::Subquery(select) | ast::Expr::Exists(select) => {
-                    if rewrite_view_select_for_column_rename(
-                        select,
-                        ctx,
-                        outer_scopes_for_subqueries.as_slice(),
-                        visiting_views,
-                    )? {
-                        *changed = true;
-                    }
-                }
-                ast::Expr::InSelect { rhs, .. } => {
-                    if rewrite_view_select_for_column_rename(
-                        rhs,
-                        ctx,
-                        outer_scopes_for_subqueries.as_slice(),
-                        visiting_views,
-                    )? {
-                        *changed = true;
-                    }
-                }
-                _ => {}
-            }
-            Ok(WalkControl::Continue)
-        })?;
-        Ok(())
-    }
-
-    fn rewrite_expr_column_ref_view(
-        expr: &mut ast::Expr,
-        sources: &[ViewSourceInfo],
-        outer_scopes: &[&[ViewSourceInfo]],
-        target_db_norm: &str,
-        old_column_norm: &str,
-        new_column: &str,
-    ) -> bool {
-        let apply_rename = |source: &ViewSourceInfo, set_name: &mut dyn FnMut(String)| {
-            if source.is_target_table {
-                set_name(new_column.to_string());
-                return true;
-            }
-            if let Some(mapped) = source.rename_map.get(old_column_norm) {
-                set_name(mapped.to_string());
-                return true;
-            }
-            false
-        };
-
-        match expr {
-            ast::Expr::Qualified(ns, col) => {
-                let ns_norm = normalize_ident(ns.as_str());
-                if !col.as_str().eq_ignore_ascii_case(old_column_norm) {
-                    return false;
-                }
-                let (source, local_ambiguous) =
-                    resolve_qualified(sources, &ns_norm, target_db_norm);
-                if let Some(source) = source {
-                    return apply_rename(source, &mut |name| {
-                        *col = ast::Name::exact(name);
-                    });
-                }
-                if local_ambiguous {
-                    return false;
-                }
-                for scope in outer_scopes {
-                    let (source, ambiguous) = resolve_qualified(scope, &ns_norm, target_db_norm);
-                    if let Some(source) = source {
-                        return apply_rename(source, &mut |name| {
-                            *col = ast::Name::exact(name);
-                        });
-                    }
-                    if ambiguous {
-                        return false;
-                    }
-                }
-            }
-            ast::Expr::DoublyQualified(schema, ns, col) => {
-                let schema_norm = normalize_ident(schema.as_str());
-                if schema_norm != target_db_norm {
-                    return false;
-                }
-                let ns_norm = normalize_ident(ns.as_str());
-                if !col.as_str().eq_ignore_ascii_case(old_column_norm) {
-                    return false;
-                }
-                let (source, local_ambiguous) = resolve_qualified(sources, &ns_norm, &schema_norm);
-                if let Some(source) = source {
-                    return apply_rename(source, &mut |name| {
-                        *col = ast::Name::exact(name);
-                    });
-                }
-                if local_ambiguous {
-                    return false;
-                }
-                for scope in outer_scopes {
-                    let (source, ambiguous) = resolve_qualified(scope, &ns_norm, &schema_norm);
-                    if let Some(source) = source {
-                        return apply_rename(source, &mut |name| {
-                            *col = ast::Name::exact(name);
-                        });
-                    }
-                    if ambiguous {
-                        return false;
-                    }
-                }
-            }
-            ast::Expr::Id(col) | ast::Expr::Name(col) => {
-                if !col.as_str().eq_ignore_ascii_case(old_column_norm) {
-                    return false;
-                }
-                let col_norm = normalize_ident(col.as_str());
-                let (source, local_ambiguous) = resolve_unqualified(sources, &col_norm);
-                if let Some(source) = source {
-                    return apply_rename(source, &mut |name| {
-                        *expr = ast::Expr::Id(ast::Name::exact(name));
-                    });
-                }
-                if local_ambiguous {
-                    return false;
-                }
-                for scope in outer_scopes {
-                    let (source, ambiguous) = resolve_unqualified(scope, &col_norm);
-                    if let Some(source) = source {
-                        return apply_rename(source, &mut |name| {
-                            *expr = ast::Expr::Id(ast::Name::exact(name));
-                        });
-                    }
-                    if ambiguous {
-                        return false;
-                    }
-                }
-            }
-            _ => {}
-        }
-        false
-    }
-
-    fn resolve_unqualified<'a>(
-        candidates: &'a [ViewSourceInfo],
-        old_column_norm: &str,
-    ) -> (Option<&'a ViewSourceInfo>, bool) {
-        let mut matches = candidates
-            .iter()
-            .filter(|s| s.columns_before.contains(old_column_norm));
-        let Some(first) = matches.next() else {
-            return (None, false);
-        };
-        if matches.next().is_some() {
-            return (None, true);
-        }
-        (Some(first), false)
-    }
-
-    fn resolve_qualified<'a>(
-        candidates: &'a [ViewSourceInfo],
-        qualifier: &str,
-        target_db_norm: &str,
-    ) -> (Option<&'a ViewSourceInfo>, bool) {
-        let mut matches = candidates.iter().filter(|s| {
-            s.matches_qualifier(qualifier)
-                && s.db_name.as_deref().is_none_or(|db| db == target_db_norm)
-        });
-        let Some(first) = matches.next() else {
-            return (None, false);
-        };
-        if matches.next().is_some() {
-            return (None, true);
-        }
-        (Some(first), false)
-    }
-
-    fn rewrite_using_columns(
-        cols: &mut [ast::Name],
-        left_sources: &[ViewSourceInfo],
-        right: &ViewSourceInfo,
-        old_column_norm: &str,
-        new_column: &str,
-    ) -> bool {
-        let mut changed = false;
-        let left_map = left_sources
-            .iter()
-            .find_map(|source| source.rename_map.get(old_column_norm));
-        let left_has_target = left_sources.iter().any(|source| source.is_target_table);
-        let right_map = right.rename_map.get(old_column_norm);
-        let should_rename =
-            left_has_target || right.is_target_table || left_map.is_some() || right_map.is_some();
-        if !should_rename {
-            return false;
-        }
-        let replacement = left_map
-            .or(right_map)
-            .map(|s| s.as_str())
-            .unwrap_or(new_column);
-
-        for col in cols {
-            if col.as_str().eq_ignore_ascii_case(old_column_norm) {
-                *col = ast::Name::exact(replacement.to_string());
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    fn select_output_columns(
-        select: &ast::Select,
-        ctx: &ViewRewriteCtx,
-        apply_rename: bool,
-    ) -> Result<Vec<String>> {
-        let view_columns = extract_view_columns(select, ctx.schema)?;
-        let mut columns = view_columns.columns;
-        if apply_rename {
-            let target_norm = ctx.target_table_norm.as_str();
-            for view_column in &mut columns {
-                if view_column.table_index == usize::MAX {
-                    continue;
-                }
-                let table = &view_columns.tables[view_column.table_index];
-                if table_name_matches_target(
-                    &table.name,
-                    table.db_name.as_deref(),
-                    target_norm,
-                    &ctx.target_db_norm,
-                ) {
-                    if let Some(ref mut name) = view_column.column.name {
-                        if name.as_str().eq_ignore_ascii_case(ctx.old_column) {
-                            *name = ctx.new_column.to_string();
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(columns
-            .into_iter()
-            .map(|vc| vc.column.name.unwrap_or_else(|| "?".to_string()))
-            .collect())
-    }
-
-    fn apply_explicit_column_names(columns: &mut [String], explicit: &[ast::IndexedColumn]) {
-        for (i, indexed_col) in explicit.iter().enumerate() {
-            if let Some(col) = columns.get_mut(i) {
-                *col = indexed_col.col_name.as_str().to_string();
-            }
-        }
-    }
-
-    fn from_clause_output_columns(
-        from_clause: &ast::FromClause,
-        ctx: &ViewRewriteCtx,
-        apply_rename: bool,
-    ) -> Result<Vec<String>> {
-        let dummy_select = ast::Select {
-            with: None,
-            body: ast::SelectBody {
-                select: ast::OneSelect::Select {
-                    distinctness: None,
-                    columns: vec![ast::ResultColumn::Star],
-                    from: Some(from_clause.clone()),
-                    where_clause: None,
-                    group_by: None,
-                    window_clause: Vec::new(),
-                },
-                compounds: Vec::new(),
-            },
-            order_by: Vec::new(),
-            limit: None,
-        };
-        select_output_columns(&dummy_select, ctx, apply_rename)
-    }
-
-    fn build_rename_map(
-        before_cols: &[String],
-        after_cols: &[String],
-        old_column_norm: &str,
-    ) -> HashMap<String, String> {
-        let mut map = HashMap::default();
-        for (before, after) in before_cols.iter().zip(after_cols.iter()) {
-            if before.as_str().eq_ignore_ascii_case(old_column_norm)
-                && !after.as_str().eq_ignore_ascii_case(before.as_str())
-            {
-                map.insert(old_column_norm.to_string(), after.to_string());
-            }
-        }
-        map
-    }
-
-    fn build_rename_map_from_columns(
-        before_cols: &[Column],
-        after_cols: &[Column],
-        old_column_norm: &str,
-    ) -> HashMap<String, String> {
-        if before_cols.len() != after_cols.len() {
-            return HashMap::default();
-        }
-        let mut map = HashMap::default();
-        for (before, after) in before_cols.iter().zip(after_cols.iter()) {
-            let Some(before_name) = before.name.as_ref() else {
-                continue;
-            };
-            let Some(after_name) = after.name.as_ref() else {
-                continue;
-            };
-            if before_name.as_str().eq_ignore_ascii_case(old_column_norm)
-                && !after_name
-                    .as_str()
-                    .eq_ignore_ascii_case(before_name.as_str())
-            {
-                map.insert(old_column_norm.to_string(), after_name.to_string());
-            }
-        }
-        map
-    }
-
-    fn table_name_matches_target(
-        table_name: &str,
-        table_db: Option<&str>,
-        target_table_norm: &str,
-        target_db_norm: &str,
-    ) -> bool {
-        if !table_name.eq_ignore_ascii_case(target_table_norm) {
-            return false;
-        }
-        match table_db {
-            None => true,
-            Some(db) => db.eq_ignore_ascii_case(target_db_norm),
-        }
-    }
-
-    fn table_source_columns(schema: &Schema, table_name: &str) -> Option<Vec<String>> {
-        if let Some(table) = schema.get_table(table_name) {
-            return Some(
-                table
-                    .columns()
-                    .iter()
-                    .filter_map(|col| col.name.clone())
-                    .collect(),
-            );
-        }
-        let table_norm = normalize_ident(table_name);
-        if let Some(view) = schema.views.get(&table_norm) {
-            return Some(
-                view.columns
-                    .iter()
-                    .filter_map(|col| col.name.clone())
-                    .collect(),
-            );
-        }
-        None
-    }
-}
-
-pub use rename_column_view::{rewrite_view_sql_for_column_rename, RewrittenView};
-
-/// Rewrite table-qualified column references in a CHECK constraint expression,
-/// replacing the table name from `from` to `to`. For example, `t1.a > 0` becomes
-/// `t2.a > 0` when renaming t1 to t2. This matches SQLite 3.49.1+ behavior which
-/// rewrites qualified refs during ALTER TABLE RENAME instead of rejecting them.
-pub fn rewrite_check_expr_table_refs(expr: &mut ast::Expr, from: &str, to: &str) {
-    let _ = walk_expr_mut(
-        expr,
-        &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
-            match e {
-                ast::Expr::Qualified(tbl, col) => {
-                    if tbl.as_str().eq_ignore_ascii_case(from) {
-                        let col = col.clone();
-                        *e = ast::Expr::Qualified(ast::Name::exact(to.to_owned()), col);
-                    }
-                }
-                ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
-                    rewrite_select_table_refs(select, from, to);
-                }
-                ast::Expr::InSelect { rhs, .. } => {
-                    rewrite_select_table_refs(rhs, from, to);
-                }
-                ast::Expr::InTable { rhs, .. } => {
-                    if rhs.name.as_str().eq_ignore_ascii_case(from) {
-                        rhs.name = ast::Name::exact(to.to_owned());
-                    }
-                }
-                _ => {}
-            }
-            Ok(WalkControl::Continue)
-        },
-    );
-}
-
-/// Update a column-level REFERENCES <tbl>(col,...) constraint
-pub fn rewrite_column_references_if_needed(
-    col: &mut ast::ColumnDefinition,
-    table: &str,
-    from: &str,
-    to: &str,
-) -> Result<()> {
-    for cc in &mut col.constraints {
-        match &mut cc.constraint {
-            ast::ColumnConstraint::ForeignKey { clause, .. } => {
-                rewrite_fk_parent_cols_if_self_ref(clause, table, from, to);
-            }
-            ast::ColumnConstraint::Check { expr, source } => {
-                rename_identifiers(expr, from, to);
-                // The captured source text no longer matches the rewritten
-                // expression.
-                *source = None;
-            }
-            ast::ColumnConstraint::Generated { expr, .. } => {
-                rename_identifiers(expr, from, to);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// For a column definition like `parent_id REFERENCES parent(old_col)`, update
-/// the referenced parent column names when another table renames
-/// `old_col -> new_col`.
-pub fn rewrite_column_level_fk_parent_columns_if_needed(
-    col: &mut ast::ColumnDefinition,
-    table: &str,
-    from: &str,
-    to: &str,
-) {
-    for cc in &mut col.constraints {
-        if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
-            rewrite_fk_parent_cols_if_self_ref(clause, table, from, to);
-        }
-    }
-}
-
-/// If a FK REFERENCES targets `old_tbl`, change it to `new_tbl`
-pub fn rewrite_fk_parent_table_if_needed(
-    clause: &mut ast::ForeignKeyClause,
-    old_tbl: &str,
-    new_tbl: &str,
-) -> bool {
-    if clause.tbl_name.as_str().eq_ignore_ascii_case(old_tbl) {
-        clause.tbl_name = ast::Name::exact(new_tbl.to_owned());
-        return true;
-    }
-    false
-}
-
-/// For inline REFERENCES tbl in a column definition.
-pub fn rewrite_inline_col_fk_target_if_needed(
-    col: &mut ast::ColumnDefinition,
-    old_tbl: &str,
-    new_tbl: &str,
-) -> bool {
-    let mut changed = false;
-    for cc in &mut col.constraints {
-        if let ast::NamedColumnConstraint {
-            constraint: ast::ColumnConstraint::ForeignKey { clause, .. },
-            ..
-        } = cc
-        {
-            changed |= rewrite_fk_parent_table_if_needed(clause, old_tbl, new_tbl);
-        }
-    }
-    changed
-}
-
-/// Rewrite table name references inside a trigger's body commands for ALTER TABLE RENAME.
-/// Updates tbl_name fields in INSERT/UPDATE/DELETE commands and table references
-/// in FROM clauses and qualified expressions throughout the trigger body.
-pub fn rewrite_trigger_cmd_table_refs(cmd: &mut ast::TriggerCmd, old_tbl: &str, new_tbl: &str) {
-    match cmd {
-        ast::TriggerCmd::Update {
-            tbl_name,
-            sets,
-            from,
-            where_clause,
-            ..
-        } => {
-            if tbl_name.as_str().eq_ignore_ascii_case(old_tbl) {
-                *tbl_name = ast::Name::exact(new_tbl.to_owned());
-            }
-            for set in sets {
-                rewrite_check_expr_table_refs(&mut set.expr, old_tbl, new_tbl);
-            }
-            if let Some(ref mut from) = from {
-                rewrite_from_clause_table_refs(from, old_tbl, new_tbl);
-            }
-            if let Some(ref mut wc) = where_clause {
-                rewrite_check_expr_table_refs(wc, old_tbl, new_tbl);
-            }
-        }
-        ast::TriggerCmd::Insert {
-            tbl_name,
-            select,
-            upsert,
-            ..
-        } => {
-            if tbl_name.as_str().eq_ignore_ascii_case(old_tbl) {
-                *tbl_name = ast::Name::exact(new_tbl.to_owned());
-            }
-            rewrite_select_table_refs(select, old_tbl, new_tbl);
-            if let Some(ref mut upsert) = upsert {
-                rewrite_upsert_table_refs(upsert, old_tbl, new_tbl);
-            }
-        }
-        ast::TriggerCmd::Delete {
-            tbl_name,
-            where_clause,
-        } => {
-            if tbl_name.as_str().eq_ignore_ascii_case(old_tbl) {
-                *tbl_name = ast::Name::exact(new_tbl.to_owned());
-            }
-            if let Some(ref mut wc) = where_clause {
-                rewrite_check_expr_table_refs(wc, old_tbl, new_tbl);
-            }
-        }
-        ast::TriggerCmd::Select(select) => {
-            rewrite_select_table_refs(select, old_tbl, new_tbl);
-        }
-    }
-}
-
-/// Collect the names by which each result column of a single SELECT arm can be
-/// referenced from ORDER BY. Mirrors the set of identifiers SQLite would
-/// consider when resolving a bare ORDER BY identifier against that arm's
-/// output column list.
-pub(crate) fn output_column_aliases(one_select: &ast::OneSelect) -> Vec<String> {
-    let ast::OneSelect::Select { columns, .. } = one_select else {
-        return Vec::new();
-    };
-    columns
-        .iter()
-        .filter_map(|col| match col {
-            ast::ResultColumn::Expr(_, Some(alias)) => Some(normalize_ident(alias.name().as_str())),
-            ast::ResultColumn::Expr(expr, None) => match expr.as_ref() {
-                ast::Expr::Id(name) | ast::Expr::Name(name) => Some(normalize_ident(name.as_str())),
-                ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                    Some(normalize_ident(col.as_str()))
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
-}
-
-/// Returns true when `expr` is a bare identifier that names the renamed column
-/// and resolves to one of the SELECT's output column aliases (in the body or
-/// any compound arm). Per SQLite's ORDER BY resolution rules, such a reference
-/// is to the alias label, not to a FROM-clause column, so a column rename
-/// must leave it alone.
-///
-/// Cheap in the common case: short-circuits before scanning aliases when the
-/// expr is not a bare identifier or does not match `old_col`.
-pub(crate) fn is_order_by_alias_ref(
-    body: &ast::SelectBody,
-    expr: &ast::Expr,
-    old_col: &str,
-) -> bool {
-    let name = match expr {
-        ast::Expr::Id(n) | ast::Expr::Name(n) => n.as_str(),
-        _ => return false,
-    };
-    if !name.eq_ignore_ascii_case(old_col) {
-        return false;
-    }
-    one_select_has_explicit_alias(&body.select, name)
-        || body
-            .compounds
-            .iter()
-            .any(|c| one_select_has_explicit_alias(&c.select, name))
-}
-
-// Only user-provided aliases (`AS x` or elided form) block ORDER BY rewriting.
-// `As::ImplicitColumnName` is synthesized by the parser from the original
-// expression text to label unaliased columns and is decoupled from the
-// underlying expression — it must not be treated as an alias for rename
-// purposes, since SQLite rewrites such ORDER BY refs along with the column.
-fn one_select_has_explicit_alias(one_select: &ast::OneSelect, name: &str) -> bool {
-    let ast::OneSelect::Select { columns, .. } = one_select else {
-        return false;
-    };
-    columns.iter().any(|col| match col {
-        ast::ResultColumn::Expr(_, Some(alias)) if alias.is_explicit() => {
-            alias.name().as_str().eq_ignore_ascii_case(name)
-        }
-        _ => false,
-    })
-}
-
-/// Scope-aware version of `rewrite_select_column_refs` that checks table qualifiers.
-fn rewrite_select_column_refs_scoped(
-    select: &mut ast::Select,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    new_col: &str,
-    target_qualifiers: &mut Vec<String>,
-) {
-    if let Some(with_clause) = &mut select.with {
-        for cte in &mut with_clause.ctes {
-            rewrite_select_column_refs_scoped(
-                &mut cte.select,
-                target_table,
-                trigger_table,
-                old_col,
-                new_col,
-                target_qualifiers,
-            );
-        }
-    }
-
-    rewrite_one_select_column_refs_scoped(
-        &mut select.body.select,
-        target_table,
-        trigger_table,
-        old_col,
-        new_col,
-        target_qualifiers,
-    );
-    for compound in &mut select.body.compounds {
-        rewrite_one_select_column_refs_scoped(
-            &mut compound.select,
-            target_table,
-            trigger_table,
-            old_col,
-            new_col,
-            target_qualifiers,
-        );
-    }
-    // ORDER BY is in the same scope as the body's FROM
-    let added = match &select.body.select {
-        ast::OneSelect::Select { from, .. } => {
-            let local = from_clause_target_qualifiers(from, target_table);
-            extend_qualifiers_scoped(target_qualifiers, &local)
-        }
-        _ => 0,
-    };
-    let rename_unqualified =
-        !target_qualifiers.is_empty() || target_table.eq_ignore_ascii_case(trigger_table);
-    // Per SQLite's ORDER BY resolution rules, a bare identifier matching an
-    // output column alias is treated as that alias, not as a FROM-clause
-    // column reference. Such a reference must not be rewritten — the alias
-    // label is independent of the renamed table column.
-    let body = &select.body;
-    for col in &mut select.order_by {
-        if is_order_by_alias_ref(body, &col.expr, old_col) {
-            continue;
-        }
-        rename_identifiers_scoped_inner(
-            &mut col.expr,
-            target_table,
-            trigger_table,
-            old_col,
-            new_col,
-            rename_unqualified,
-            Some(target_qualifiers),
-        );
-    }
-    if let Some(limit) = &mut select.limit {
-        rename_identifiers_scoped_inner(
-            &mut limit.expr,
-            target_table,
-            trigger_table,
-            old_col,
-            new_col,
-            rename_unqualified,
-            Some(target_qualifiers),
-        );
-        if let Some(offset) = &mut limit.offset {
-            rename_identifiers_scoped_inner(
-                offset,
-                target_table,
-                trigger_table,
-                old_col,
-                new_col,
-                rename_unqualified,
-                Some(target_qualifiers),
-            );
-        }
-    }
-    target_qualifiers.truncate(target_qualifiers.len() - added);
-}
-
-fn from_clause_target_qualifiers(
-    from: &Option<ast::FromClause>,
-    target_table: &str,
-) -> Vec<String> {
-    match from {
-        Some(from_clause) => from_clause_target_qualifiers_inner(from_clause, target_table),
-        None => Vec::new(),
-    }
-}
-
-fn from_clause_target_qualifiers_inner(
-    from_clause: &ast::FromClause,
-    target_table: &str,
-) -> Vec<String> {
-    let target_table = normalize_ident(target_table);
-    let mut qualifiers = Vec::new();
-    let mut seen = HashSet::default();
-    collect_target_qualifiers(
-        &from_clause.select,
-        &target_table,
-        &mut qualifiers,
-        &mut seen,
-    );
-    for join in &from_clause.joins {
-        collect_target_qualifiers(&join.table, &target_table, &mut qualifiers, &mut seen);
-    }
-    qualifiers
-}
-
-fn collect_target_qualifiers(
-    st: &ast::SelectTable,
-    target_table: &str,
-    qualifiers: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-) {
-    let ast::SelectTable::Table(name, alias, _) = st else {
-        return;
-    };
-    if !name.name.as_str().eq_ignore_ascii_case(target_table) {
-        return;
-    }
-
-    if seen.insert(target_table.to_string()) {
-        qualifiers.push(target_table.to_string());
-    }
-    if let Some(alias) = alias {
-        let alias_norm = normalize_ident(alias.name().as_str());
-        if seen.insert(alias_norm.clone()) {
-            qualifiers.push(alias_norm);
-        }
-    }
-}
-
-fn rewrite_one_select_column_refs_scoped(
-    one: &mut ast::OneSelect,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    new_col: &str,
-    target_qualifiers: &mut Vec<String>,
-) {
-    match one {
-        ast::OneSelect::Select {
-            from,
-            where_clause,
-            columns,
-            group_by,
-            window_clause,
-            ..
-        } => {
-            // Check if FROM clause references the target table to determine
-            // whether unqualified Expr::Id should be renamed in this scope
-            let local = from_clause_target_qualifiers(from, target_table);
-            let added = extend_qualifiers_scoped(target_qualifiers, &local);
-
-            let rename_unqualified =
-                !target_qualifiers.is_empty() || target_table.eq_ignore_ascii_case(trigger_table);
-
-            if let Some(ref mut from) = from {
-                rewrite_from_clause_column_refs_scoped(
-                    from,
-                    target_table,
-                    trigger_table,
-                    old_col,
-                    new_col,
-                    target_qualifiers,
-                );
-            }
-            if let Some(ref mut wc) = where_clause {
-                rename_identifiers_scoped_inner(
-                    wc,
-                    target_table,
-                    trigger_table,
-                    old_col,
-                    new_col,
-                    rename_unqualified,
-                    Some(target_qualifiers),
-                );
-            }
-            for col in columns {
-                if let ast::ResultColumn::Expr(ref mut expr, _) = col {
-                    rename_result_identifiers_scoped(
-                        expr,
-                        target_table,
-                        trigger_table,
-                        old_col,
-                        new_col,
-                        rename_unqualified,
-                        Some(target_qualifiers),
-                    );
-                }
-            }
-            if let Some(ref mut gb) = group_by {
-                for expr in &mut gb.exprs {
-                    rename_identifiers_scoped_inner(
-                        expr,
-                        target_table,
-                        trigger_table,
-                        old_col,
-                        new_col,
-                        rename_unqualified,
-                        Some(target_qualifiers),
-                    );
-                }
-                if let Some(ref mut having) = gb.having {
-                    rename_identifiers_scoped_inner(
-                        having,
-                        target_table,
-                        trigger_table,
-                        old_col,
-                        new_col,
-                        rename_unqualified,
-                        Some(target_qualifiers),
-                    );
-                }
-            }
-            for window_def in window_clause {
-                rewrite_window_column_refs_scoped(
-                    &mut window_def.window,
-                    target_table,
-                    trigger_table,
-                    old_col,
-                    new_col,
-                    target_qualifiers,
-                );
-            }
-            target_qualifiers.truncate(target_qualifiers.len() - added);
-        }
-        ast::OneSelect::Values(rows) => {
-            for row in rows {
-                for expr in row {
-                    rename_identifiers_scoped(expr, target_table, trigger_table, old_col, new_col);
-                }
-            }
-        }
-    }
-}
-
-fn rename_result_identifiers_scoped(
-    expr: &mut ast::Expr,
-    target_table: &str,
-    trigger_table: &str,
-    from: &str,
-    to: &str,
-    rename_unqualified: bool,
-    target_qualifiers: Option<&[String]>,
-) {
-    let is_renaming_trigger_table = target_table.eq_ignore_ascii_case(trigger_table);
-
-    let _ = walk_expr_mut(
-        expr,
-        &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
-            match e {
-                ast::Expr::Exists(_) => return Ok(WalkControl::SkipChildren),
-                ast::Expr::Subquery(select) => {
-                    let mut quals = target_qualifiers.unwrap_or(&[]).to_vec();
-                    rewrite_select_column_refs_scoped(
-                        select,
-                        target_table,
-                        trigger_table,
-                        from,
-                        to,
-                        &mut quals,
-                    );
-                }
-                ast::Expr::InSelect { rhs, .. } => {
-                    let mut quals = target_qualifiers.unwrap_or(&[]).to_vec();
-                    rewrite_select_column_refs_scoped(
-                        rhs,
-                        target_table,
-                        trigger_table,
-                        from,
-                        to,
-                        &mut quals,
-                    );
-                }
-                ast::Expr::Id(ref name) | ast::Expr::Name(ref name)
-                    if rename_unqualified && name.as_str().eq_ignore_ascii_case(from) =>
-                {
-                    *e = ast::Expr::Id(ast::Name::exact(to.to_owned()));
-                }
-                ast::Expr::Qualified(ref tbl, ref col_name)
-                    if col_name.as_str().eq_ignore_ascii_case(from) =>
-                {
-                    let tbl_norm = normalize_ident(tbl.as_str());
-                    let should_rename = if tbl_norm == "new" || tbl_norm == "old" {
-                        is_renaming_trigger_table
-                    } else {
-                        target_qualifiers.is_some_and(|qualifiers| qualifiers.contains(&tbl_norm))
-                            || tbl_norm.eq_ignore_ascii_case(target_table)
-                    };
-                    if should_rename {
-                        let tbl = tbl.clone();
-                        *e = ast::Expr::Qualified(tbl, ast::Name::exact(to.to_owned()));
-                    }
-                }
-                _ => {}
-            }
-            Ok(WalkControl::Continue)
-        },
-    );
-}
-
-fn rewrite_window_column_refs_scoped(
-    window: &mut ast::Window,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    new_col: &str,
-    visible_target_qualifiers: &[String],
-) {
-    let rename_unqualified =
-        !visible_target_qualifiers.is_empty() || target_table.eq_ignore_ascii_case(trigger_table);
-
-    for expr in &mut window.partition_by {
-        rename_identifiers_scoped_inner(
-            expr,
-            target_table,
-            trigger_table,
-            old_col,
-            new_col,
-            rename_unqualified,
-            Some(visible_target_qualifiers),
-        );
-    }
-    for sorted_col in &mut window.order_by {
-        rename_identifiers_scoped_inner(
-            &mut sorted_col.expr,
-            target_table,
-            trigger_table,
-            old_col,
-            new_col,
-            rename_unqualified,
-            Some(visible_target_qualifiers),
-        );
-    }
-}
-
-fn rewrite_from_clause_column_refs_scoped(
-    from: &mut ast::FromClause,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    new_col: &str,
-    target_qualifiers: &mut Vec<String>,
-) {
-    let local = from_clause_target_qualifiers_inner(from, target_table);
-    let added = extend_qualifiers_scoped(target_qualifiers, &local);
-
-    let rename_unqualified =
-        !target_qualifiers.is_empty() || target_table.eq_ignore_ascii_case(trigger_table);
-
-    rewrite_select_table_entry_column_refs_scoped(
-        &mut from.select,
-        target_table,
-        trigger_table,
-        old_col,
-        new_col,
-        target_qualifiers,
-    );
-    for join in &mut from.joins {
-        rewrite_select_table_entry_column_refs_scoped(
-            &mut join.table,
-            target_table,
-            trigger_table,
-            old_col,
-            new_col,
-            target_qualifiers,
-        );
-        if let Some(ast::JoinConstraint::On(ref mut expr)) = join.constraint {
-            rename_identifiers_scoped_inner(
-                expr,
-                target_table,
-                trigger_table,
-                old_col,
-                new_col,
-                rename_unqualified,
-                Some(target_qualifiers),
-            );
-        }
-    }
-    target_qualifiers.truncate(target_qualifiers.len() - added);
-}
-
-fn rewrite_select_table_entry_column_refs_scoped(
-    st: &mut ast::SelectTable,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    new_col: &str,
-    target_qualifiers: &mut Vec<String>,
-) {
-    match st {
-        ast::SelectTable::TableCall(_, ref mut args, _) => {
-            for arg in args {
-                rename_identifiers_scoped_inner(
-                    arg,
-                    target_table,
-                    trigger_table,
-                    old_col,
-                    new_col,
-                    true,
-                    Some(target_qualifiers),
-                );
-            }
-        }
-        ast::SelectTable::Select(ref mut select, _) => {
-            rewrite_select_column_refs_scoped(
-                select,
-                target_table,
-                trigger_table,
-                old_col,
-                new_col,
-                target_qualifiers,
-            );
-        }
-        ast::SelectTable::Sub(ref mut from, _) => {
-            rewrite_from_clause_column_refs_scoped(
-                from,
-                target_table,
-                trigger_table,
-                old_col,
-                new_col,
-                target_qualifiers,
-            );
-        }
-        ast::SelectTable::Table(..) => {}
-    }
-}
-
-/// Push `local` qualifiers that are not already present in `qualifiers`.
-/// Returns the number of elements added so the caller can truncate afterwards (backtracking).
-fn extend_qualifiers_scoped(qualifiers: &mut Vec<String>, local: &[String]) -> usize {
-    let before = qualifiers.len();
-    for qualifier in local {
-        if !qualifiers.iter().any(|q| q == qualifier) {
-            qualifiers.push(qualifier.clone());
-        }
-    }
-    qualifiers.len() - before
-}
-
-fn expr_still_references_renamed_column(
-    expr: &ast::Expr,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    rename_unqualified: bool,
-    visible_target_qualifiers: &[String],
-) -> bool {
-    let mut found = false;
-
-    let _ = walk_expr(expr, &mut |e: &ast::Expr| -> crate::Result<WalkControl> {
-        if found {
-            return Ok(WalkControl::Continue);
-        }
-
-        match e {
-            ast::Expr::Subquery(select) | ast::Expr::Exists(select) => {
-                let mut quals = visible_target_qualifiers.to_vec();
-                found = select_still_references_renamed_column(
-                    select,
-                    target_table,
-                    trigger_table,
-                    old_col,
-                    &mut quals,
-                );
-            }
-            ast::Expr::InSelect { rhs, .. } => {
-                let mut quals = visible_target_qualifiers.to_vec();
-                found = select_still_references_renamed_column(
-                    rhs,
-                    target_table,
-                    trigger_table,
-                    old_col,
-                    &mut quals,
-                );
-            }
-            ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col) => {
-                if col.as_str().eq_ignore_ascii_case(old_col) {
-                    let ns_norm = normalize_ident(ns.as_str());
-                    if ((ns_norm == "new" || ns_norm == "old")
-                        && target_table.eq_ignore_ascii_case(trigger_table))
-                        || visible_target_qualifiers.contains(&ns_norm)
-                        || (target_table.eq_ignore_ascii_case(trigger_table)
-                            && ns_norm.eq_ignore_ascii_case(trigger_table))
-                    {
-                        found = true;
-                    }
-                }
-            }
-            ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                if rename_unqualified && name.as_str().eq_ignore_ascii_case(old_col) {
-                    found = true;
-                }
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    });
-
-    found
-}
-
-fn one_select_still_references_renamed_column(
-    one: &ast::OneSelect,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    target_qualifiers: &mut Vec<String>,
-) -> bool {
-    match one {
-        ast::OneSelect::Select {
-            from,
-            where_clause,
-            columns,
-            group_by,
-            ..
-        } => {
-            let local = from_clause_target_qualifiers(from, target_table);
-            let added = extend_qualifiers_scoped(target_qualifiers, &local);
-
-            let rename_unqualified =
-                !target_qualifiers.is_empty() || target_table.eq_ignore_ascii_case(trigger_table);
-
-            let mut found = false;
-            if let Some(from_clause) = from {
-                if from_clause_still_references_renamed_column(
-                    from_clause,
-                    target_table,
-                    trigger_table,
-                    old_col,
-                    target_qualifiers,
-                ) {
-                    found = true;
-                }
-            }
-
-            if !found {
-                if let Some(where_expr) = where_clause {
-                    if expr_still_references_renamed_column(
-                        where_expr,
-                        target_table,
-                        trigger_table,
-                        old_col,
-                        rename_unqualified,
-                        target_qualifiers,
-                    ) {
-                        found = true;
-                    }
-                }
-            }
-
-            if !found {
-                for col in columns {
-                    if let ast::ResultColumn::Expr(expr, _) = col {
-                        if expr_still_references_renamed_column(
-                            expr,
-                            target_table,
-                            trigger_table,
-                            old_col,
-                            rename_unqualified,
-                            target_qualifiers,
-                        ) {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if !found {
-                if let Some(group_by) = group_by {
-                    for expr in &group_by.exprs {
-                        if expr_still_references_renamed_column(
-                            expr,
-                            target_table,
-                            trigger_table,
-                            old_col,
-                            rename_unqualified,
-                            target_qualifiers,
-                        ) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        if let Some(having) = &group_by.having {
-                            if expr_still_references_renamed_column(
-                                having,
-                                target_table,
-                                trigger_table,
-                                old_col,
-                                rename_unqualified,
-                                target_qualifiers,
-                            ) {
-                                found = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            target_qualifiers.truncate(target_qualifiers.len() - added);
-            found
-        }
-        ast::OneSelect::Values(rows) => {
-            for row in rows {
-                for expr in row {
-                    if expr_still_references_renamed_column(
-                        expr,
-                        target_table,
-                        trigger_table,
-                        old_col,
-                        true,
-                        target_qualifiers,
-                    ) {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-    }
-}
-
-fn select_still_references_renamed_column(
-    select: &ast::Select,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    target_qualifiers: &mut Vec<String>,
-) -> bool {
-    if let Some(with_clause) = &select.with {
-        for cte in &with_clause.ctes {
-            if select_still_references_renamed_column(
-                &cte.select,
-                target_table,
-                trigger_table,
-                old_col,
-                target_qualifiers,
-            ) {
-                return true;
-            }
-        }
-    }
-
-    if one_select_still_references_renamed_column(
-        &select.body.select,
-        target_table,
-        trigger_table,
-        old_col,
-        target_qualifiers,
-    ) {
-        return true;
-    }
-
-    for compound in &select.body.compounds {
-        if one_select_still_references_renamed_column(
-            &compound.select,
-            target_table,
-            trigger_table,
-            old_col,
-            target_qualifiers,
-        ) {
-            return true;
-        }
-    }
-
-    // ORDER BY is in the same scope as the body's FROM
-    let added = match &select.body.select {
-        ast::OneSelect::Select { from, .. } => {
-            let local = from_clause_target_qualifiers(from, target_table);
-            extend_qualifiers_scoped(target_qualifiers, &local)
-        }
-        _ => 0,
-    };
-    let rename_unqualified =
-        !target_qualifiers.is_empty() || target_table.eq_ignore_ascii_case(trigger_table);
-
-    // Bare identifiers in ORDER BY that match an output column alias are
-    // alias references, not FROM-clause column references, so they don't
-    // count as a stale reference to the renamed column.
-    let body = &select.body;
-
-    let mut found = false;
-    for sorted_col in &select.order_by {
-        if is_order_by_alias_ref(body, &sorted_col.expr, old_col) {
-            continue;
-        }
-        if expr_still_references_renamed_column(
-            &sorted_col.expr,
-            target_table,
-            trigger_table,
-            old_col,
-            rename_unqualified,
-            target_qualifiers,
-        ) {
-            found = true;
-            break;
-        }
-    }
-
-    if !found {
-        if let Some(limit) = &select.limit {
-            if expr_still_references_renamed_column(
-                &limit.expr,
-                target_table,
-                trigger_table,
-                old_col,
-                rename_unqualified,
-                target_qualifiers,
-            ) {
-                found = true;
-            }
-            if !found {
-                if let Some(offset) = &limit.offset {
-                    if expr_still_references_renamed_column(
-                        offset,
-                        target_table,
-                        trigger_table,
-                        old_col,
-                        rename_unqualified,
-                        target_qualifiers,
-                    ) {
-                        found = true;
-                    }
-                }
-            }
-        }
-    }
-
-    target_qualifiers.truncate(target_qualifiers.len() - added);
-    found
-}
-
-fn select_table_still_references_renamed_column(
-    st: &ast::SelectTable,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    target_qualifiers: &mut Vec<String>,
-) -> bool {
-    match st {
-        ast::SelectTable::TableCall(_, args, _) => args.iter().any(|arg| {
-            expr_still_references_renamed_column(
-                arg,
-                target_table,
-                trigger_table,
-                old_col,
-                true,
-                target_qualifiers,
-            )
-        }),
-        ast::SelectTable::Select(select, _) => select_still_references_renamed_column(
-            select,
-            target_table,
-            trigger_table,
-            old_col,
-            target_qualifiers,
-        ),
-        ast::SelectTable::Sub(from, _) => from_clause_still_references_renamed_column(
-            from,
-            target_table,
-            trigger_table,
-            old_col,
-            target_qualifiers,
-        ),
-        ast::SelectTable::Table(..) => false,
-    }
-}
-
-fn from_clause_still_references_renamed_column(
-    from: &ast::FromClause,
-    target_table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    target_qualifiers: &mut Vec<String>,
-) -> bool {
-    let local = from_clause_target_qualifiers_inner(from, target_table);
-    let added = extend_qualifiers_scoped(target_qualifiers, &local);
-
-    let rename_unqualified =
-        !target_qualifiers.is_empty() || target_table.eq_ignore_ascii_case(trigger_table);
-
-    let mut found = false;
-    if select_table_still_references_renamed_column(
-        &from.select,
-        target_table,
-        trigger_table,
-        old_col,
-        target_qualifiers,
-    ) {
-        found = true;
-    }
-
-    if !found {
-        for join in &from.joins {
-            if select_table_still_references_renamed_column(
-                &join.table,
-                target_table,
-                trigger_table,
-                old_col,
-                target_qualifiers,
-            ) {
-                found = true;
-                break;
-            }
-            if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                if expr_still_references_renamed_column(
-                    expr,
-                    target_table,
-                    trigger_table,
-                    old_col,
-                    rename_unqualified,
-                    target_qualifiers,
-                ) {
-                    found = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    target_qualifiers.truncate(target_qualifiers.len() - added);
-    found
-}
-
-pub fn trigger_still_references_renamed_column(
-    trigger: &crate::schema::Trigger,
-    target_table: &str,
-    old_col: &str,
-) -> bool {
-    if trigger.table_name.eq_ignore_ascii_case(target_table) {
-        if let ast::TriggerEvent::UpdateOf(cols) = &trigger.event {
-            if cols
-                .iter()
-                .any(|col| col.as_str().eq_ignore_ascii_case(old_col))
-            {
-                return true;
-            }
-        }
-    }
-
-    if let Some(when_clause) = &trigger.when_clause {
-        if expr_still_references_renamed_column(
-            when_clause,
-            target_table,
-            &trigger.table_name,
-            old_col,
-            false,
-            &[],
-        ) {
-            return true;
-        }
-    }
-
-    for cmd in &trigger.commands {
-        match cmd {
-            ast::TriggerCmd::Update {
-                tbl_name,
-                sets,
-                from,
-                where_clause,
-                ..
-            } => {
-                let targets_renamed_table = tbl_name.as_str().eq_ignore_ascii_case(target_table);
-                let visible_target_qualifiers = from_clause_target_qualifiers(from, target_table);
-
-                if targets_renamed_table
-                    && sets.iter().any(|set| {
-                        set.col_names
-                            .iter()
-                            .any(|col_name| col_name.as_str().eq_ignore_ascii_case(old_col))
-                    })
-                {
-                    return true;
-                }
-
-                for set in sets {
-                    if expr_still_references_renamed_column(
-                        &set.expr,
-                        target_table,
-                        &trigger.table_name,
-                        old_col,
-                        targets_renamed_table,
-                        &visible_target_qualifiers,
-                    ) {
-                        return true;
-                    }
-                }
-
-                if let Some(where_clause) = where_clause {
-                    if expr_still_references_renamed_column(
-                        where_clause,
-                        target_table,
-                        &trigger.table_name,
-                        old_col,
-                        targets_renamed_table,
-                        &visible_target_qualifiers,
-                    ) {
-                        return true;
-                    }
-                }
-
-                if let Some(from_clause) = from {
-                    if from_clause_still_references_renamed_column(
-                        from_clause,
-                        target_table,
-                        &trigger.table_name,
-                        old_col,
-                        &mut Vec::new(),
-                    ) {
-                        return true;
-                    }
-                }
-            }
-            ast::TriggerCmd::Insert {
-                tbl_name,
-                col_names,
-                select,
-                upsert,
-                ..
-            } => {
-                if tbl_name.as_str().eq_ignore_ascii_case(target_table)
-                    && col_names
-                        .iter()
-                        .any(|col_name| col_name.as_str().eq_ignore_ascii_case(old_col))
-                {
-                    return true;
-                }
-
-                if select_still_references_renamed_column(
-                    select,
-                    target_table,
-                    &trigger.table_name,
-                    old_col,
-                    &mut Vec::new(),
-                ) {
-                    return true;
-                }
-
-                if let Some(upsert) = upsert {
-                    if let Some(index) = &upsert.index {
-                        for target in &index.targets {
-                            if expr_still_references_renamed_column(
-                                &target.expr,
-                                target_table,
-                                &trigger.table_name,
-                                old_col,
-                                tbl_name.as_str().eq_ignore_ascii_case(target_table),
-                                &[],
-                            ) {
-                                return true;
-                            }
-                        }
-                        if let Some(where_clause) = &index.where_clause {
-                            if expr_still_references_renamed_column(
-                                where_clause,
-                                target_table,
-                                &trigger.table_name,
-                                old_col,
-                                tbl_name.as_str().eq_ignore_ascii_case(target_table),
-                                &[],
-                            ) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            ast::TriggerCmd::Delete {
-                tbl_name,
-                where_clause,
-            } => {
-                if let Some(where_clause) = where_clause {
-                    if expr_still_references_renamed_column(
-                        where_clause,
-                        target_table,
-                        &trigger.table_name,
-                        old_col,
-                        tbl_name.as_str().eq_ignore_ascii_case(target_table),
-                        &[],
-                    ) {
-                        return true;
-                    }
-                }
-            }
-            ast::TriggerCmd::Select(select) => {
-                if select_still_references_renamed_column(
-                    select,
-                    target_table,
-                    &trigger.table_name,
-                    old_col,
-                    &mut Vec::new(),
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
-}
-
-fn rename_excluded_column_refs(expr: &mut ast::Expr, old_col: &str, new_col: &str) {
-    let _ = walk_expr_mut(
-        expr,
-        &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
-            if let ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col) = e {
-                if ns.as_str().eq_ignore_ascii_case("excluded")
-                    && col.as_str().eq_ignore_ascii_case(old_col)
-                {
-                    *col = ast::Name::exact(new_col.to_owned());
-                }
-            }
-            Ok(WalkControl::Continue)
-        },
-    );
-}
-
-fn rewrite_upsert_column_refs_scoped(
-    upsert: &mut ast::Upsert,
-    table: &str,
-    trigger_table: &str,
-    insert_table: &str,
-    old_col: &str,
-    new_col: &str,
-) {
-    let insert_targets_renamed_table = insert_table.eq_ignore_ascii_case(table);
-    let rewrite_expr = |expr: &mut ast::Expr| {
-        if insert_targets_renamed_table {
-            rename_identifiers_scoped(expr, table, trigger_table, old_col, new_col);
-            rename_excluded_column_refs(expr, old_col, new_col);
-        } else {
-            rename_identifiers_scoped_when_clause(expr, table, trigger_table, old_col, new_col);
-        }
-    };
-
-    if let Some(ref mut index) = upsert.index {
-        for target in &mut index.targets {
-            rewrite_expr(&mut target.expr);
-        }
-        if let Some(ref mut wc) = index.where_clause {
-            rewrite_expr(wc);
-        }
-    }
-    if let ast::UpsertDo::Set {
-        ref mut sets,
-        ref mut where_clause,
-    } = upsert.do_clause
-    {
-        for set in sets {
-            if insert_targets_renamed_table {
-                for col_name in &mut set.col_names {
-                    if col_name.as_str().eq_ignore_ascii_case(old_col) {
-                        *col_name = ast::Name::exact(new_col.to_owned());
-                    }
-                }
-            }
-            rewrite_expr(&mut set.expr);
-        }
-        if let Some(ref mut wc) = where_clause {
-            rewrite_expr(wc);
-        }
-    }
-    if let Some(ref mut next) = upsert.next {
-        rewrite_upsert_column_refs_scoped(
-            next,
-            table,
-            trigger_table,
-            insert_table,
-            old_col,
-            new_col,
-        );
-    }
-}
-
-/// Rewrite column references inside a trigger's body commands for ALTER TABLE RENAME COLUMN.
-/// Uses scope-aware renaming: only renames qualified refs when the qualifier matches
-/// the target table (or NEW/OLD for the trigger's owning table).
-pub fn rewrite_trigger_cmd_column_refs(
-    cmd: &mut ast::TriggerCmd,
-    table: &str,
-    trigger_table: &str,
-    old_col: &str,
-    new_col: &str,
-) {
-    match cmd {
-        ast::TriggerCmd::Update {
-            tbl_name,
-            sets,
-            from,
-            where_clause,
-            ..
-        } => {
-            let targets_renamed_table = tbl_name.as_str().eq_ignore_ascii_case(table);
-            if targets_renamed_table {
-                for set in sets {
-                    for col_name in &mut set.col_names {
-                        if col_name.as_str().eq_ignore_ascii_case(old_col) {
-                            *col_name = ast::Name::exact(new_col.to_owned());
-                        }
-                    }
-                    rename_identifiers_scoped(
-                        &mut set.expr,
-                        table,
-                        trigger_table,
-                        old_col,
-                        new_col,
-                    );
-                }
-                if let Some(ref mut wc) = where_clause {
-                    rename_identifiers_scoped(wc, table, trigger_table, old_col, new_col);
-                }
-            } else {
-                for set in sets {
-                    rename_identifiers_scoped_when_clause(
-                        &mut set.expr,
-                        table,
-                        trigger_table,
-                        old_col,
-                        new_col,
-                    );
-                }
-                if let Some(ref mut wc) = where_clause {
-                    rename_identifiers_scoped_when_clause(
-                        wc,
-                        table,
-                        trigger_table,
-                        old_col,
-                        new_col,
-                    );
-                }
-            }
-            if let Some(ref mut from) = from {
-                rewrite_from_clause_column_refs_scoped(
-                    from,
-                    table,
-                    trigger_table,
-                    old_col,
-                    new_col,
-                    &mut Vec::new(),
-                );
-            }
-        }
-        ast::TriggerCmd::Insert {
-            tbl_name,
-            col_names,
-            select,
-            upsert,
-            ..
-        } => {
-            let targets_renamed_table = tbl_name.as_str().eq_ignore_ascii_case(table);
-            if targets_renamed_table {
-                for col_name in col_names {
-                    if col_name.as_str().eq_ignore_ascii_case(old_col) {
-                        *col_name = ast::Name::exact(new_col.to_owned());
-                    }
-                }
-            }
-            rewrite_select_column_refs_scoped(
-                select,
-                table,
-                trigger_table,
-                old_col,
-                new_col,
-                &mut Vec::new(),
-            );
-            if let Some(ref mut upsert) = upsert {
-                rewrite_upsert_column_refs_scoped(
-                    upsert,
-                    table,
-                    trigger_table,
-                    tbl_name.as_str(),
-                    old_col,
-                    new_col,
-                );
-            }
-        }
-        ast::TriggerCmd::Delete {
-            tbl_name,
-            where_clause,
-        } => {
-            let targets_renamed_table = tbl_name.as_str().eq_ignore_ascii_case(table);
-            if targets_renamed_table {
-                if let Some(ref mut wc) = where_clause {
-                    rename_identifiers_scoped(wc, table, trigger_table, old_col, new_col);
-                }
-            } else if let Some(ref mut wc) = where_clause {
-                rename_identifiers_scoped_when_clause(wc, table, trigger_table, old_col, new_col);
-            }
-        }
-        ast::TriggerCmd::Select(select) => {
-            rewrite_select_column_refs_scoped(
-                select,
-                table,
-                trigger_table,
-                old_col,
-                new_col,
-                &mut Vec::new(),
-            );
-        }
-    }
-}
-
-fn rewrite_select_table_refs(select: &mut ast::Select, old_tbl: &str, new_tbl: &str) {
-    if let Some(with_clause) = &mut select.with {
-        for cte in &mut with_clause.ctes {
-            rewrite_select_table_refs(&mut cte.select, old_tbl, new_tbl);
-        }
-    }
-    rewrite_one_select_table_refs(&mut select.body.select, old_tbl, new_tbl);
-    for compound in &mut select.body.compounds {
-        rewrite_one_select_table_refs(&mut compound.select, old_tbl, new_tbl);
-    }
-    for col in &mut select.order_by {
-        rewrite_check_expr_table_refs(&mut col.expr, old_tbl, new_tbl);
-    }
-}
-
-fn rewrite_one_select_table_refs(one: &mut ast::OneSelect, old_tbl: &str, new_tbl: &str) {
-    match one {
-        ast::OneSelect::Select {
-            from,
-            where_clause,
-            columns,
-            group_by,
-            ..
-        } => {
-            if let Some(ref mut from) = from {
-                rewrite_from_clause_table_refs(from, old_tbl, new_tbl);
-            }
-            if let Some(ref mut wc) = where_clause {
-                rewrite_check_expr_table_refs(wc, old_tbl, new_tbl);
-            }
-            for col in columns {
-                match col {
-                    ast::ResultColumn::Expr(ref mut expr, _) => {
-                        rewrite_check_expr_table_refs(expr, old_tbl, new_tbl);
-                    }
-                    ast::ResultColumn::TableStar(ref mut name) => {
-                        if name.as_str().eq_ignore_ascii_case(old_tbl) {
-                            *name = ast::Name::exact(new_tbl.to_owned());
-                        }
-                    }
-                    ast::ResultColumn::Star => {}
-                }
-            }
-            if let Some(ref mut gb) = group_by {
-                for expr in &mut gb.exprs {
-                    rewrite_check_expr_table_refs(expr, old_tbl, new_tbl);
-                }
-                if let Some(ref mut having) = gb.having {
-                    rewrite_check_expr_table_refs(having, old_tbl, new_tbl);
-                }
-            }
-        }
-        ast::OneSelect::Values(rows) => {
-            for row in rows {
-                for expr in row {
-                    rewrite_check_expr_table_refs(expr, old_tbl, new_tbl);
-                }
-            }
-        }
-    }
-}
-
-fn rewrite_from_clause_table_refs(from: &mut ast::FromClause, old_tbl: &str, new_tbl: &str) {
-    rewrite_select_table_entry_table_refs(&mut from.select, old_tbl, new_tbl);
-    for join in &mut from.joins {
-        rewrite_select_table_entry_table_refs(&mut join.table, old_tbl, new_tbl);
-        if let Some(ast::JoinConstraint::On(ref mut expr)) = join.constraint {
-            rewrite_check_expr_table_refs(expr, old_tbl, new_tbl);
-        }
-    }
-}
-
-fn rewrite_select_table_entry_table_refs(st: &mut ast::SelectTable, old_tbl: &str, new_tbl: &str) {
-    match st {
-        ast::SelectTable::Table(ref mut name, _, _) => {
-            if name.name.as_str().eq_ignore_ascii_case(old_tbl) {
-                name.name = ast::Name::exact(new_tbl.to_owned());
-            }
-        }
-        ast::SelectTable::TableCall(ref mut name, ref mut args, _) => {
-            if name.name.as_str().eq_ignore_ascii_case(old_tbl) {
-                name.name = ast::Name::exact(new_tbl.to_owned());
-            }
-            for arg in args {
-                rewrite_check_expr_table_refs(arg, old_tbl, new_tbl);
-            }
-        }
-        ast::SelectTable::Select(ref mut select, _) => {
-            rewrite_select_table_refs(select, old_tbl, new_tbl);
-        }
-        ast::SelectTable::Sub(ref mut from, _) => {
-            rewrite_from_clause_table_refs(from, old_tbl, new_tbl);
-        }
-    }
-}
-
-fn rewrite_upsert_table_refs(upsert: &mut ast::Upsert, old_tbl: &str, new_tbl: &str) {
-    if let Some(ref mut index) = upsert.index {
-        if let Some(ref mut wc) = index.where_clause {
-            rewrite_check_expr_table_refs(wc, old_tbl, new_tbl);
-        }
-    }
-    if let ast::UpsertDo::Set {
-        ref mut sets,
-        ref mut where_clause,
-    } = upsert.do_clause
-    {
-        for set in sets {
-            rewrite_check_expr_table_refs(&mut set.expr, old_tbl, new_tbl);
-        }
-        if let Some(ref mut wc) = where_clause {
-            rewrite_check_expr_table_refs(wc, old_tbl, new_tbl);
-        }
-    }
-    if let Some(ref mut next) = upsert.next {
-        rewrite_upsert_table_refs(next, old_tbl, new_tbl);
-    }
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::schema::{BTreeTable, Type as SchemaValueType};
-    use turso_parser::ast::{self, Expr, FunctionTail, Literal, Name, Operator::*, Type, Variable};
-    use turso_parser::parser::Parser;
+
+    use crate::ast::{self, Expr, FunctionTail, Literal, Name, Operator::*, Parameter, Type};
+    use crate::schema::Type as SchemaValueType;
+    use crate::translate::expr::bound_to_table;
 
     #[test]
     fn test_normalize_ident() {
@@ -5082,382 +2555,21 @@ pub mod tests {
         assert_eq!(normalize_ident("Foo_ΔΥΣ"), "foo_ΔΥΣ");
     }
 
-    fn schema_with_tables(create_table_sqls: &[&str]) -> Schema {
-        let mut schema = Schema::new();
-        for (index, create_table_sql) in create_table_sqls.iter().enumerate() {
-            let root_page = i64::try_from(index).expect("test table index should fit in i64") + 2;
-            let table = BTreeTable::from_sql(create_table_sql, root_page)
-                .expect("test CREATE TABLE should parse");
-            schema
-                .add_btree_table(std::sync::Arc::new(table))
-                .expect("test table should be added to schema");
-        }
-
-        schema
-    }
-
-    fn schema_with_table(create_table_sql: &str) -> Schema {
-        schema_with_tables(&[create_table_sql])
-    }
-
-    fn parse_select_from(sql: &str) -> Option<ast::FromClause> {
-        let mut parser = Parser::new(sql.as_bytes());
-        let cmd = parser
-            .next_cmd()
-            .expect("test SQL should parse")
-            .expect("test SQL should contain a statement");
-        let ast::Cmd::Stmt(ast::Stmt::Select(select)) = cmd else {
-            panic!("expected SELECT statement");
-        };
-        match select.body.select {
-            ast::OneSelect::Select { from, .. } => from,
-            _ => panic!("expected simple SELECT"),
-        }
-    }
-
     #[test]
-    fn test_rewrite_view_sql_select_table_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS SELECT s.x FROM (SELECT b AS x FROM t) AS s";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(rewritten.sql.contains("SELECT c AS x FROM t"));
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_sub_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS SELECT s.b FROM (t) AS s";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(!rewritten.sql.contains("s.b"), "{}", rewritten.sql);
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_table_call_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql =
-            "CREATE VIEW v AS SELECT j.value FROM t JOIN json_each(json_array(t.b)) AS j";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(!rewritten.sql.contains("t.b"), "{}", rewritten.sql);
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_compound_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS SELECT b FROM t UNION ALL SELECT b FROM t ORDER BY b";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert_eq!(rewritten.sql.matches("SELECT c FROM t").count(), 2);
-        assert!(!rewritten.sql.contains("ORDER BY b"), "{}", rewritten.sql);
-        assert!(rewritten.sql.contains("ORDER BY c"), "{}", rewritten.sql);
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_cte_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS WITH cte AS (SELECT b FROM t) SELECT b FROM cte";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(
-            rewritten.sql.contains("WITH cte AS (SELECT c FROM t)"),
-            "{}",
-            rewritten.sql
-        );
-        assert!(
-            rewritten.sql.contains("SELECT c FROM cte"),
-            "{}",
-            rewritten.sql
-        );
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_cte_branch_with_explicit_columns() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS WITH cte(x) AS (SELECT b FROM t) SELECT x FROM cte";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(
-            rewritten.sql.contains("WITH cte(x)") || rewritten.sql.contains("WITH cte (x)"),
-            "{}",
-            rewritten.sql
-        );
-        assert!(
-            rewritten.sql.contains("AS (SELECT c FROM t)"),
-            "{}",
-            rewritten.sql
-        );
-        assert!(
-            rewritten.sql.contains("SELECT x FROM cte"),
-            "{}",
-            rewritten.sql
-        );
-    }
-
-    #[test]
-    fn test_rewrite_trigger_cmd_table_refs_cte_branch() {
-        let sql = "CREATE TEMP TRIGGER trg AFTER INSERT ON temp.old BEGIN WITH cte AS (SELECT * FROM temp.old) SELECT * FROM cte; END";
-        let mut parser = Parser::new(sql.as_bytes());
-        let cmd = parser
-            .next_cmd()
-            .expect("trigger SQL should parse")
-            .expect("trigger SQL should produce a statement");
-        let ast::Cmd::Stmt(ast::Stmt::CreateTrigger { commands, .. }) = cmd else {
-            panic!("expected CREATE TRIGGER statement");
-        };
-        let mut commands = commands;
-        let ast::TriggerCmd::Select(select) = &mut commands[0] else {
-            panic!("expected SELECT trigger command");
-        };
-
-        rewrite_select_table_refs(select, "old", "new");
-
-        let Some(with_clause) = &select.with else {
-            panic!("expected WITH clause");
-        };
-        let ast::OneSelect::Select {
-            from: Some(from), ..
-        } = &with_clause.ctes[0].select.body.select
-        else {
-            panic!("expected CTE SELECT core");
-        };
-        let ast::SelectTable::Table(tbl_name, _, _) = from.select.as_ref() else {
-            panic!("expected CTE SELECT FROM table");
-        };
-
-        assert_eq!(
-            tbl_name.db_name.as_ref().map(ast::Name::as_str),
-            Some("temp")
-        );
-        assert_eq!(tbl_name.name.as_str(), "new");
-    }
-
-    #[test]
-    fn test_from_clause_target_qualifiers_dedups_case_insensitively() {
-        let from = parse_select_from("SELECT 1 FROM Target AS tgt, target AS TARGET");
-        assert_eq!(
-            from_clause_target_qualifiers(&from, "target"),
-            vec!["target".to_string(), "tgt".to_string()]
-        );
-    }
-
-    #[test]
-    fn test_extend_qualifiers_scoped_preserves_first_seen_order() {
-        let mut qualifiers = vec!["target".to_string(), "outer_alias".to_string()];
-        let local = vec![
-            "outer_alias".to_string(),
-            "local_alias".to_string(),
-            "target".to_string(),
-        ];
-
-        let added = extend_qualifiers_scoped(&mut qualifiers, &local);
-        assert_eq!(
-            qualifiers,
-            vec![
-                "target".to_string(),
-                "outer_alias".to_string(),
-                "local_alias".to_string(),
-            ]
-        );
-        assert_eq!(added, 1);
-        qualifiers.truncate(qualifiers.len() - added);
-        assert_eq!(
-            qualifiers,
-            vec!["target".to_string(), "outer_alias".to_string(),]
-        );
-    }
-
-    #[test]
-    fn test_rewrite_trigger_cmd_table_refs_expr_subquery_branch() {
-        let sql = "CREATE TEMP TRIGGER trg AFTER INSERT ON temp.old BEGIN SELECT EXISTS(SELECT 1 FROM temp.old); END";
-        let mut parser = Parser::new(sql.as_bytes());
-        let cmd = parser
-            .next_cmd()
-            .expect("trigger SQL should parse")
-            .expect("trigger SQL should produce a statement");
-        let ast::Cmd::Stmt(ast::Stmt::CreateTrigger { commands, .. }) = cmd else {
-            panic!("expected CREATE TRIGGER statement");
-        };
-        let mut commands = commands;
-        let ast::TriggerCmd::Select(select) = &mut commands[0] else {
-            panic!("expected SELECT trigger command");
-        };
-
-        rewrite_select_table_refs(select, "old", "new");
-
-        let ast::OneSelect::Select { columns, .. } = &select.body.select else {
-            panic!("expected SELECT core");
-        };
-        let ast::ResultColumn::Expr(expr, _) = &columns[0] else {
-            panic!("expected expression result column");
-        };
-        let ast::Expr::Exists(subquery) = expr.as_ref() else {
-            panic!("expected EXISTS expression");
-        };
-        let ast::OneSelect::Select {
-            from: Some(from), ..
-        } = &subquery.body.select
-        else {
-            panic!("expected EXISTS subquery FROM clause");
-        };
-        let ast::SelectTable::Table(tbl_name, _, _) = from.select.as_ref() else {
-            panic!("expected EXISTS subquery FROM table");
-        };
-
-        assert_eq!(
-            tbl_name.db_name.as_ref().map(ast::Name::as_str),
-            Some("temp")
-        );
-        assert_eq!(tbl_name.name.as_str(), "new");
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_join_on_branch() {
-        let schema = schema_with_tables(&["CREATE TABLE t (a, b)", "CREATE TABLE u (b)"]);
-        let view_sql = "CREATE VIEW v AS SELECT t.a FROM t JOIN u ON t.b = u.b";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(!rewritten.sql.contains("t.b"), "{}", rewritten.sql);
-        assert!(rewritten.sql.contains("t.c = u.b"), "{}", rewritten.sql);
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_join_using_branch() {
-        let schema = schema_with_tables(&["CREATE TABLE t (a, b)", "CREATE TABLE u (b)"]);
-        let view_sql = "CREATE VIEW v AS SELECT t.a FROM t JOIN u USING (b)";
-
-        // Renaming t.b breaks the USING join no matter what: u has no c, and
-        // after the rename t has no b. SQLite refuses the ALTER, so the
-        // rewrite must error rather than emit a view that can never be
-        // queried again.
-        let err = rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("cannot join using column"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_group_by_having_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS SELECT b FROM t GROUP BY b HAVING b > 0";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(
-            rewritten
-                .sql
-                .contains("SELECT c FROM t GROUP BY c HAVING c > 0"),
-            "{}",
-            rewritten.sql
-        );
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_window_clause_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS SELECT sum(a) OVER (PARTITION BY b ORDER BY b) FROM t";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(
-            !rewritten.sql.contains("PARTITION BY b"),
-            "{}",
-            rewritten.sql
-        );
-        assert!(!rewritten.sql.contains("ORDER BY b"), "{}", rewritten.sql);
-        assert!(
-            rewritten.sql.contains("PARTITION BY c"),
-            "{}",
-            rewritten.sql
-        );
-        assert!(rewritten.sql.contains("ORDER BY c"), "{}", rewritten.sql);
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_limit_offset_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS SELECT a FROM t LIMIT b OFFSET b";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(!rewritten.sql.contains("LIMIT b"), "{}", rewritten.sql);
-        assert!(!rewritten.sql.contains("OFFSET b"), "{}", rewritten.sql);
-        assert!(rewritten.sql.contains("LIMIT c"), "{}", rewritten.sql);
-        assert!(rewritten.sql.contains("OFFSET c"), "{}", rewritten.sql);
-    }
-
-    #[test]
-    fn test_rewrite_view_sql_values_branch() {
-        let schema = schema_with_table("CREATE TABLE t (a, b)");
-        let view_sql = "CREATE VIEW v AS VALUES ((SELECT b FROM t LIMIT 1))";
-
-        let rewritten =
-            rewrite_view_sql_for_column_rename(view_sql, &schema, "t", "main", "b", "c")
-                .unwrap()
-                .expect("view should be rewritten");
-
-        assert!(
-            rewritten.sql.contains("VALUES ((SELECT c FROM t LIMIT 1))"),
-            "{}",
-            rewritten.sql
-        );
-    }
-
-    #[test]
-    fn test_indexed_variable_comparison() {
-        let expr1 = Expr::Variable(Variable::indexed(1u32.try_into().unwrap()));
-        let expr2 = Expr::Variable(Variable::indexed(1u32.try_into().unwrap()));
+    fn test_indexed_parameter_comparison() {
+        let expr1 = Expr::Parameter(Parameter::indexed(1u32.try_into().unwrap()));
+        let expr2 = Expr::Parameter(Parameter::indexed(1u32.try_into().unwrap()));
         assert!(exprs_are_equivalent(&expr1, &expr2));
     }
 
     #[test]
-    fn test_named_variable_comparison() {
-        let expr1 = Expr::Variable(Variable::named(":a".to_string(), 1u32.try_into().unwrap()));
-        let expr2 = Expr::Variable(Variable::named(":a".to_string(), 1u32.try_into().unwrap()));
+    fn test_named_parameter_comparison() {
+        let expr1 = Expr::Parameter(Parameter::named(":a".to_string(), 1u32.try_into().unwrap()));
+        let expr2 = Expr::Parameter(Parameter::named(":a".to_string(), 1u32.try_into().unwrap()));
         assert!(exprs_are_equivalent(&expr1, &expr2));
 
-        let expr1 = Expr::Variable(Variable::named(":a".to_string(), 1u32.try_into().unwrap()));
-        let expr2 = Expr::Variable(Variable::named(":b".to_string(), 2u32.try_into().unwrap()));
+        let expr1 = Expr::Parameter(Parameter::named(":a".to_string(), 1u32.try_into().unwrap()));
+        let expr2 = Expr::Parameter(Parameter::named(":b".to_string(), 2u32.try_into().unwrap()));
         assert!(!exprs_are_equivalent(&expr1, &expr2));
     }
 
@@ -5561,6 +2673,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         let func2 = Expr::FunctionCall {
             name: Name::exact("sum".to_string()),
@@ -5572,6 +2685,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert!(exprs_are_equivalent(&func1, &func2));
 
@@ -5585,6 +2699,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert!(!exprs_are_equivalent(&func1, &func3));
     }
@@ -5601,6 +2716,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         let sum_distinct = Expr::FunctionCall {
             name: Name::exact("SUM".to_string()),
@@ -5612,6 +2728,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert!(!exprs_are_equivalent(&sum, &sum_distinct));
     }
@@ -5748,6 +2865,81 @@ pub mod tests {
         assert!(exprs_are_equivalent(&cast1, &cast2));
     }
 
+    /// schema_expr_is_equivalent gives the result of exprs_are_equivalent on
+    /// the copy that bound_to_table makes, for one expression of each kind
+    /// that holds a column.
+    #[test]
+    fn test_schema_expr_is_equivalent() {
+        let table = ast::TableInternalId::from(5);
+        let other = ast::TableInternalId::from(6);
+        let b = Box::new;
+        let shapes = |t| {
+            let col = |c| Expr::Column {
+                database: None,
+                table: t,
+                column: c,
+                is_rowid_alias: false,
+            };
+            let one = || b(Expr::Literal(Literal::Numeric("1".to_string())));
+            vec![
+                col(1),
+                Expr::RowId {
+                    database: None,
+                    table: t,
+                },
+                Expr::Binary(b(col(1)), Add, b(col(2))),
+                Expr::Binary(b(col(2)), Add, b(col(1))),
+                Expr::Parenthesized(vec![b(col(1))]),
+                Expr::FunctionCall {
+                    name: Name::exact("lower".to_string()),
+                    distinctness: None,
+                    args: vec![b(col(1))],
+                    order_by: vec![],
+                    within_group: vec![],
+                    filter_over: FunctionTail {
+                        filter_clause: None,
+                        over_clause: None,
+                    },
+                    schema_expr: Default::default(),
+                },
+                Expr::Case {
+                    base: Some(b(col(1))),
+                    when_then_pairs: vec![(one(), one())],
+                    else_expr: Some(b(col(2))),
+                },
+                Expr::Like {
+                    lhs: b(col(1)),
+                    not: false,
+                    op: ast::LikeOperator::Like,
+                    rhs: one(),
+                    escape: None,
+                },
+                Expr::FieldAccess {
+                    base: b(col(1)),
+                    field: Name::exact("f".to_string()),
+                    resolved: ast::FieldAccessResolution::StructField { field_index: 0 },
+                },
+            ]
+        };
+        let schema_exprs = [shapes(ast::TableInternalId::SELF_TABLE), shapes(other)].concat();
+        let statement_exprs = [shapes(table), shapes(other)].concat();
+        let mut matches = 0;
+        for schema_expr in &schema_exprs {
+            for expr in &statement_exprs {
+                let expected = exprs_are_equivalent(&bound_to_table(schema_expr, table), expr);
+                assert_eq!(
+                    schema_expr_is_equivalent(schema_expr, table, expr),
+                    expected,
+                    "{schema_expr:?} and {expr:?}"
+                );
+                matches += usize::from(expected);
+            }
+        }
+        // Each schema expression matches at least one statement expression, so
+        // the test does not pass with a function that is always false.
+        assert!(matches >= schema_exprs.len());
+    }
+
     #[test]
     fn test_ident_equivalency() {
         assert!(check_ident_equivalency("\"foo\"", "foo"));
@@ -5764,6 +2956,41 @@ pub mod tests {
         let opts = OpenOptions::parse(uri).unwrap();
         assert_eq!(opts.path, "/home/user/db.sqlite");
         assert_eq!(opts.authority, None);
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_none() {
+        for uri in ["test.db", "file:test.db?mode=ro"] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            assert!(opts.encryption_opts().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_pair() {
+        let opts = OpenOptions::parse("file:test.db?cipher=aegis%32%35%36&hexkey=0011%32%32%33%33")
+            .unwrap();
+        let encryption_opts = opts.encryption_opts().unwrap().unwrap();
+        assert_eq!(encryption_opts.cipher, "aegis256");
+        assert_eq!(encryption_opts.hexkey, "00112233");
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_incomplete() {
+        for (uri, expected) in [
+            (
+                "file:test.db?cipher=aegis256",
+                "hexkey is required when cipher is provided",
+            ),
+            (
+                "file:test.db?hexkey=00112233",
+                "cipher is required when hexkey is provided",
+            ),
+        ] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            let err = opts.encryption_opts().unwrap_err();
+            assert!(matches!(err, LimboError::InvalidArgument(ref message) if message == expected));
+        }
     }
 
     #[test]
@@ -5927,6 +3154,14 @@ pub mod tests {
     }
 
     #[test]
+    fn test_uri_with_authority_and_only_a_slash_names_the_root_directory() {
+        for uri in ["file:///", "file://localhost/"] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            assert_eq!(opts.path, "/", "{uri}");
+        }
+    }
+
+    #[test]
     fn test_uri_windows_drive_letter_without_slash() {
         let uri = "file:///C:/database.sqlite";
         let opts = OpenOptions::parse(uri).unwrap();
@@ -6082,7 +3317,7 @@ pub mod tests {
         // Overflow becomes Float (different from cast_text_to_integer which returned 0)
         assert_eq!(
             checked_cast_text_to_numeric("9223372036854775808", false).unwrap(),
-            Value::from_f64(9.22337203685478e18)
+            Value::from_f64(9223372036854775808.0)
         );
         assert_eq!(
             checked_cast_text_to_numeric("-9223372036854775808", false).unwrap(),
@@ -6091,7 +3326,7 @@ pub mod tests {
         // Overflow becomes Float (different from cast_text_to_integer which returned 0)
         assert_eq!(
             checked_cast_text_to_numeric("-9223372036854775809", false).unwrap(),
-            Value::from_f64(-9.22337203685478e18)
+            Value::from_f64(-9223372036854775808.0)
         );
         assert!(checked_cast_text_to_numeric("-", false).is_err());
     }
@@ -6251,7 +3486,7 @@ pub mod tests {
         );
         assert_eq!(
             checked_cast_text_to_numeric("9223372036854775808", false).unwrap(),
-            Value::from_f64(9.22337203685478e18)
+            Value::from_f64(9223372036854775808.0)
         ); // Exceeds i64, becomes float
         assert_eq!(
             checked_cast_text_to_numeric("-9223372036854775808", false).unwrap(),
@@ -6259,7 +3494,7 @@ pub mod tests {
         );
         assert_eq!(
             checked_cast_text_to_numeric("-9223372036854775809", false).unwrap(),
-            Value::from_f64(-9.22337203685478e18)
+            Value::from_f64(-9223372036854775808.0)
         ); // Exceeds i64, becomes float
 
         assert_eq!(
@@ -6366,14 +3601,8 @@ pub mod tests {
             Value::from_i64(0)
         );
         assert!(checked_cast_text_to_numeric("-", false).is_err());
-        assert_eq!(
-            checked_cast_text_to_numeric("-e", false).unwrap(),
-            Value::from_f64(0.0)
-        );
-        assert_eq!(
-            checked_cast_text_to_numeric("-E", false).unwrap(),
-            Value::from_f64(0.0)
-        );
+        assert!(checked_cast_text_to_numeric("-e", false).is_err());
+        assert!(checked_cast_text_to_numeric("-E", false).is_err());
     }
 
     #[test]
@@ -6416,11 +3645,12 @@ pub mod tests {
 
     #[test]
     fn test_parse_numeric_str_edge_cases() {
-        assert_eq!(parse_numeric_str("1e"), Ok((ValueType::Float, "1")));
-        assert_eq!(parse_numeric_str("1e-"), Ok((ValueType::Float, "1")));
-        assert_eq!(parse_numeric_str("1e+"), Ok((ValueType::Float, "1")));
-        assert_eq!(parse_numeric_str("-1e"), Ok((ValueType::Float, "-1")));
-        assert_eq!(parse_numeric_str("-1e-"), Ok((ValueType::Float, "-1")));
+        assert_eq!(parse_numeric_str("1e"), Ok((ValueType::Integer, "1")));
+        assert_eq!(parse_numeric_str("1e-"), Ok((ValueType::Integer, "1")));
+        assert_eq!(parse_numeric_str("1e+"), Ok((ValueType::Integer, "1")));
+        assert_eq!(parse_numeric_str("-1e"), Ok((ValueType::Integer, "-1")));
+        assert_eq!(parse_numeric_str("-1e-"), Ok((ValueType::Integer, "-1")));
+        assert_eq!(parse_numeric_str("1.e"), Ok((ValueType::Float, "1.")));
     }
 
     #[test]
@@ -6431,6 +3661,10 @@ pub mod tests {
         assert_eq!(parse_numeric_str("+"), Err(()));
         assert_eq!(parse_numeric_str("e10"), Err(()));
         assert_eq!(parse_numeric_str(".e10"), Err(()));
+        assert_eq!(parse_numeric_str("."), Err(()));
+        assert_eq!(parse_numeric_str("-."), Err(()));
+        assert_eq!(parse_numeric_str(" . "), Err(()));
+        assert_eq!(parse_numeric_str("+e5"), Err(()));
     }
 
     #[test]
@@ -6476,124 +3710,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_sql_is_create_virtual_table() {
-        assert!(sql_is_create_virtual_table(
-            "CREATE VIRTUAL TABLE x USING y;"
-        ));
-        assert!(sql_is_create_virtual_table(
-            "create virtual table x using y"
-        ));
-        assert!(sql_is_create_virtual_table(
-            "  \n\tCREATE  VIRTUAL TABLE x USING y"
-        ));
-        assert!(sql_is_create_virtual_table(
-            "-- comment\nCREATE /* c */ VIRTUAL TABLE x USING y"
-        ));
-        assert!(sql_is_create_virtual_table(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS x USING y(a, b)"
-        ));
-        // Quoted identifiers must not confuse the classifier either way.
-        assert!(sql_is_create_virtual_table(
-            "CREATE VIRTUAL TABLE \"create table\" USING y"
-        ));
-        // Regular table whose SQL merely contains the text must not match.
-        assert!(!sql_is_create_virtual_table(
-            "CREATE TABLE t(x TEXT DEFAULT 'create virtual')"
-        ));
-        assert!(!sql_is_create_virtual_table(
-            "CREATE TABLE \"create virtual\"(x)"
-        ));
-        assert!(!sql_is_create_virtual_table("CREATE TABLE t(x)"));
-        assert!(!sql_is_create_virtual_table("CREATE VIRTUALX TABLE t(x)"));
-        assert!(!sql_is_create_virtual_table("CREATE VIRTUAL"));
-        assert!(!sql_is_create_virtual_table(""));
-    }
-
-    #[test]
-    fn test_module_name_basic() {
-        let sql = "CREATE VIRTUAL TABLE x USING y;";
-        assert_eq!(module_name_from_sql(sql).unwrap(), "y");
-    }
-
-    #[test]
-    fn test_module_name_with_args() {
-        let sql = "CREATE VIRTUAL TABLE x USING modname('a', 'b');";
-        assert_eq!(module_name_from_sql(sql).unwrap(), "modname");
-    }
-
-    #[test]
-    fn test_module_name_missing_using() {
-        let sql = "CREATE VIRTUAL TABLE x (a, b);";
-        assert!(module_name_from_sql(sql).is_err());
-    }
-
-    #[test]
-    fn test_module_name_no_semicolon() {
-        let sql = "CREATE VIRTUAL TABLE x USING limbo(a, b)";
-        assert_eq!(module_name_from_sql(sql).unwrap(), "limbo");
-    }
-
-    #[test]
-    fn test_module_name_no_semicolon_or_args() {
-        let sql = "CREATE VIRTUAL TABLE x USING limbo";
-        assert_eq!(module_name_from_sql(sql).unwrap(), "limbo");
-    }
-
-    #[test]
-    fn test_module_args_none() {
-        let sql = "CREATE VIRTUAL TABLE x USING modname;";
-        let args = module_args_from_sql(sql).unwrap();
-        assert_eq!(args.len(), 0);
-    }
-
-    #[test]
-    fn test_module_args_basic() {
-        let sql = "CREATE VIRTUAL TABLE x USING modname('arg1', 'arg2');";
-        let args = module_args_from_sql(sql).unwrap();
-        assert_eq!(args.len(), 2);
-        assert_eq!("arg1", args[0].to_text().unwrap());
-        assert_eq!("arg2", args[1].to_text().unwrap());
-        for arg in args {
-            unsafe { arg.__free_internal_type() }
-        }
-    }
-
-    #[test]
-    fn test_module_args_with_escaped_quote() {
-        let sql = "CREATE VIRTUAL TABLE x USING modname('a''b', 'c');";
-        let args = module_args_from_sql(sql).unwrap();
-        assert_eq!(args.len(), 2);
-        assert_eq!(args[0].to_text().unwrap(), "a'b");
-        assert_eq!(args[1].to_text().unwrap(), "c");
-        for arg in args {
-            unsafe { arg.__free_internal_type() }
-        }
-    }
-
-    #[test]
-    fn test_module_args_unterminated_string() {
-        let sql = "CREATE VIRTUAL TABLE x USING modname('arg1, 'arg2');";
-        assert!(module_args_from_sql(sql).is_err());
-    }
-
-    #[test]
-    fn test_module_args_extra_garbage_after_quote() {
-        let sql = "CREATE VIRTUAL TABLE x USING modname('arg1'x);";
-        assert!(module_args_from_sql(sql).is_err());
-    }
-
-    #[test]
-    fn test_module_args_trailing_comma() {
-        let sql = "CREATE VIRTUAL TABLE x USING modname('arg1',);";
-        let args = module_args_from_sql(sql).unwrap();
-        assert_eq!(args.len(), 1);
-        assert_eq!("arg1", args[0].to_text().unwrap());
-        for arg in args {
-            unsafe { arg.__free_internal_type() }
-        }
-    }
-
-    #[test]
     fn test_parse_numeric_literal_hex() {
         assert_eq!(
             parse_numeric_literal("0x1234").unwrap(),
@@ -6634,6 +3750,20 @@ pub mod tests {
     #[test]
     fn test_parse_numeric_literal_integer() {
         assert_eq!(parse_numeric_literal("123").unwrap(), Value::from_i64(123));
+        assert_eq!(parse_numeric_literal("0").unwrap(), Value::from_i64(0));
+        assert_eq!(parse_numeric_literal("007").unwrap(), Value::from_i64(7));
+        assert_eq!(
+            parse_numeric_literal("999999999999999999").unwrap(),
+            Value::from_i64(999_999_999_999_999_999)
+        );
+        assert_eq!(
+            parse_numeric_literal("9223372036854775807").unwrap(),
+            Value::from_i64(i64::MAX)
+        );
+        assert_eq!(
+            parse_numeric_literal("-9223372036854775808").unwrap(),
+            Value::from_i64(i64::MIN)
+        );
         assert_eq!(
             parse_numeric_literal("9_223_372_036_854_775_807").unwrap(),
             Value::from_i64(9223372036854775807)
@@ -6842,23 +3972,23 @@ pub mod tests {
 
     #[test]
     fn capture_parameters_treats_numbered_markers_as_placeholders() {
-        use turso_parser::ast::{Literal, Variable};
+        use crate::ast::{Literal, Parameter};
         // Index-method patterns use ?N to share one captured argument
         // across several call sites (fts_score/fts_match); a numbered
         // marker carries its "?N" spelling as its name and must still
         // capture. Named parameters are not placeholders.
         let query = Expr::Literal(Literal::String("'x'".to_string()));
 
-        let numbered = Expr::Variable(Variable::numbered(1.try_into().unwrap()));
+        let numbered = Expr::Parameter(Parameter::numbered(1.try_into().unwrap()));
         let captured = try_capture_parameters(&numbered, &query).unwrap();
         assert_eq!(captured.get(&1), Some(&query));
 
-        let anonymous = Expr::Variable(Variable::indexed(1.try_into().unwrap()));
+        let anonymous = Expr::Parameter(Parameter::indexed(1.try_into().unwrap()));
         assert!(try_capture_parameters(&anonymous, &query)
             .unwrap()
             .contains_key(&1));
 
-        let named = Expr::Variable(Variable::named(":x", 1.try_into().unwrap()));
+        let named = Expr::Parameter(Parameter::named(":x", 1.try_into().unwrap()));
         assert!(try_capture_parameters(&named, &query).is_none());
     }
 }

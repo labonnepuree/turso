@@ -53,13 +53,15 @@ pub enum WeightProfile {
     Writes,
     /// SELECT-heavy workload with every supported correlated subquery rewrite.
     CorrelatedSubqueries,
-    /// SELECT-heavy workload with one to three inner or left equality joins.
+    /// SELECT-heavy workload with chained joins of every join type.
     Joins,
+    OrderedAggregates,
 }
 
 impl WeightProfile {
-    /// The top-level statement weights for this profile. Transaction and
-    /// not-yet-implemented statements stay at 0, matching the fuzzer's scope.
+    /// The top-level statement weights for this profile. Transaction
+    /// statements keep the sql_gen default weights, and not-yet-implemented
+    /// statements stay at 0.
     fn stmt_weights(self) -> sql_gen::StmtWeights {
         let base = |select,
                     insert,
@@ -96,11 +98,17 @@ impl WeightProfile {
             WeightProfile::Triggers => base(10, 25, 25, 20, 8, 3, 3, 5, 2, 2, 30, 10),
             WeightProfile::Writes => base(10, 35, 30, 20, 5, 2, 3, 5, 2, 1, 5, 3),
             WeightProfile::CorrelatedSubqueries => base(80, 8, 8, 4, 2, 1, 1, 1, 1, 1, 1, 1),
-            WeightProfile::Joins => base(80, 8, 8, 4, 2, 1, 1, 2, 1, 1, 1, 1),
+            // Keep this profile on reads, inserts, and schema creation. Unrelated
+            // UPDATE or DELETE failures must not stop a fixed JOIN campaign.
+            // Use fewer inserts because each row can multiply a chained join.
+            WeightProfile::OrderedAggregates => base(80, 15, 0, 0, 2, 0, 0, 2, 0, 0, 0, 0),
+            WeightProfile::Joins => base(80, 4, 0, 0, 3, 0, 0, 2, 0, 0, 0, 0),
         }
     }
 
     fn configure_policy(self, policy: &mut Policy) {
+        policy.select_config.join_config.join_probability = 0.25;
+
         if self == WeightProfile::CorrelatedSubqueries {
             let config = &mut policy.select_config;
             config.subquery_correlation_probability = 1.0;
@@ -128,18 +136,37 @@ impl WeightProfile {
             policy.literal_config.blob_max_size = 16;
         }
 
+        if self == WeightProfile::OrderedAggregates {
+            policy.expr_config.aggregate_order_by_probability = 1.0;
+            policy.expr_config.aggregate_distinct_probability = 0.4;
+            policy.select_config.group_by_probability = 0.8;
+            policy.select_config.subquery_aggregate_probability = 1.0;
+            policy.select_config.cte_probability = 0.0;
+            policy.select_config.compound_probability = 0.0;
+            policy.max_expr_depth = 2;
+            policy.max_subquery_depth = 1;
+        }
+
         if self == WeightProfile::Joins {
+            // Multi-table joins multiply their input rows. Keep each insert
+            // small so one large result does not stop the join campaign.
+            policy.insert_config.max_rows = 1;
+            policy.max_tables = 4;
             let config = &mut policy.select_config;
             config.join_config.join_probability = 1.0;
             config.join_config.max_joins = 3;
-            config.join_config.join_type_weights.inner = 60;
-            config.join_config.join_type_weights.left = 40;
-            config.join_config.join_type_weights.cross = 0;
-            config.join_config.join_type_weights.natural = 0;
-            config.join_config.equi_join_probability = 1.0;
-            config.join_config.self_join_probability = 0.0;
-            config.cte_probability = 0.0;
-            config.compound_probability = 0.0;
+            config.join_config.join_type_weights.inner = 25;
+            config.join_config.join_type_weights.left = 25;
+            config.join_config.join_type_weights.right = 25;
+            config.join_config.join_type_weights.full = 25;
+            config.join_config.join_type_weights.cross = 5;
+            config.join_config.join_type_weights.comma = 10;
+            config.join_config.natural_join_probability = 0.2;
+            config.join_config.join_constraint_probability = 0.85;
+            config.join_config.using_probability = 0.35;
+            config.join_config.equi_join_probability = 0.5;
+            config.join_config.self_join_probability = 0.25;
+            config.join_config.parenthesized_group_probability = 0.3;
         }
     }
 }
@@ -148,6 +175,10 @@ impl WeightProfile {
 pub trait SqlGenerator {
     /// Generate the next SQL statement given the current schema.
     fn generate(&mut self, schema: &sql_gen::Schema) -> Result<GeneratedStatement>;
+
+    /// Tell the backend whether the connection has a transaction open, so that
+    /// it generates only transaction statements that are valid in that state.
+    fn set_transaction_open(&mut self, _open: bool) {}
 
     /// Take accumulated coverage data, if the backend supports it.
     fn take_coverage(&mut self) -> Option<sql_gen::Coverage> {
@@ -199,8 +230,25 @@ impl SqlGenBackend {
         window_function_probability: f64,
         profile: WeightProfile,
     ) -> Self {
+        Self::new_with_options(seed, window_function_probability, profile, false)
+    }
+
+    pub fn new_with_options(
+        seed: u64,
+        window_function_probability: f64,
+        profile: WeightProfile,
+        ivm: bool,
+    ) -> Self {
         let ctx = sql_gen::Context::new_with_seed(seed);
-        let stmt_weights = profile.stmt_weights();
+        let mut stmt_weights = profile.stmt_weights();
+        if ivm {
+            // Schema changes under a table with dependent materialized views
+            // diverge from SQLite by design: Turso rejects ALTER TABLE
+            // outright, and DROP TABLE would orphan the view. Disable both so
+            // IVM runs exercise maintenance, not that asymmetry.
+            stmt_weights.drop_table = 0;
+            stmt_weights.alter_table = 0;
+        }
         tracing::info!("Statement weight profile {profile:?}: {stmt_weights:?}");
         let mut policy = Policy::default()
             .with_stmt_weights(stmt_weights)
@@ -247,6 +295,10 @@ impl SqlGenBackend {
 }
 
 impl SqlGenerator for SqlGenBackend {
+    fn set_transaction_open(&mut self, open: bool) {
+        self.ctx.transaction_mut().set_open(open);
+    }
+
     fn generate(&mut self, schema: &sql_gen::Schema) -> Result<GeneratedStatement> {
         let mut policy = self.policy.clone();
         if !schema.triggers.is_empty() || schema_has_a_shadowed_table_name(schema) {
@@ -270,11 +322,15 @@ impl SqlGenerator for SqlGenBackend {
             .map_err(|e| anyhow::anyhow!("Failed to generate statement: {e}"))?;
         let sql = stmt.to_string();
         let stmt_kind = StmtKind::from(&stmt);
-        let is_ddl = stmt_kind.is_ddl();
-        let mutates_data = matches!(
-            stmt_kind,
-            StmtKind::Insert | StmtKind::Update | StmtKind::Delete
-        );
+        // ROLLBACK and ROLLBACK TO undo changes to data and to the schema, so
+        // the tables are compared and the schema is read again after them.
+        let undoes_changes = stmt_kind == StmtKind::Rollback;
+        let is_ddl = stmt_kind.is_ddl() || undoes_changes;
+        let mutates_data = undoes_changes
+            || matches!(
+                stmt_kind,
+                StmtKind::Insert | StmtKind::Update | StmtKind::Delete
+            );
         let has_unordered_limit =
             stmt.has_unordered_limit() || stmt.non_unique_order_by_reason(schema).is_some();
         let unordered_limit_reason = stmt
@@ -306,6 +362,10 @@ pub struct PropTestBackend {
 
 impl PropTestBackend {
     pub fn new(seed_bytes: [u8; 32], recursive_cte_focus: bool) -> Self {
+        Self::new_with_options(seed_bytes, recursive_cte_focus, false)
+    }
+
+    pub fn new_with_options(seed_bytes: [u8; 32], recursive_cte_focus: bool, ivm: bool) -> Self {
         let test_runner = TestRunner::new_with_rng(
             proptest::test_runner::Config::default(),
             proptest::test_runner::TestRng::from_seed(
@@ -335,6 +395,12 @@ impl PropTestBackend {
             cte.cte_count_range = 1..=3;
             cte.recursive_weight = 100;
             cte.non_recursive_weight = 0;
+        }
+        if ivm {
+            // See SqlGenBackend::new_with_options: DROP/ALTER TABLE on base tables of
+            // materialized views diverge from SQLite by design.
+            profile.drop_table_weight = 0;
+            profile.alter_table = sql_gen_prop::WeightedProfile::new(0);
         }
         Self {
             test_runner,
@@ -411,6 +477,8 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
                     sql_gen::DataType::Text => sql_gen_prop::DataType::Text,
                     sql_gen::DataType::Blob => sql_gen_prop::DataType::Blob,
                     sql_gen::DataType::Null => sql_gen_prop::DataType::Null,
+                    sql_gen::DataType::Numeric => sql_gen_prop::DataType::Real,
+                    sql_gen::DataType::Any => sql_gen_prop::DataType::Blob,
                     // Array types have no prop equivalent — map to Blob
                     sql_gen::DataType::IntegerArray
                     | sql_gen::DataType::RealArray
@@ -471,6 +539,131 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_json_aggregates_accept_blob_columns() {
+        use crate::shrink::{EnginePair, query_results_differ};
+        use sql_gen::{ColumnDef, DataType, Schema, Table};
+
+        let pair = EnginePair::build_strict(
+            "CREATE TABLE t(x BLOB);\nINSERT INTO t VALUES (x'00'), (x'FF'), (NULL);",
+        )
+        .unwrap();
+        let schema = Schema {
+            tables: vec![Table::new("t", vec![ColumnDef::new("x", DataType::Blob)])],
+            ..Default::default()
+        };
+        for seed in 0..100 {
+            let mut generator =
+                SqlGenBackend::new_with_window_weight(seed, 0.0, WeightProfile::OrderedAggregates);
+            generator.policy.stmt_weights = sql_gen::StmtWeights::select_only();
+            generator
+                .policy
+                .function_config
+                .aggregate_function_weights
+                .retain(|(function, _)| function.name == "JSON_GROUP_ARRAY");
+            generator.policy.expr_config.aggregate_filter_probability = 0.0;
+            generator.policy.select_config.group_by_probability = 1.0;
+            generator.policy.select_config.where_probability = 0.0;
+            generator.policy.select_config.having_probability = 0.0;
+            generator.policy.select_config.join_config.join_probability = 0.0;
+            let statement = generator.generate(&schema).unwrap();
+            let (turso, sqlite) = pair.run_both(&statement.sql);
+            assert!(
+                !turso.is_error() && !sqlite.is_error(),
+                "seed {seed}: {}: {turso:?} / {sqlite:?}",
+                statement.sql
+            );
+            assert!(!query_results_differ(&turso, &sqlite), "{}", statement.sql);
+        }
+    }
+
+    #[test]
+    fn ordered_aggregates_match_sqlite_and_ignore_input_scan_order() {
+        use crate::oracle::QueryResult;
+        use crate::shrink::{EnginePair, query_results_differ};
+        use sql_gen::{ColumnDef, DataType, Schema, Table};
+
+        let rows = [
+            "(1, 1, 'a')",
+            "(1, 1.5, 'a')",
+            "(1, NULL, 'A')",
+            "(2, -2, 'b')",
+            "(2, 3, '')",
+            "(2, 3, '')",
+        ];
+        let state = format!(
+            "CREATE TABLE t(g, v, s);\nINSERT INTO t VALUES {};",
+            rows.join(",")
+        );
+        let forward = EnginePair::build_strict(&state).unwrap();
+        let schema = Schema {
+            tables: vec![Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("g", DataType::Integer),
+                    ColumnDef::new("v", DataType::Real),
+                    ColumnDef::new("s", DataType::Text),
+                ],
+            )],
+            ..Default::default()
+        };
+        let mut outcomes = Vec::new();
+        for seed in 0..200 {
+            let mut generator =
+                SqlGenBackend::new_with_window_weight(seed, 0.0, WeightProfile::OrderedAggregates);
+            generator.policy.stmt_weights = sql_gen::StmtWeights::select_only();
+            generator.policy.select_config.group_by_probability = 1.0;
+            generator.policy.select_config.limit_probability = 0.0;
+            generator.policy.select_config.join_config.join_probability = 0.0;
+            let statement = generator.generate(&schema).unwrap();
+            if statement.is_ddl || statement.mutates_data || statement.has_unordered_limit {
+                continue;
+            }
+            let (turso, sqlite) = forward.run_both(&statement.sql);
+            if matches!(
+                (&turso, &sqlite),
+                (QueryResult::Error(_), QueryResult::Error(_))
+            ) {
+                continue;
+            }
+            assert!(
+                !turso.is_error() && !sqlite.is_error(),
+                "seed {seed}: {}: {turso:?} / {sqlite:?}",
+                statement.sql
+            );
+            assert!(
+                !query_results_differ(&turso, &sqlite),
+                "seed {seed}: {}",
+                statement.sql
+            );
+            outcomes.push((seed, statement.sql, turso, sqlite));
+        }
+        assert!(
+            outcomes.len() > 100,
+            "only {} successful comparisons",
+            outcomes.len()
+        );
+        let (turso, sqlite) = forward.run_both("DELETE FROM t");
+        assert!(!turso.is_error() && !sqlite.is_error());
+        let insert = format!(
+            "INSERT INTO t VALUES {}",
+            rows.into_iter().rev().collect::<Vec<_>>().join(",")
+        );
+        let (turso, sqlite) = forward.run_both(&insert);
+        assert!(!turso.is_error() && !sqlite.is_error());
+        for (seed, sql, turso, sqlite) in outcomes {
+            let (reversed_turso, reversed_sqlite) = forward.run_both(&sql);
+            assert!(
+                !query_results_differ(&turso, &reversed_turso),
+                "seed {seed}: {sql}"
+            );
+            assert!(
+                !query_results_differ(&sqlite, &reversed_sqlite),
+                "seed {seed}: {sql}"
+            );
+        }
+    }
 
     #[test]
     fn updates_that_can_choose_different_rows_are_disabled() {
@@ -544,20 +737,33 @@ mod tests {
     }
 
     #[test]
-    fn every_profile_can_read_and_write() {
-        // A profile that never selects, inserts, updates, or deletes would
-        // generate an empty or read-only workload and quietly cover nothing.
+    fn every_profile_can_select_and_insert() {
+        // SELECT exercises each theme. INSERT gives SELECT statements rows to read.
         for profile in [
             WeightProfile::Balanced,
             WeightProfile::Ddl,
             WeightProfile::Triggers,
             WeightProfile::Writes,
             WeightProfile::CorrelatedSubqueries,
+            WeightProfile::OrderedAggregates,
             WeightProfile::Joins,
         ] {
             let w = profile.stmt_weights();
             assert!(w.select > 0, "{profile:?} never selects");
             assert!(w.insert > 0, "{profile:?} never inserts");
+        }
+    }
+
+    #[test]
+    fn general_profiles_can_update_and_delete() {
+        for profile in [
+            WeightProfile::Balanced,
+            WeightProfile::Ddl,
+            WeightProfile::Triggers,
+            WeightProfile::Writes,
+            WeightProfile::CorrelatedSubqueries,
+        ] {
+            let w = profile.stmt_weights();
             assert!(w.update > 0, "{profile:?} never updates");
             assert!(w.delete > 0, "{profile:?} never deletes");
         }
@@ -576,12 +782,45 @@ mod tests {
             "triggers profile should create triggers more often than balanced"
         );
 
-        let joins = SqlGenBackend::new_with_window_weight(1, 0.0, WeightProfile::Joins);
-        assert_eq!(joins.policy.select_config.join_config.join_probability, 1.0);
-        assert_eq!(
-            joins.policy.select_config.join_config.equi_join_probability,
-            1.0
+        let mut balanced = Policy::default();
+        WeightProfile::Balanced.configure_policy(&mut balanced);
+        let mut joins = Policy::default();
+        WeightProfile::Joins.configure_policy(&mut joins);
+        let balanced_join_weights = &balanced.select_config.join_config.join_type_weights;
+        assert!(
+            balanced.select_config.join_config.join_probability > 0.0,
+            "balanced profile should generate joins"
         );
-        assert_eq!(joins.policy.select_config.join_config.max_joins, 3);
+        assert!(
+            balanced_join_weights.right > 0 && balanced_join_weights.full > 0,
+            "balanced profile should generate right and full joins"
+        );
+        assert!(
+            joins.select_config.join_config.join_probability
+                > balanced.select_config.join_config.join_probability,
+            "joins profile should generate joins more often than balanced"
+        );
+    }
+
+    #[test]
+    fn join_profile_disables_order_dependent_aggregates() {
+        let generator = SqlGenBackend::new_with_window_weight(1, 0.0, WeightProfile::Joins);
+        assert!(
+            !generator
+                .policy
+                .function_config
+                .allow_order_dependent_aggregates
+        );
+    }
+
+    #[test]
+    fn join_profile_limits_table_growth() {
+        let generator = SqlGenBackend::new_with_window_weight(1, 0.0, WeightProfile::Joins);
+
+        assert_eq!(generator.policy.insert_config.max_rows, 1);
+        assert!(
+            WeightProfile::Joins.stmt_weights().insert
+                < WeightProfile::Balanced.stmt_weights().insert
+        );
     }
 }

@@ -32,6 +32,7 @@ DEFAULT expression
 CHECK (expression)
 REFERENCES foreign-table [(column-name)] [foreign-key-actions]
 COLLATE collation-name
+[GENERATED ALWAYS] AS (expression) [VIRTUAL]
 ```
 
 ### Table Constraints
@@ -55,6 +56,8 @@ FOREIGN KEY (column-name [, column-name ...]) REFERENCES foreign-table [(column-
 | `schema-name` | The name of an attached database. Defaults to the main database if omitted. |
 | `table-name` | The name of the table to create. |
 | `STRICT` | Enables strict type checking on the table. See [STRICT Tables](#strict-tables). |
+
+When several table options are given (for example `STRICT, WITHOUT ROWID`), they are separated by commas, and a comma must be followed by another option.
 
 ## Column Definitions
 
@@ -86,9 +89,11 @@ CREATE TABLE users (
 
 When a column is declared as `INTEGER PRIMARY KEY`, it becomes an alias for the internal `rowid`, and inserted integer values are used as the row identifier directly. This is the most efficient primary key form.
 
+The PostgreSQL frontend exposes primary keys through its system catalogs, including an index entry for `INTEGER PRIMARY KEY`. This lets `pg_dump` include the primary key constraint without creating a separate physical index for the rowid. These catalog-only indexes use `__turso_internal_pk_index_<table>` names, adding leading underscores when a name is taken. Primary-key constraint names are independent of these internal index names. The PostgreSQL frontend rejects databases containing `WITHOUT ROWID` tables with an error when loading their schema.
+
 #### AUTOINCREMENT
 
-The `AUTOINCREMENT` keyword can only be used with `INTEGER PRIMARY KEY`. It prevents the reuse of rowid values from previously deleted rows by maintaining a counter in the `sqlite_sequence` system table.
+The `AUTOINCREMENT` keyword can only be used with `INTEGER PRIMARY KEY`. It prevents the reuse of rowid values from previously deleted rows by maintaining a counter in the `sqlite_sequence` system table. The `name` column of `sqlite_sequence` has the table name with the case that `CREATE TABLE` gave it.
 
 ```sql
 CREATE TABLE events (
@@ -104,7 +109,7 @@ Without `AUTOINCREMENT`, Turso may reuse rowid values after rows are deleted. Wi
 </Info>
 
 <Warning>
-**AUTOINCREMENT under MVCC (`journal_mode=experimental_mvcc`)**: `sqlite_sequence` is updated lazily — only when the WAL is checkpointed. Between checkpoints it may lag the actual high-water mark or be empty for a freshly-created AUTOINCREMENT table. Do **not** rely on `sqlite_sequence` to recover the current value in MVCC mode. Instead, query the internal sequence backing table directly:
+**AUTOINCREMENT under MVCC (`journal_mode=mvcc`)**: `sqlite_sequence` is updated lazily — only when the WAL is checkpointed. Between checkpoints it may lag the actual high-water mark or be empty for a freshly-created AUTOINCREMENT table. Do **not** rely on `sqlite_sequence` to recover the current value in MVCC mode. Instead, query the internal sequence backing table directly:
 
 ```sql
 SELECT MAX(value) FROM "__turso_internal_seq___turso_internal_autoincrement_<table_name>";
@@ -116,6 +121,8 @@ Note also that MVCC autoincrement does **not** un-burn rolled-back rowids — a 
 </Warning>
 
 ### NOT NULL
+
+The PostgreSQL catalogs report `INTEGER PRIMARY KEY` columns as non-nullable, along with explicitly declared `NOT NULL` columns, so `pg_dump` preserves those constraints.
 
 Prevents the column from containing NULL values. Any INSERT or UPDATE that would set the column to NULL raises a constraint error.
 
@@ -206,6 +213,30 @@ CREATE TABLE contacts (
 );
 ```
 
+### GENERATED ALWAYS AS
+
+A generated column gets its value from an expression over the other columns of the same row. A `VIRTUAL` generated column is calculated each time a query reads the column, so its value is not stored in the row. A `STORED` generated column is calculated each time a row is inserted or updated, and its value is stored in the row.
+
+```sql
+CREATE TABLE order_lines (
+    price REAL,
+    qty INTEGER,
+    total REAL GENERATED ALWAYS AS (price * qty) VIRTUAL
+);
+```
+
+The `GENERATED ALWAYS` and `VIRTUAL` keywords are optional, so `total REAL AS (price * qty)` defines the same column. Write `STORED` after the expression to store the value:
+
+```sql
+CREATE TABLE order_lines (
+    price REAL,
+    qty INTEGER,
+    total REAL GENERATED ALWAYS AS (price * qty) STORED
+);
+```
+
+`INSERT` and `UPDATE` cannot write a generated column. A generated column can read other generated columns, virtual or stored, as long as no column depends on itself. You can create an index on a generated column. A generated column cannot be part of the `PRIMARY KEY`. A stored generated column cannot have an [array type](/docs/sql-reference/data-types#array-types) or a STRUCT or UNION [custom type](/docs/sql-reference/statements/create-type), and its expression cannot read a column that has one. Any other type works, such as `numeric(10,2)`, `varchar(20)`, or `smallint`: the stored value goes through the type's `COERCE` and `ENCODE` like the value of a plain column. `PRAGMA table_info` does not show generated columns, but `PRAGMA table_xinfo` does, with `hidden` set to 2 for a virtual column and 3 for a stored column.
+
 ## Table Constraints
 
 Table constraints apply to one or more columns and are specified after all column definitions.
@@ -291,6 +322,8 @@ Foreign key constraints enforce referential integrity between tables. They ensur
 Foreign key enforcement is off by default. Enable it with `PRAGMA foreign_keys = ON;` before performing operations that should be checked.
 </Info>
 
+The PostgreSQL frontend rejects a `CREATE TABLE` with a foreign key that references a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns that have no PRIMARY KEY or UNIQUE constraint, or a different number of columns than the foreign key has, as PostgreSQL does. It reports these errors in the same order as PostgreSQL, so a missing table is reported before a wrong number of columns.
+
 #### Syntax
 
 ```sql
@@ -306,6 +339,8 @@ FOREIGN KEY (column-name [, column-name ...])
     [DEFERRABLE INITIALLY DEFERRED]
 ```
 
+The columns in `FOREIGN KEY (...)` must be columns of the table. Otherwise `CREATE TABLE` fails with `unknown column "name" in foreign key definition`, as in SQLite.
+
 #### Foreign Key Actions
 
 The `ON DELETE` and `ON UPDATE` clauses specify what happens to child rows when a referenced parent row is deleted or updated.
@@ -317,6 +352,12 @@ The `ON DELETE` and `ON UPDATE` clauses specify what happens to child rows when 
 | `CASCADE` | Deletes or updates all child rows that reference the parent row |
 | `SET NULL` | Sets the foreign key columns in child rows to NULL |
 | `SET DEFAULT` | Sets the foreign key columns in child rows to their default values |
+
+When several foreign keys reference a row that a statement deletes, they apply to the row one after the other, in the same order as in SQLite: the keys of the table that was created last come first, and within a table the key that was declared last comes first. `ON DELETE RESTRICT` is one step in this order. It fails the statement only if a child row still references the deleted row when its turn comes, so an `ON DELETE CASCADE` or `ON DELETE SET NULL` of a key that comes before it can remove the reference first.
+
+The `ON UPDATE` actions run in the same order when a statement changes the parent key, and `ON UPDATE RESTRICT` is one step in it: it fails the statement only if a child row still references the old key when its turn comes.
+
+Within a table, the keys of `REFERENCES` clauses come in the order of their columns, and the `FOREIGN KEY` table constraints come after them. A column that `ALTER TABLE ... ADD COLUMN` adds with a `REFERENCES` clause is the last column, so its key comes after the keys of the other columns and before the table constraints.
 
 ```sql
 CREATE TABLE departments (
@@ -369,20 +410,6 @@ CREATE TABLE bad (
 ) STRICT;
 ```
 
-<Info>
-**Turso Extension**: STRICT tables also support custom types defined with [CREATE TYPE](/docs/sql-reference/statements/create-type) and [array types](/docs/sql-reference/data-types#array-types). Custom types extend the type system with user-defined encoding, decoding, validation, and operator overloading. Array columns are declared by appending `[]` to a base type.
-</Info>
-
-```sql
-CREATE TABLE events (
-    id uuid PRIMARY KEY,
-    name varchar(100) NOT NULL,
-    event_date date,
-    is_active boolean DEFAULT 1,
-    tags TEXT[]
-) STRICT;
-```
-
 ## Unsupported Features
 
 The following CREATE TABLE features are not yet supported:
@@ -400,7 +427,6 @@ The following are available behind [experimental feature flags](/docs/sql-refere
 | Feature | Flag | Notes |
 |---------|------|-------|
 | `WITHOUT ROWID` | `--experimental-without-rowid` | WITHOUT ROWID tables have limitations; see the experimental features page |
-| `GENERATED ALWAYS AS` | `--experimental-generated-columns` | Virtual generated (computed) columns only; stored columns are not yet supported |
 
 ## Examples
 
@@ -482,5 +508,4 @@ CREATE TABLE IF NOT EXISTS sessions (
 - [DROP TABLE](/docs/sql-reference/statements/drop-table) for removing tables
 - [Data Types](/docs/sql-reference/data-types) for type affinity and STRICT table types
 - [CREATE INDEX](/docs/sql-reference/statements/create-index) for indexing table columns
-- [CREATE TYPE](/docs/sql-reference/statements/create-type) for custom types in STRICT tables
 - [INSERT](/docs/sql-reference/statements/insert) for adding rows to a table

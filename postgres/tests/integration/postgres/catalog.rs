@@ -1,979 +1,619 @@
 use crate::common::TempDatabase;
-use turso_core::{Numeric, StepResult, Value};
+use std::sync::Arc;
+use turso_core::Value;
 
-#[turso_macros::test]
-fn test_postgres_pg_namespace(db: TempDatabase) {
+#[turso_macros::test(mvcc)]
+fn test_pg_object_catalog_column_counts(db: TempDatabase) {
     let conn = db.connect_postgres();
-
-    // Switch to PostgreSQL dialect
-
-    // Query pg_namespace virtual table
-    let mut stmt = conn.prepare("SELECT * FROM pg_namespace").unwrap();
-
-    // Should have at least pg_catalog and public namespaces
-    let mut found_pg_catalog = false;
-    let mut found_public = false;
-
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                if let Value::Text(nspname) = row.get_value(1) {
-                    if nspname.as_str() == "pg_catalog" {
-                        found_pg_catalog = true;
-                    } else if nspname.as_str() == "public" {
-                        found_public = true;
-                    }
-                }
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-
-    assert!(found_pg_catalog, "pg_catalog namespace not found");
-    assert!(found_public, "public namespace not found");
-}
-
-#[turso_macros::test]
-fn test_postgres_pg_class(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    // Create a test table in SQLite dialect first
-    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("SELECT set_config('search_path', '', false)")
         .unwrap();
-
-    // Switch to PostgreSQL dialect
-
-    // Query pg_class virtual table
-    let mut stmt = conn
-        .prepare("SELECT relname, relkind FROM pg_class WHERE relkind = 'r'")
-        .unwrap();
-
-    // Should see our users table (once we implement the mapping)
-    let mut _found_users_table = false;
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                if let (Value::Text(relname), Value::Text(relkind)) =
-                    (row.get_value(0), row.get_value(1))
-                {
-                    if relname.as_str() == "users" && relkind.as_str() == "r" {
-                        _found_users_table = true;
-                    }
-                }
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-
-    // For now this won't find the users table as we haven't implemented
-    // the actual mapping from sqlite_master to pg_class yet
-    // This is just testing that the virtual table exists and can be queried
-}
-
-#[turso_macros::test]
-fn test_postgres_pg_attribute(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    // Switch to PostgreSQL dialect
-
-    // Query pg_attribute virtual table
-    let mut stmt = conn.prepare("SELECT COUNT(*) FROM pg_attribute").unwrap();
-
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            if let Value::Numeric(Numeric::Integer(count)) = row.get_value(0) {
-                // For now should be 0 since we haven't implemented the mapping yet
-                assert_eq!(*count, 0);
-            }
-        }
-        _ => panic!("Expected row from COUNT query"),
-    }
-}
-
-#[turso_macros::test]
-fn test_postgres_pg_tables(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    // Create test tables in SQLite dialect first
-    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
-        .unwrap();
-    conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER)")
-        .unwrap();
-
-    // Switch to PostgreSQL dialect
-
-    // Query pg_tables — the standard PG way to list tables
-    let mut stmt = conn
-        .prepare("SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public'")
-        .unwrap();
-
-    let mut found_users = false;
-    let mut found_orders = false;
-
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                let Value::Text(schemaname) = row.get_value(0) else {
-                    panic!("expected text for schemaname");
-                };
-                let Value::Text(tablename) = row.get_value(1) else {
-                    panic!("expected text for tablename");
-                };
-                assert_eq!(schemaname.as_str(), "public");
-                if tablename.as_str() == "users" {
-                    found_users = true;
-                } else if tablename.as_str() == "orders" {
-                    found_orders = true;
-                }
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-
-    assert!(found_users, "users table not found in pg_tables");
-    assert!(found_orders, "orders table not found in pg_tables");
-}
-
-#[turso_macros::test]
-fn test_postgres_pg_tables_no_internal_tables(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    // Create a user table
-    conn.execute("CREATE TABLE mydata (id INTEGER PRIMARY KEY)")
-        .unwrap();
-
-    // Switch to PostgreSQL dialect
-
-    // pg_tables should not expose internal sqlite_* tables
-    let mut stmt = conn.prepare("SELECT tablename FROM pg_tables").unwrap();
-
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                let Value::Text(tablename) = row.get_value(0) else {
-                    panic!("expected text for tablename");
-                };
-                assert!(
-                    !tablename.as_str().starts_with("sqlite_"),
-                    "internal table {} should not appear in pg_tables",
-                    tablename.as_str()
-                );
-            }
-            StepResult::Done => break,
-            _ => {}
+    for (table, columns) in [
+        ("pg_language", 9),
+        ("pg_operator", 15),
+        ("pg_opclass", 9),
+        ("pg_opfamily", 5),
+        ("pg_ts_parser", 8),
+        ("pg_ts_template", 5),
+        ("pg_ts_dict", 6),
+        ("pg_ts_config", 5),
+        ("pg_foreign_data_wrapper", 7),
+        ("pg_foreign_server", 8),
+        ("pg_default_acl", 5),
+        ("pg_conversion", 8),
+        ("pg_range", 7),
+        ("pg_event_trigger", 7),
+        ("pg_subscription", 17),
+        ("pg_largeobject_metadata", 3),
+        ("pg_amop", 9),
+        ("pg_amproc", 6),
+    ] {
+        for name in [table.to_owned(), format!("pg_catalog.{table}")] {
+            let stmt = conn.prepare(format!("SELECT * FROM {name}")).unwrap();
+            assert_eq!(stmt.num_columns(), columns, "{name}");
         }
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────
-// pg_type tests
-// ──────────────────────────────────────────────────────────────────────
-
-#[turso_macros::test]
-fn test_pg_type_has_builtin_types(db: TempDatabase) {
+#[turso_macros::test(mvcc)]
+fn test_pg_function_support_catalog_column_counts(db: TempDatabase) {
     let conn = db.connect_postgres();
+    conn.execute("SELECT set_config('search_path', '', false)")
+        .unwrap();
+    for (table, columns) in [("pg_init_privs", 5), ("pg_cast", 6), ("pg_transform", 5)] {
+        for name in [table.to_owned(), format!("pg_catalog.{table}")] {
+            let stmt = conn.prepare(format!("SELECT * FROM {name}")).unwrap();
+            assert_eq!(stmt.num_columns(), columns, "{name}");
+        }
+    }
+}
 
-    // Check well-known types exist with correct OIDs
-    let cases = [("int4", 23), ("text", 25), ("bool", 16), ("uuid", 2950)];
-    for (type_name, expected_oid) in cases {
+#[turso_macros::test(mvcc)]
+fn test_physical_catalog_tableoid_is_hidden(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE indexed (id INTEGER PRIMARY KEY, value TEXT UNIQUE DEFAULT 'a')")
+        .unwrap();
+    assert_eq!(
+        conn.prepare("SELECT * FROM pg_class")
+            .unwrap()
+            .num_columns(),
+        34
+    );
+    assert_eq!(
+        conn.prepare("SELECT * FROM pg_namespace")
+            .unwrap()
+            .num_columns(),
+        4
+    );
+    assert_eq!(
+        conn.prepare("SELECT * FROM pg_catalog.pg_depend")
+            .unwrap()
+            .num_columns(),
+        7
+    );
+    assert!(conn.prepare("DELETE FROM pg_depend").is_err());
+    let mut tablespaces = conn.prepare("SELECT * FROM pg_tablespace").unwrap();
+    assert_eq!(tablespaces.num_columns(), 5);
+    assert!(tablespaces.run_collect_rows().unwrap().is_empty());
+}
+
+#[turso_macros::test(mvcc)]
+fn test_physical_catalog_boolean_metadata(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE indexed (id INTEGER PRIMARY KEY, value TEXT UNIQUE)")
+        .unwrap();
+    conn.execute("CREATE TABLE plain (value TEXT)").unwrap();
+    let mut booleans = conn
+        .prepare(
+            "SELECT c.relname, c.relhasindex FROM pg_class c
+             LEFT JOIN pg_depend d ON (c.relkind = 'S' AND d.classid = 'pg_class'::regclass
+                 AND d.objid = c.oid AND d.objsubid = 0
+                 AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i'))
+             WHERE c.relname IN ('indexed', 'plain') ORDER BY c.relname",
+        )
+        .unwrap();
+    assert_eq!(booleans.get_column_decltype(1).as_deref(), Some("BOOLEAN"));
+    assert_eq!(
+        booleans.run_collect_rows().unwrap(),
+        vec![
+            vec![Value::build_text("indexed"), Value::from_i64(1)],
+            vec![Value::build_text("plain"), Value::from_i64(0)],
+        ]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn test_pg_extension_has_no_postgres_extensions(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("SELECT set_config('search_path', '', false)")
+        .unwrap();
+    for table in ["pg_extension", "pg_catalog.pg_extension"] {
         let mut stmt = conn
             .prepare(format!(
-                "SELECT oid FROM pg_type WHERE typname = '{type_name}'"
+                "SELECT x.tableoid, x.oid, x.extname, n.nspname, x.extrelocatable,
+                        x.extversion, x.extconfig, x.extcondition
+                 FROM {table} x JOIN pg_namespace n ON n.oid = x.extnamespace"
             ))
             .unwrap();
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                let Value::Numeric(Numeric::Integer(oid)) = row.get_value(0) else {
-                    panic!("expected integer oid for {type_name}");
-                };
-                assert_eq!(*oid, expected_oid, "wrong OID for {type_name}");
-            }
-            _ => panic!("{type_name} not found in pg_type"),
-        }
+        assert_eq!(stmt.num_columns(), 8);
+        assert!(stmt.run_collect_rows().unwrap().is_empty());
     }
+    let mut stmt = conn.prepare("SELECT * FROM pg_extension").unwrap();
+    assert_eq!(stmt.num_columns(), 8);
+    assert!(stmt.run_collect_rows().unwrap().is_empty());
+    assert!(conn.prepare("DELETE FROM pg_extension").is_err());
 }
 
-#[turso_macros::test]
-fn test_pg_type_array_types(db: TempDatabase) {
+#[turso_macros::test(mvcc)]
+fn test_pg_settings_tracks_connection_and_reused_statement(db: TempDatabase) {
     let conn = db.connect_postgres();
-
-    // _int4 should exist with typelem pointing to int4 (oid=23)
-    let mut stmt = conn
-        .prepare("SELECT oid, typelem FROM pg_type WHERE typname = '_int4'")
+    let other = db.connect_postgres();
+    let default = Value::build_text("\"$user\", public");
+    let mut setting = conn
+        .prepare("SELECT setting, source FROM pg_settings WHERE name = 'search_path'")
         .unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Numeric(Numeric::Integer(oid)) = row.get_value(0) else {
-                panic!("expected integer oid");
-            };
-            let Value::Numeric(Numeric::Integer(typelem)) = row.get_value(1) else {
-                panic!("expected integer typelem");
-            };
-            assert_eq!(*oid, 1007, "_int4 should have oid 1007");
-            assert_eq!(*typelem, 23, "_int4 typelem should be 23 (int4)");
-        }
-        _ => panic!("_int4 not found in pg_type"),
-    }
-
-    // _text should exist with typelem pointing to text (oid=25)
-    let mut stmt = conn
-        .prepare("SELECT typelem FROM pg_type WHERE typname = '_text'")
-        .unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Numeric(Numeric::Integer(typelem)) = row.get_value(0) else {
-                panic!("expected integer typelem");
-            };
-            assert_eq!(*typelem, 25, "_text typelem should be 25 (text)");
-        }
-        _ => panic!("_text not found in pg_type"),
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// pg_index tests
-// ──────────────────────────────────────────────────────────────────────
-
-#[turso_macros::test]
-fn test_pg_index_populated(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
-        .unwrap();
-    conn.execute("CREATE INDEX idx_items_name ON items(name)")
-        .unwrap();
-
-    // Join pg_index with pg_class to get index name
-    let mut stmt = conn
-        .prepare(
-            "SELECT c.relname, i.indkey, i.indisunique, i.indisprimary
-             FROM pg_index i
-             JOIN pg_class c ON c.oid = i.indexrelid
-             WHERE c.relname = 'idx_items_name'",
-        )
-        .unwrap();
-
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Text(relname) = row.get_value(0) else {
-                panic!("expected text relname");
-            };
-            let Value::Text(indkey) = row.get_value(1) else {
-                panic!("expected text indkey");
-            };
-            let Value::Numeric(Numeric::Integer(indisunique)) = row.get_value(2) else {
-                panic!("expected integer indisunique");
-            };
-            assert_eq!(relname.as_str(), "idx_items_name");
-            // name is column 2 (1-based), so indkey should be "2"
-            assert_eq!(
-                indkey.as_str(),
-                "2",
-                "indkey should be 2 (name is 2nd column)"
-            );
-            assert_eq!(*indisunique, 0, "non-unique index");
-        }
-        _ => panic!("idx_items_name not found in pg_index join pg_class"),
-    }
-}
-
-#[turso_macros::test]
-fn test_pg_index_primary_key(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    conn.execute("CREATE TABLE pk_test (a TEXT, b TEXT, PRIMARY KEY (a, b))")
-        .unwrap();
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT i.indisprimary, i.indisunique, i.indkey
-             FROM pg_index i
-             JOIN pg_class ct ON ct.oid = i.indrelid
-             WHERE ct.relname = 'pk_test' AND i.indisprimary = 1",
-        )
-        .unwrap();
-
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Numeric(Numeric::Integer(indisprimary)) = row.get_value(0) else {
-                panic!("expected integer");
-            };
-            let Value::Numeric(Numeric::Integer(indisunique)) = row.get_value(1) else {
-                panic!("expected integer");
-            };
-            let Value::Text(indkey) = row.get_value(2) else {
-                panic!("expected text indkey");
-            };
-            assert_eq!(*indisprimary, 1);
-            assert_eq!(*indisunique, 1);
-            assert_eq!(indkey.as_str(), "1 2", "PK columns a=1, b=2");
-        }
-        _ => panic!("primary key index not found for pk_test"),
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// pg_constraint tests
-// ──────────────────────────────────────────────────────────────────────
-
-#[turso_macros::test]
-fn test_pg_constraint_pk_and_fk(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    conn.pragma_update("foreign_keys", "ON").unwrap();
-    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT)")
-        .unwrap();
-    conn.execute(
-        "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE)",
-    )
-    .unwrap();
-
-    // Check PK constraint on parent
-    let mut stmt = conn
-        .prepare(
-            "SELECT conname, contype FROM pg_constraint
-             JOIN pg_class c ON c.oid = conrelid
-             WHERE c.relname = 'parent' AND contype = 'p'",
-        )
-        .unwrap();
-
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Text(conname) = row.get_value(0) else {
-                panic!("expected text conname");
-            };
-            let Value::Text(contype) = row.get_value(1) else {
-                panic!("expected text contype");
-            };
-            assert_eq!(conname.as_str(), "parent_pkey");
-            assert_eq!(contype.as_str(), "p");
-        }
-        _ => panic!("PK constraint not found for parent table"),
-    }
-
-    // Check FK constraint on child
-    let mut stmt = conn
-        .prepare(
-            "SELECT conname, contype, confdeltype FROM pg_constraint
-             JOIN pg_class c ON c.oid = conrelid
-             WHERE c.relname = 'child' AND contype = 'f'",
-        )
-        .unwrap();
-
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Text(conname) = row.get_value(0) else {
-                panic!("expected text conname");
-            };
-            let Value::Text(contype) = row.get_value(1) else {
-                panic!("expected text contype");
-            };
-            let Value::Text(confdeltype) = row.get_value(2) else {
-                panic!("expected text confdeltype");
-            };
-            assert!(
-                conname.as_str().contains("fkey"),
-                "FK name should contain 'fkey'"
-            );
-            assert_eq!(contype.as_str(), "f");
-            assert_eq!(confdeltype.as_str(), "c", "ON DELETE CASCADE = 'c'");
-        }
-        _ => panic!("FK constraint not found for child table"),
-    }
-}
-
-#[turso_macros::test]
-fn test_pg_constraint_check(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    conn.execute("CREATE TABLE checked (id INTEGER, val INTEGER CHECK(val > 0))")
-        .unwrap();
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT contype, conbin FROM pg_constraint
-             JOIN pg_class c ON c.oid = conrelid
-             WHERE c.relname = 'checked' AND contype = 'c'",
-        )
-        .unwrap();
-
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Text(contype) = row.get_value(0) else {
-                panic!("expected text contype");
-            };
-            assert_eq!(contype.as_str(), "c", "should be CHECK constraint");
-            // conbin should contain the check expression
-            if let Value::Text(conbin) = row.get_value(1) {
-                assert!(
-                    conbin.as_str().contains("val") && conbin.as_str().contains("0"),
-                    "conbin should reference val and 0, got: {}",
-                    conbin.as_str()
-                );
-            }
-        }
-        _ => panic!("CHECK constraint not found for checked table"),
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// pg_class index row tests
-// ──────────────────────────────────────────────────────────────────────
-
-#[turso_macros::test]
-fn test_pg_class_includes_indexes(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    conn.execute("CREATE TABLE indexed (id INTEGER PRIMARY KEY, data TEXT)")
-        .unwrap();
-    conn.execute("CREATE INDEX idx_indexed_data ON indexed(data)")
-        .unwrap();
-
-    // pg_class should have relkind='i' rows for indexes
-    let mut stmt = conn
-        .prepare(
-            "SELECT relname, relkind, relam FROM pg_class
-             WHERE relname = 'idx_indexed_data' AND relkind = 'i'",
-        )
-        .unwrap();
-
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Text(relname) = row.get_value(0) else {
-                panic!("expected text");
-            };
-            let Value::Text(relkind) = row.get_value(1) else {
-                panic!("expected text");
-            };
-            let Value::Numeric(Numeric::Integer(relam)) = row.get_value(2) else {
-                panic!("expected integer relam");
-            };
-            assert_eq!(relname.as_str(), "idx_indexed_data");
-            assert_eq!(relkind.as_str(), "i");
-            assert_eq!(*relam, 403, "index relam should be 403 (btree)");
-        }
-        _ => panic!("idx_indexed_data not found in pg_class with relkind='i'"),
-    }
-}
-
-/// Test that schema-qualified pg_catalog references work (e.g. `pg_catalog.pg_class`).
-/// psql's `\dt` command sends queries like:
-///   SELECT ... FROM pg_catalog.pg_class c
-///     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-///   WHERE ... AND pg_catalog.pg_table_is_visible(c.oid)
-/// This must not fail with "no such database: pg_catalog".
-#[turso_macros::test]
-fn test_pg_catalog_schema_qualified_tables(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE widgets (id INTEGER PRIMARY KEY, label TEXT)")
-        .unwrap();
-
-    // pg_catalog.pg_class — the core of psql \dt
-    let mut stmt = conn
-        .prepare("SELECT c.relname FROM pg_catalog.pg_class c WHERE c.relkind = 'r'")
-        .unwrap();
-    let mut found = false;
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                if let Value::Text(name) = row.get_value(0) {
-                    if name.as_str() == "widgets" {
-                        found = true;
-                    }
-                }
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-    assert!(found, "widgets table not found via pg_catalog.pg_class");
-    drop(stmt);
-
-    // pg_catalog.pg_namespace
-    let mut stmt = conn
-        .prepare("SELECT nspname FROM pg_catalog.pg_namespace")
-        .unwrap();
-    let mut found_public = false;
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                if let Value::Text(ns) = row.get_value(0) {
-                    if ns.as_str() == "public" {
-                        found_public = true;
-                    }
-                }
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-    assert!(
-        found_public,
-        "public namespace not found via pg_catalog.pg_namespace"
+    assert_eq!(
+        setting.run_collect_rows().unwrap(),
+        vec![vec![default.clone(), Value::build_text("default")]]
     );
-    drop(stmt);
-
-    // JOIN across schema-qualified catalog tables (simplified \dt query)
-    let mut stmt = conn
-        .prepare(
-            "SELECT n.nspname, c.relname \
-             FROM pg_catalog.pg_class c \
-             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind = 'r'",
-        )
+    for value in [" \"My,Schema\", PUBLIC ", ""] {
+        conn.execute(format!(
+            "SELECT set_config('search_path', '{value}', false)"
+        ))
         .unwrap();
-    let mut found = false;
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                if let Value::Text(name) = row.get_value(1) {
-                    if name.as_str() == "widgets" {
-                        found = true;
-                    }
-                }
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-    assert!(
-        found,
-        "widgets not found via pg_catalog.pg_class JOIN pg_catalog.pg_namespace"
-    );
-}
-
-/// Test that `public.tablename` also resolves correctly (not as an ATTACH db).
-#[turso_macros::test]
-fn test_public_schema_qualified_tables(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE gadgets (id INTEGER PRIMARY KEY, name TEXT)")
-        .unwrap();
-    conn.execute("INSERT INTO gadgets (id, name) VALUES (1, 'phone')")
-        .unwrap();
-
-    let mut stmt = conn
-        .prepare("SELECT name FROM public.gadgets WHERE id = 1")
-        .unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            assert_eq!(row.get_value(0).to_string(), "phone");
-        }
-        _ => panic!("expected row from public.gadgets"),
-    }
-}
-
-#[turso_macros::test]
-fn test_format_type_expanded(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    // Basic types
-    let cases = vec![
-        (16, "boolean"),
-        (23, "integer"),
-        (25, "text"),
-        (114, "json"),
-        (3802, "jsonb"),
-        (2950, "uuid"),
-        (1082, "date"),
-        (1114, "timestamp without time zone"),
-        (1184, "timestamp with time zone"),
-        (1186, "interval"),
-        (2278, "void"),
-        (2205, "regclass"),
-        (2206, "regtype"),
-        (1000, "boolean[]"),
-        (1007, "integer[]"),
-        (1009, "text[]"),
-    ];
-
-    for (oid, expected) in cases {
-        let mut stmt = conn
-            .prepare(format!("SELECT format_type({oid}, -1)"))
-            .unwrap();
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                assert_eq!(
-                    row.get_value(0).to_string(),
-                    expected,
-                    "format_type({oid}, -1) should return '{expected}'"
-                );
-            }
-            _ => panic!("expected row for format_type({oid}, -1)"),
-        }
-    }
-
-    // varchar with typemod
-    let mut stmt = conn.prepare("SELECT format_type(1043, 54)").unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            assert_eq!(row.get_value(0).to_string(), "character varying(50)");
-        }
-        _ => panic!("expected row for format_type with typemod"),
-    }
-}
-
-#[turso_macros::test]
-fn test_pg_type_is_visible(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    let mut stmt = conn.prepare("SELECT pg_type_is_visible(23)").unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            assert_eq!(*row.get_value(0), Value::from_i64(1));
-        }
-        _ => panic!("expected row"),
-    }
-}
-
-#[turso_macros::test]
-fn test_lpad_rpad(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    // lpad with fill char
-    let mut stmt = conn.prepare("SELECT lpad('hi', 5, '*')").unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            assert_eq!(row.get_value(0).to_string(), "***hi");
-        }
-        _ => panic!("expected row"),
-    }
-    drop(stmt);
-
-    // rpad with fill char
-    let mut stmt = conn.prepare("SELECT rpad('hi', 5, '-')").unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            assert_eq!(row.get_value(0).to_string(), "hi---");
-        }
-        _ => panic!("expected row"),
-    }
-    drop(stmt);
-
-    // lpad with default space fill
-    let mut stmt = conn.prepare("SELECT lpad('hi', 5)").unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            assert_eq!(row.get_value(0).to_string(), "   hi");
-        }
-        _ => panic!("expected row"),
-    }
-    drop(stmt);
-
-    // Truncation when string is longer than length
-    let mut stmt = conn.prepare("SELECT lpad('hello world', 5)").unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            assert_eq!(row.get_value(0).to_string(), "hello");
-        }
-        _ => panic!("expected row"),
-    }
-}
-
-#[turso_macros::test]
-fn test_pg_get_constraintdef(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT UNIQUE)")
-        .unwrap();
-    conn.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE, age INTEGER CHECK(age > 0))")
-        .unwrap();
-
-    // Collect all constraint definitions
-    let mut stmt = conn
-        .prepare("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint")
-        .unwrap();
-    let mut defs: Vec<(String, String)> = Vec::new();
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                let name = row.get_value(0).to_string();
-                let def = row.get_value(1).to_string();
-                defs.push((name, def));
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-
-    // Check we got real definitions, not NULLs
-    assert!(
-        !defs.is_empty(),
-        "expected constraint definitions, got: {defs:?}"
-    );
-    for (name, def) in &defs {
-        assert!(
-            !def.is_empty(),
-            "constraint '{name}' should have a definition"
+        setting.reset().unwrap();
+        assert_eq!(
+            setting.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text(value), Value::build_text("session")]]
+        );
+        assert_eq!(
+            other
+                .prepare("SELECT setting FROM pg_settings WHERE name = 'search_path'")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![default.clone()]]
         );
     }
-
-    // Find a PK constraint
-    let has_pk = defs.iter().any(|(_, d)| d.starts_with("PRIMARY KEY"));
-    assert!(
-        has_pk,
-        "should have a PRIMARY KEY constraint, got: {defs:?}"
+    conn.execute("SET search_path TO public").unwrap();
+    setting.reset().unwrap();
+    assert_eq!(
+        setting.run_collect_rows().unwrap(),
+        vec![vec![
+            Value::build_text("public"),
+            Value::build_text("session")
+        ]]
     );
-
-    // Find the FK constraint
-    let has_fk = defs
-        .iter()
-        .any(|(_, d)| d.contains("FOREIGN KEY") && d.contains("REFERENCES"));
-    assert!(
-        has_fk,
-        "should have a FOREIGN KEY constraint, got: {defs:?}"
+    conn.execute("SELECT set_config('search_path', NULL, false)")
+        .unwrap();
+    setting.reset().unwrap();
+    assert_eq!(
+        setting.run_collect_rows().unwrap(),
+        vec![vec![default, Value::build_text("default")]]
     );
 }
 
-#[turso_macros::test]
-fn test_pg_get_indexdef(db: TempDatabase) {
+#[turso_macros::test(mvcc)]
+fn test_pg_settings_omits_unsupported_restrictions(db: TempDatabase) {
     let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL)")
+    conn.execute("SELECT set_config('search_path', '', false)")
         .unwrap();
-    conn.execute("CREATE INDEX idx_items_name ON items(name)")
-        .unwrap();
-    conn.execute("CREATE UNIQUE INDEX idx_items_price ON items(price)")
-        .unwrap();
+    for table in ["pg_settings", "pg_catalog.pg_settings"] {
+        let mut stmt = conn
+            .prepare(format!(
+                "SELECT set_config(name, 'view, foreign-table', false)
+                 FROM {table} WHERE name = 'restrict_nonsystem_relation_kind'"
+            ))
+            .unwrap();
+        assert!(stmt.run_collect_rows().unwrap().is_empty());
+    }
+    assert!(conn
+        .execute("SELECT set_config('restrict_nonsystem_relation_kind', 'view', false)")
+        .is_err());
+}
 
-    // Get index definitions via pg_class (indexes have relkind='i')
+/// The DDL that `pg_get_tabledef` reports names tables as a user writes
+/// them, not by the names their schema rows store them under, so the DDL
+/// can be run again.
+#[turso_macros::test(mvcc)]
+fn test_pg_get_tabledef_names_tables_as_a_user_writes_them(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA app").unwrap();
+    conn.execute("CREATE TABLE \"T\"(x int PRIMARY KEY, y int REFERENCES \"T\"(x))")
+        .unwrap();
+    conn.execute("CREATE TABLE app.\"U\"(a int REFERENCES \"T\"(x))")
+        .unwrap();
     let mut stmt = conn
-        .prepare("SELECT pg_get_indexdef(oid) FROM pg_class WHERE relkind = 'i'")
+        .query("SELECT schema_name, table_name, ddl FROM pg_get_tabledef ORDER BY schema_name")
+        .unwrap()
         .unwrap();
-    let mut defs: Vec<String> = Vec::new();
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                let def = row.get_value(0).to_string();
-                defs.push(def);
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
+    let mut rows = Vec::new();
+    while let turso_core::StepResult::Row = stmt.step().unwrap() {
+        let row = stmt.row().unwrap();
+        rows.push(
+            (0..3)
+                .map(|i| row.get_value(i).to_string())
+                .collect::<Vec<_>>(),
+        );
     }
-
-    assert!(!defs.is_empty(), "expected index definitions");
-
-    let has_name_idx = defs
-        .iter()
-        .any(|d| d.contains("idx_items_name") && d.contains("items") && d.contains("name"));
-    assert!(has_name_idx, "should have idx_items_name definition");
-
-    let has_unique_idx = defs
-        .iter()
-        .any(|d| d.contains("UNIQUE") && d.contains("idx_items_price"));
-    assert!(
-        has_unique_idx,
-        "should have UNIQUE idx_items_price definition"
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                "app".to_string(),
+                "U".to_string(),
+                "CREATE TABLE \"U\"(a int REFERENCES public.\"T\"(x))".to_string()
+            ],
+            vec![
+                "public".to_string(),
+                "T".to_string(),
+                "CREATE TABLE \"T\"(x int PRIMARY KEY, y int REFERENCES \"T\"(x))".to_string()
+            ],
+        ]
     );
 }
 
 #[turso_macros::test]
-fn test_pg_attrdef_populated(db: TempDatabase) {
+fn test_alter_table_preserves_catalog_names_after_reopen(db: TempDatabase) {
     let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE defaults_test (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'unnamed', score INTEGER DEFAULT 0)")
+    conn.execute("CREATE SCHEMA app").unwrap();
+    conn.execute("CREATE TABLE \"Mixed\"(id int)").unwrap();
+    conn.execute("CREATE TABLE app.\"Mixed\"(id int, removed int)")
+        .unwrap();
+    conn.execute("ALTER TABLE \"Mixed\" ADD COLUMN added int")
+        .unwrap();
+    conn.execute("ALTER TABLE app.\"Mixed\" DROP COLUMN removed")
         .unwrap();
 
-    let mut stmt = conn.prepare("SELECT adnum, adbin FROM pg_attrdef").unwrap();
-    let mut rows: Vec<(i64, String)> = Vec::new();
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                let adnum = match row.get_value(0) {
-                    Value::Numeric(Numeric::Integer(n)) => *n,
-                    _ => panic!("expected integer adnum"),
-                };
-                let adbin = row.get_value(1).to_string();
-                rows.push((adnum, adbin));
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-
-    assert!(
-        rows.len() >= 2,
-        "expected at least 2 default values, got {}",
-        rows.len()
+    let path = db.path.clone();
+    let io = db.io.clone();
+    drop(conn);
+    drop(db);
+    let db = turso_pg::open_database_with_io(
+        io,
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new().with_custom_types(true),
+    )
+    .unwrap();
+    let conn = turso_pg::Connection::connect(&db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT schemaname, tablename FROM pg_tables ORDER BY schemaname")
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![
+            vec![Value::build_text("app"), Value::build_text("Mixed")],
+            vec![Value::build_text("public"), Value::build_text("Mixed")],
+        ]
     );
 }
 
-// ---------------------------------------------------------------------------
-// Tests for tables created in PG mode (not SQLite mode).
-// These catch regressions where PG CREATE TABLE compiles but the bytecode
-// is never executed (e.g. when DDL statements with 0 result columns are
-// not stepped through).
-// ---------------------------------------------------------------------------
-
-#[turso_macros::test]
-fn test_pg_create_table_visible_in_pg_tables(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    // Create table purely in PG mode
-    conn.execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)")
-        .unwrap();
-
-    // Verify it appears in pg_tables
-    let mut stmt = conn
-        .prepare("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
-        .unwrap();
-    let mut found = false;
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                if let Value::Text(name) = row.get_value(0) {
-                    if name.as_str() == "items" {
-                        found = true;
-                    }
-                }
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
+#[test]
+fn pg_attribute_keeps_the_type_modifier_of_a_negative_scale_after_alter_table_and_reopen() {
+    let db = TempDatabase::builder().build();
+    {
+        let conn = db.connect_postgres();
+        conn.execute("CREATE TABLE rewritten (c numeric(6,-3), v varchar(4))")
+            .unwrap();
+        conn.execute("ALTER TABLE rewritten ADD COLUMN x int")
+            .unwrap();
     }
-    assert!(found, "table created in PG mode not found in pg_tables");
-}
-
-#[turso_macros::test]
-fn test_pg_create_table_visible_in_pg_class(db: TempDatabase) {
+    let db = db.reopen();
     let conn = db.connect_postgres();
-
-    conn.execute("CREATE TABLE widgets (id INT, label TEXT)")
-        .unwrap();
-
-    let mut stmt = conn
-        .prepare("SELECT relname FROM pg_class WHERE relkind = 'r'")
-        .unwrap();
-    let mut found = false;
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                if let Value::Text(name) = row.get_value(0) {
-                    if name.as_str() == "widgets" {
-                        found = true;
-                    }
-                }
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-    assert!(found, "table created in PG mode not found in pg_class");
-}
-
-#[turso_macros::test]
-fn test_pg_create_table_columns_in_pg_attribute(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    conn.execute("CREATE TABLE products (id INT PRIMARY KEY, name TEXT, price INT)")
-        .unwrap();
-
-    // Join pg_attribute + pg_class + pg_type to get column info (same query tursopg \d uses)
     let mut stmt = conn
         .prepare(
-            "SELECT a.attname, t.typname \
-             FROM pg_attribute a \
-             JOIN pg_class c ON a.attrelid = c.oid \
-             JOIN pg_type t ON a.atttypid = t.oid \
-             WHERE c.relname = 'products' AND a.attnum > 0 AND a.attisdropped = 0 \
-             ORDER BY a.attnum",
+            "SELECT attname, atttypmod, format_type(atttypid, atttypmod) FROM pg_attribute \
+             WHERE attrelid = 'rewritten'::regclass AND attnum > 0 ORDER BY attnum",
         )
         .unwrap();
-
-    let mut columns = Vec::new();
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                let row = stmt.row().unwrap();
-                let name = row.get_value(0).to_string();
-                let typ = row.get_value(1).to_string();
-                columns.push((name, typ));
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
-    }
-
-    assert_eq!(columns.len(), 3, "expected 3 columns, got {columns:?}");
-    assert_eq!(columns[0].0, "id");
-    assert_eq!(columns[1].0, "name");
-    assert_eq!(columns[1].1, "text");
-    assert_eq!(columns[2].0, "price");
-}
-
-#[turso_macros::test]
-fn test_pg_create_table_then_insert_and_select(db: TempDatabase) {
-    let conn = db.connect_postgres();
-
-    conn.execute("CREATE TABLE kv (k TEXT, v INT)").unwrap();
-    conn.execute("INSERT INTO kv VALUES ('hello', 42)").unwrap();
-
-    let mut stmt = conn.prepare("SELECT k, v FROM kv").unwrap();
-    match stmt.step().unwrap() {
-        StepResult::Row => {
-            let row = stmt.row().unwrap();
-            let Value::Text(k) = row.get_value(0) else {
-                panic!("expected text");
-            };
-            assert_eq!(k.as_str(), "hello");
-            let Value::Numeric(Numeric::Integer(v)) = row.get_value(1) else {
-                panic!("expected integer");
-            };
-            assert_eq!(*v, 42);
-        }
-        _ => panic!("expected a row"),
-    }
-    assert!(
-        matches!(stmt.step().unwrap(), StepResult::Done),
-        "expected exactly one row"
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![
+            vec![
+                Value::build_text("c"),
+                Value::from_i64(395265),
+                Value::build_text("numeric(6,-3)")
+            ],
+            vec![
+                Value::build_text("v"),
+                Value::from_i64(8),
+                Value::build_text("character varying(4)")
+            ],
+            vec![
+                Value::build_text("x"),
+                Value::from_i64(-1),
+                Value::build_text("integer")
+            ],
+        ]
     );
 }
 
-#[turso_macros::test]
-fn test_pg_create_table_in_pg_database(db: TempDatabase) {
+/// Opening a database and reading its schema again go through the same
+/// steps, so the catalogs must report the same objects after both.
+#[test]
+fn catalogs_report_the_same_objects_after_open_and_after_the_schema_is_read_again() {
+    let db = TempDatabase::builder().build();
+    {
+        let conn = db.connect_postgres();
+        conn.execute("CREATE SCHEMA app").unwrap();
+        conn.execute("CREATE SEQUENCE app.ids START WITH 5")
+            .unwrap();
+        conn.execute("CREATE TYPE mood AS ENUM ('happy', 'sad')")
+            .unwrap();
+        conn.execute("CREATE ROLE alice").unwrap();
+        conn.execute("CREATE TABLE app.docs (id int PRIMARY KEY, feeling mood)")
+            .unwrap();
+        conn.execute("CREATE INDEX docs_feeling ON app.docs (feeling)")
+            .unwrap();
+        conn.execute("ALTER TABLE app.docs OWNER TO alice").unwrap();
+    }
+    let db = db.reopen();
     let conn = db.connect_postgres();
 
-    // pg_database should return at least one row
-    let mut stmt = conn.prepare("SELECT datname FROM pg_database").unwrap();
-    let mut found = false;
-    loop {
-        match stmt.step().unwrap() {
-            StepResult::Row => {
-                found = true;
-            }
-            StepResult::Done => break,
-            _ => {}
-        }
+    let after_open = catalog_rows(&conn);
+    conn.inner().force_reparse_schema_without_publish().unwrap();
+    let after_reading_again = catalog_rows(&conn);
+
+    for name in ["app", "ids", "mood", "alice", "docs", "docs_feeling"] {
+        assert!(
+            after_open
+                .iter()
+                .any(|row| row.contains(&Value::build_text(name))),
+            "{name} is missing from the catalogs: {after_open:?}"
+        );
     }
-    assert!(found, "pg_database should return at least one row");
+    assert_eq!(after_open, after_reading_again);
+}
+
+/// Every user table needs a row in the classes table. A file where one is
+/// missing is corrupt: open must fail, and so must a reload.
+#[test]
+fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_read_again() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE docs (id int)").unwrap();
+    conn.inner()
+        .prepare_engine_schema_statement(
+            "DELETE FROM __turso_internal_classes WHERE relname = 'docs'",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    let expected = format!(
+        "relation \"docs\" of namespace {} has no row in __turso_internal_classes",
+        public_namespace(&conn)
+    );
+
+    let error = conn
+        .inner()
+        .force_reparse_schema_without_publish()
+        .unwrap_err();
+    assert!(
+        matches!(&error, turso_core::LimboError::Corrupt(message) if *message == expected),
+        "{error:?}"
+    );
+
+    conn.close().unwrap();
+    drop(conn);
+    let TempDatabase { path, io, db } = db;
+    drop(db);
+    let Err(error) = turso_pg::open_database_with_io(
+        io,
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new().with_encryption(true),
+    ) else {
+        panic!("a database with a table that has no class row opened");
+    };
+    assert!(error.to_string().contains(&expected), "{error}");
+}
+
+/// The id of the namespace of the schema `public`.
+fn public_namespace(conn: &turso_pg::Connection) -> u32 {
+    conn.inner().with_schema(turso_core::MAIN_DB_ID, |schema| {
+        schema
+            .namespace_named("public")
+            .expect("a PostgreSQL database has the schema public")
+            .as_u32()
+    })
+}
+
+/// What the catalogs report about schemas, relations, sequences, types and
+/// roles.
+fn catalog_rows(conn: &turso_pg::Connection) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT oid, nspname, nspowner FROM pg_namespace ORDER BY oid",
+        "SELECT oid, relname, relnamespace, relkind, relowner FROM pg_class ORDER BY oid",
+        "SELECT schemaname, sequencename, start_value, increment_by FROM pg_sequences \
+         ORDER BY schemaname, sequencename",
+        "SELECT oid, typname, typnamespace, typtype FROM pg_type ORDER BY oid",
+        "SELECT oid, rolname, rolsuper FROM pg_roles ORDER BY oid",
+        "SELECT attrelid, attname, atttypid FROM pg_attribute ORDER BY attrelid, attnum",
+    ] {
+        let mut stmt = conn.query(sql).unwrap().unwrap();
+        rows.extend(stmt.run_collect_rows().unwrap());
+    }
+    rows
+}
+
+/// How the database of
+/// [`a_schema_a_role_and_a_table_are_present_after_open`] is stored when it
+/// is opened again.
+#[derive(Debug, Clone, Copy)]
+enum StoredAs {
+    /// Without MVCC.
+    Wal,
+    /// With MVCC, and the rows are only in the logical log. Opening replays
+    /// them, and the tables that the open reads have no pages yet.
+    MvccLogicalLog,
+    /// With MVCC, and a checkpoint wrote the rows to the database file.
+    MvccCheckpointed,
+}
+
+/// Opening reads the names of the schemas and then the dialect's own tables
+/// with statements. The second read must see the schemas of the first.
+#[test]
+fn a_schema_a_role_and_a_table_are_present_after_open() {
+    for stored_as in [
+        StoredAs::Wal,
+        StoredAs::MvccLogicalLog,
+        StoredAs::MvccCheckpointed,
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("main.db");
+        let open = || {
+            let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+            let file = io
+                .open_file(
+                    path.to_str().unwrap(),
+                    turso_core::OpenFlags::default(),
+                    true,
+                )
+                .unwrap();
+            let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+                .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                    file,
+                )))
+                .db_opts(
+                    turso_core::DatabaseOpts::new().with_mvcc(!matches!(stored_as, StoredAs::Wal)),
+                );
+            let mut state = turso_pg::OpenDatabaseState::default();
+            let db = loop {
+                match turso_pg::open_database_async(
+                    &mut state,
+                    io.clone(),
+                    path.to_str().unwrap(),
+                    &options,
+                    turso_core::ConnectOpts::new(turso_core::SessionRole::Superuser),
+                )
+                .unwrap()
+                {
+                    turso_core::IOResult::Done(db) => break db,
+                    turso_core::IOResult::IO(completions) => {
+                        completions.wait(io.as_ref()).unwrap();
+                    }
+                }
+            };
+            turso_pg::Connection::connect(&db).unwrap()
+        };
+        {
+            let conn = open();
+            conn.execute("CREATE SCHEMA app").unwrap();
+            conn.execute("CREATE ROLE alice").unwrap();
+            conn.execute("CREATE TABLE app.docs (id int PRIMARY KEY)")
+                .unwrap();
+            conn.execute("ALTER TABLE app.docs OWNER TO alice").unwrap();
+            if matches!(stored_as, StoredAs::MvccCheckpointed) {
+                conn.inner()
+                    .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap();
+            }
+        }
+        let log_size = std::fs::metadata(path.with_extension("db-log")).map(|log| log.len());
+        match stored_as {
+            StoredAs::Wal => assert!(log_size.is_err(), "{stored_as:?}"),
+            StoredAs::MvccLogicalLog => assert!(log_size.unwrap() > 0, "{stored_as:?}"),
+            StoredAs::MvccCheckpointed => assert_eq!(log_size.unwrap(), 0, "{stored_as:?}"),
+        }
+
+        let conn = open();
+
+        let mut stmt = conn
+            .query(
+                "SELECT schemaname, tablename, tableowner FROM pg_tables WHERE schemaname = 'app'",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![
+                Value::build_text("app"),
+                Value::build_text("docs"),
+                Value::build_text("alice"),
+            ]],
+            "{stored_as:?}"
+        );
+        conn.execute("SET ROLE alice").unwrap();
+        conn.execute("INSERT INTO app.docs VALUES (1)").unwrap();
+    }
+}
+
+/// Before CREATE INDEX got PostgreSQL's default NULL order, tursopg stored index SQL without one
+/// and built the index with SQLite's default: NULLs first for ASC. Such an index keeps that order
+/// and its definition says so.
+#[test]
+fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
+    let db = TempDatabase::builder().build();
+    {
+        let conn = db.connect_postgres();
+        conn.execute("CREATE TABLE t (id int PRIMARY KEY, a int)")
+            .unwrap();
+        conn.execute("CREATE INDEX i ON t (a NULLS FIRST)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 5)").unwrap();
+        conn.execute("INSERT INTO t VALUES (2, NULL)").unwrap();
+        conn.execute("INSERT INTO t VALUES (3, 1)").unwrap();
+
+        // Store the index SQL that an older tursopg wrote for `CREATE INDEX i ON t (a)`. The index
+        // itself is built with NULLs first, as that version built it.
+        conn.inner()
+            .prepare_engine_schema_statement(
+                "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)' WHERE name = '__turso_ns1_i'",
+            )
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+    }
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let rows = conn
+        .inner()
+        .prepare_engine_schema_statement(
+            "SELECT sql FROM sqlite_schema WHERE name = '__turso_ns1_i'",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::build_text(
+            "CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)"
+        )]]
+    );
+
+    let rows = conn
+        .prepare("SELECT indexdef FROM pg_indexes WHERE indexname = 'i'")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::build_text(
+            "CREATE INDEX i ON public.t USING btree (a NULLS FIRST)"
+        )]]
+    );
+
+    let rows = conn
+        .prepare("SELECT a FROM t ORDER BY a NULLS FIRST")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Null],
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(5)],
+        ]
+    );
+
+    let rows = conn
+        .prepare("EXPLAIN SELECT a FROM t ORDER BY a NULLS FIRST")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::from_i64(1),
+            Value::from_i64(0),
+            Value::from_i64(0),
+            Value::build_text("SCAN t USING COVERING INDEX i"),
+        ]]
+    );
+
+    let rows = conn
+        .prepare("SELECT a FROM t ORDER BY a")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(5)],
+            vec![Value::Null],
+        ]
+    );
 }

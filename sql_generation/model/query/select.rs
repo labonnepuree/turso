@@ -4,9 +4,9 @@ pub use ast::Distinctness;
 use indexmap::IndexSet;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use turso_parser::ast::{
+use turso_core::ast::{
     self,
-    fmt::{BlankContext, ToTokens},
+    fmt::{BlankContext, WriteSql},
     SortOrder,
 };
 
@@ -191,7 +191,7 @@ pub enum SelectTable {
 /// Convert a table name string to a QualifiedName, handling attached DB prefixes.
 /// Names like "aux0.t1" become `QualifiedName::fullname("aux0", "t1")`,
 /// while plain names like "t1" become `QualifiedName::single("t1")`.
-fn table_qualified_name(table: &str) -> ast::QualifiedName {
+pub fn table_qualified_name(table: &str) -> ast::QualifiedName {
     if let Some((db, tbl)) = table.split_once('.') {
         ast::QualifiedName::fullname(ast::Name::from_string(db), ast::Name::from_string(tbl))
     } else {
@@ -227,7 +227,11 @@ impl FromClause {
                 SelectTable::Table(table) => {
                     ast::SelectTable::Table(table_qualified_name(table), None, None)
                 }
-                SelectTable::Select(select) => ast::SelectTable::Select(select.to_sql_ast(), None),
+                SelectTable::Select(select) => ast::SelectTable::Select {
+                    select: select.to_sql_ast(),
+                    alias: None,
+                    lateral: false,
+                },
             }),
             joins: self
                 .joins
@@ -320,7 +324,7 @@ impl Select {
             body: ast::SelectBody {
                 select: ast::OneSelect::Select {
                     distinctness: if self.body.select.distinctness == Distinctness::Distinct {
-                        Some(ast::Distinctness::Distinct)
+                        Some(ast::SelectDistinctness::Distinct)
                     } else {
                         None
                     },
@@ -355,7 +359,10 @@ impl Select {
                             CompoundOperator::UnionAll => ast::CompoundOperator::UnionAll,
                         },
                         select: ast::OneSelect::Select {
-                            distinctness: Some(compound.select.distinctness),
+                            distinctness: Some(match compound.select.distinctness {
+                                Distinctness::Distinct => ast::SelectDistinctness::Distinct,
+                                Distinctness::All => ast::SelectDistinctness::All,
+                            }),
                             columns: compound
                                 .select
                                 .columns

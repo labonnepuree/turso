@@ -1,3 +1,4 @@
+use crate::app::{database_name_without_query, database_uri, quote_ident};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,11 +9,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use turso_core::ast::{Cmd, Stmt};
 use turso_core::{
-    Connection, Database, DatabaseOpts, Numeric, OpenFlags, SqliteDialect, Value as DbValue,
+    ConnectOpts, Connection, Database, DatabaseOpts, Numeric, OpenFlags, SessionRole,
+    Value as DbValue, IO,
 };
-use turso_parser::ast::{Cmd, Stmt};
 use turso_parser::parser::Parser;
+use turso_sqlite::SqliteDialect;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct JsonRpcRequest {
@@ -72,6 +75,7 @@ impl StmtClass {
             Stmt::Update(_) => Some(Self::Update),
             Stmt::Delete { .. } => Some(Self::Delete),
             Stmt::AlterTable(_)
+            | Stmt::AlterType { .. }
             | Stmt::CreateIndex { .. }
             | Stmt::CreateTable { .. }
             | Stmt::CreateTrigger { .. }
@@ -80,14 +84,22 @@ impl StmtClass {
             | Stmt::CreateVirtualTable(_)
             | Stmt::CreateType { .. }
             | Stmt::CreateDomain { .. }
+            | Stmt::CreateRole { .. }
+            | Stmt::DropRole { .. }
+            | Stmt::Grant(_)
             | Stmt::CreateSequence { .. }
+            | Stmt::CreateSchema { .. }
+            | Stmt::DropSchema { .. }
+            | Stmt::CreatePolicy(_)
+            | Stmt::DropPolicy { .. }
             | Stmt::DropIndex { .. }
             | Stmt::DropTable { .. }
             | Stmt::DropTrigger { .. }
             | Stmt::DropView { .. }
             | Stmt::DropType { .. }
             | Stmt::DropDomain { .. }
-            | Stmt::DropSequence { .. } => Some(Self::Schema),
+            | Stmt::DropSequence { .. }
+            | Stmt::AlterSequenceOwnedBy { .. } => Some(Self::Schema),
             Stmt::Analyze { .. }
             | Stmt::Attach { .. }
             | Stmt::Begin { .. }
@@ -160,18 +172,77 @@ fn validated_query(arguments: &Option<Value>, class: StmtClass) -> Result<&str, 
     Ok(sql)
 }
 
+fn jsonrpc_error(id: Option<Value>, code: i32, message: &str) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: None,
+        error: Some(JsonRpcError {
+            code,
+            message: message.to_string(),
+            data: None,
+        }),
+    }
+}
+
+const PARSE_ERROR: i32 = -32700;
+const INVALID_REQUEST: i32 = -32600;
+
+/// Turn one input line into a JSON-RPC request.
+///
+/// Malformed JSON is a Parse error (`-32700`). Well-formed JSON that does not
+/// describe a request is an Invalid Request (`-32600`) that echoes the id when
+/// the client supplied one, so it can pair the error with its call.
+fn parse_request_line(line: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
+    let value: Value = serde_json::from_str(line)
+        .map_err(|_| Box::new(jsonrpc_error(None, PARSE_ERROR, "Parse error")))?;
+    let id = value.get("id").cloned();
+    serde_json::from_value(value)
+        .map_err(|_| Box::new(jsonrpc_error(id, INVALID_REQUEST, "Invalid Request")))
+}
+
 pub struct TursoMcpServer {
     conn: Arc<Mutex<Arc<Connection>>>,
     interrupt_count: Arc<AtomicUsize>,
-    current_db_path: Arc<Mutex<Option<String>>>,
+    current_db_path: Arc<Mutex<String>>,
+    /// The options with which the `open_database` tool opens a database.
+    db_opts: DatabaseOpts,
 }
 
 impl TursoMcpServer {
-    pub fn new(conn: Arc<Connection>, interrupt_count: Arc<AtomicUsize>) -> Self {
+    /// Creates a server for the open connection `conn`. The `open_database`
+    /// tool opens other databases with `db_opts`, which are usually the
+    /// options that tursodb was started with.
+    pub fn new(
+        conn: Arc<Connection>,
+        io: &dyn IO,
+        db_path: String,
+        interrupt_count: Arc<AtomicUsize>,
+        db_opts: DatabaseOpts,
+    ) -> Self {
+        conn.set_load_extension_enabled(false);
         Self {
             conn: Arc::new(Mutex::new(conn)),
             interrupt_count,
-            current_db_path: Arc::new(Mutex::new(None)),
+            current_db_path: Arc::new(Mutex::new(reported_db_path(io, db_path))),
+            db_opts,
+        }
+    }
+
+    /// Turn one input line into the response that must be written to stdout.
+    ///
+    /// Blank lines and notifications (requests without an id) produce nothing.
+    fn process_line(&self, line: &str) -> Option<JsonRpcResponse> {
+        if line.trim().is_empty() {
+            return None;
+        }
+        match parse_request_line(line) {
+            Ok(request) => {
+                let response = self.handle_request(request);
+                // Don't send a response for notifications (when id is None)
+                (response.id.is_some() || response.error.is_some()).then_some(response)
+            }
+            Err(response) => Some(*response),
         }
     }
 
@@ -212,21 +283,7 @@ impl TursoMcpServer {
             // Try to receive a line with a timeout so we can check for interruption
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(line)) => {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-
-                    let request: JsonRpcRequest = match serde_json::from_str(&line) {
-                        Ok(req) => req,
-                        Err(e) => {
-                            eprintln!("Failed to parse JSON-RPC request: {e}");
-                            continue;
-                        }
-                    };
-
-                    let response = self.handle_request(request);
-                    // Don't send a response for notifications (when id is None)
-                    if response.id.is_some() || response.error.is_some() {
+                    if let Some(response) = self.process_line(&line) {
                         let response_json = serde_json::to_string(&response)?;
                         writeln!(stdout_lock, "{response_json}")?;
                         stdout_lock.flush()?;
@@ -265,6 +322,12 @@ impl TursoMcpServer {
 
         match request.method.as_str() {
             "initialize" => self.handle_initialize(request),
+            "ping" => JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: request.id,
+                result: Some(json!({})),
+                error: None,
+            },
             "tools/list" => self.handle_list_tools(request),
             "tools/call" => self.handle_call_tool(request),
             _ => JsonRpcResponse {
@@ -312,7 +375,7 @@ impl TursoMcpServer {
                             "properties": {
                                 "path": {
                                     "type": "string",
-                                    "description": "Path to the database file (absolute or relative). Use ':memory:' for in-memory database."
+                                    "description": "Path to the database file (absolute or relative), or a file: URI. Use ':memory:' for in-memory database."
                                 }
                             },
                             "required": ["path"]
@@ -481,78 +544,93 @@ impl TursoMcpServer {
             }
         };
 
+        // A failed tool call is a normal result with isError set, so the
+        // client can show the error text to the model.
+        let (text, is_error) = match result {
+            Ok(text) => (text, false),
+            Err(text) => (text, true),
+        };
         JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
             id: request.id,
             result: Some(json!({
                 "content": [{
                     "type": "text",
-                    "text": result
-                }]
+                    "text": text
+                }],
+                "isError": is_error
             })),
             error: None,
         }
     }
 
-    fn open_database(&self, arguments: &Option<Value>) -> String {
+    fn open_database(&self, arguments: &Option<Value>) -> Result<String, String> {
         let path = match arguments {
             Some(args) => match args.get("path") {
                 Some(Value::String(p)) => p.clone(),
-                _ => return "Missing or invalid path parameter".to_string(),
+                _ => return Err("Missing or invalid path parameter".to_string()),
             },
-            None => return "Missing path parameter".to_string(),
+            None => return Err("Missing path parameter".to_string()),
         };
 
-        // Create parent directories if needed
-        if path != ":memory:" {
+        // Read the name as `.open` does: a `file:` URI, or a `path?key=value`
+        // name, is a URI whose query gives the open options.
+        let uri = database_uri(&path);
+        // The query can hold the encryption key, so messages show the name
+        // without it.
+        let shown = database_name_without_query(&path);
+
+        // Create parent directories if needed. A URI is not a file system path,
+        // so its parent is not a directory to create.
+        if path != ":memory:" && uri.is_none() {
             let db_path = PathBuf::from(&path);
             if let Some(parent) = db_path.parent() {
                 if !parent.exists() {
                     if let Err(e) = std::fs::create_dir_all(parent) {
-                        return format!("Failed to create parent directories: {e}");
+                        return Err(format!("Failed to create parent directories: {e}"));
                     }
                 }
             }
         }
 
         // Open the new database connection
-        let conn = if path == ":memory:" || path.contains([':', '?', '&', '#']) {
-            match Connection::from_uri(&path, DatabaseOpts::default(), Arc::new(SqliteDialect)) {
-                Ok((_io, c)) => c,
-                Err(e) => return format!("Failed to open database '{path}': {e}"),
+        let (io, conn) = if let Some(uri) = uri {
+            match Connection::from_uri(&uri, self.db_opts, Arc::new(SqliteDialect)) {
+                Ok(opened) => opened,
+                Err(e) => return Err(format!("Failed to open database '{shown}': {e}")),
             }
         } else {
             match Database::open_new(
                 &path,
                 None::<&str>,
                 OpenFlags::default(),
-                DatabaseOpts::new().with_autovacuum(false),
+                self.db_opts,
                 None,
                 Arc::new(SqliteDialect),
             ) {
-                Ok((_io, db)) => match db.connect() {
-                    Ok(c) => c,
-                    Err(e) => return format!("Failed to connect to database '{path}': {e}"),
+                Ok((io, db)) => match db.connect(ConnectOpts::new(SessionRole::Superuser)) {
+                    Ok(c) => (io, c),
+                    Err(e) => return Err(format!("Failed to connect to database '{shown}': {e}")),
                 },
-                Err(e) => return format!("Failed to open database '{path}': {e}"),
+                Err(e) => return Err(format!("Failed to open database '{shown}': {e}")),
             }
         };
 
         // Update the connection and path
         *self.conn.lock().unwrap() = conn;
-        *self.current_db_path.lock().unwrap() = Some(path.clone());
+        *self.current_db_path.lock().unwrap() = reported_db_path(io.as_ref(), path.clone());
 
-        format!("Successfully opened database: {path}")
+        Ok(format!("Successfully opened database: {shown}"))
     }
 
-    fn current_database(&self) -> String {
-        match &*self.current_db_path.lock().unwrap() {
-            Some(path) => format!("Current database: {path}"),
-            None => "Current database: :memory: (default)".to_string(),
-        }
+    fn current_database(&self) -> Result<String, String> {
+        Ok(format!(
+            "Current database: {}",
+            self.current_db_path.lock().unwrap()
+        ))
     }
 
-    fn list_tables(&self) -> String {
+    fn list_tables(&self) -> Result<String, String> {
         let query = "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY 1";
 
         let conn = self.conn.lock().unwrap().clone();
@@ -567,31 +645,31 @@ impl TursoMcpServer {
                     Ok(())
                 });
                 if let Err(err) = res {
-                    return err.to_string();
+                    return Err(err.to_string());
                 }
 
                 if tables.is_empty() {
-                    "No tables found in the database".to_string()
+                    Ok("No tables found in the database".to_string())
                 } else {
-                    tables.join(", ")
+                    Ok(tables.join(", "))
                 }
             }
-            Ok(None) => "No results returned from the query".to_string(),
-            Err(e) => format!("Error querying database: {e}"),
+            Ok(None) => Ok("No results returned from the query".to_string()),
+            Err(e) => Err(format!("Error querying database: {e}")),
         }
     }
 
-    fn describe_table(&self, arguments: &Option<Value>) -> String {
+    fn describe_table(&self, arguments: &Option<Value>) -> Result<String, String> {
         let table_name = match arguments {
             Some(args) => match args.get("table_name") {
                 Some(Value::String(name)) => name,
-                _ => return "Missing or invalid table_name parameter".to_string(),
+                _ => return Err("Missing or invalid table_name parameter".to_string()),
             },
-            None => return "Missing table_name parameter".to_string(),
+            None => return Err("Missing table_name parameter".to_string()),
         };
 
         // Use table_xinfo to include generated columns (table_info hides them)
-        let query = format!("PRAGMA table_xinfo({table_name})");
+        let query = format!("PRAGMA table_xinfo({})", quote_ident(table_name));
 
         let conn = self.conn.lock().unwrap().clone();
         match conn.query(&query) {
@@ -635,7 +713,8 @@ impl TursoMcpServer {
                                     "NULL"
                                 },
                                 default_str,
-                                if matches!(pk, DbValue::Numeric(Numeric::Integer(1))) {
+                                if matches!(pk, DbValue::Numeric(Numeric::Integer(position)) if *position > 0)
+                                {
                                     "PRIMARY KEY"
                                 } else {
                                     ""
@@ -650,24 +729,24 @@ impl TursoMcpServer {
                 });
 
                 if let Err(err) = res {
-                    return err.to_string();
+                    return Err(err.to_string());
                 }
                 if columns.is_empty() {
-                    format!("Table '{table_name}' not found")
+                    Err(format!("Table '{table_name}' not found"))
                 } else {
-                    format!("Table '{table_name}' columns:\n{}", columns.join("\n"))
+                    Ok(format!(
+                        "Table '{table_name}' columns:\n{}",
+                        columns.join("\n")
+                    ))
                 }
             }
-            Ok(None) => format!("Table '{table_name}' not found"),
-            Err(e) => format!("Error querying database: {e}"),
+            Ok(None) => Err(format!("Table '{table_name}' not found")),
+            Err(e) => Err(format!("Error querying database: {e}")),
         }
     }
 
-    fn execute_query(&self, arguments: &Option<Value>) -> String {
-        let query = match validated_query(arguments, StmtClass::Select) {
-            Ok(q) => q,
-            Err(e) => return e,
-        };
+    fn execute_query(&self, arguments: &Option<Value>) -> Result<String, String> {
+        let query = validated_query(arguments, StmtClass::Select)?;
 
         let conn = self.conn.lock().unwrap().clone();
         match conn.query(query) {
@@ -692,7 +771,7 @@ impl TursoMcpServer {
                 });
 
                 if let Err(err) = res {
-                    return err.to_string();
+                    return Err(err.to_string());
                 }
 
                 // Format results as text table
@@ -710,66 +789,66 @@ impl TursoMcpServer {
                 }
 
                 if output.is_empty() {
-                    "No results returned from the query".to_string()
+                    Ok("No results returned from the query".to_string())
                 } else {
-                    output
+                    Ok(output)
                 }
             }
-            Ok(None) => "No results returned from the query".to_string(),
-            Err(e) => format!("Error executing query: {e}"),
+            Ok(None) => Ok("No results returned from the query".to_string()),
+            Err(e) => Err(format!("Error executing query: {e}")),
         }
     }
 
-    fn insert_data(&self, arguments: &Option<Value>) -> String {
-        let query = match validated_query(arguments, StmtClass::Insert) {
-            Ok(q) => q,
-            Err(e) => return e,
-        };
+    fn insert_data(&self, arguments: &Option<Value>) -> Result<String, String> {
+        let query = validated_query(arguments, StmtClass::Insert)?;
 
         let conn = self.conn.lock().unwrap().clone();
         match conn.execute(query) {
-            Ok(()) => "INSERT successful.".to_string(),
-            Err(e) => format!("Error executing INSERT: {e}"),
+            Ok(()) => Ok("INSERT successful.".to_string()),
+            Err(e) => Err(format!("Error executing INSERT: {e}")),
         }
     }
 
-    fn update_data(&self, arguments: &Option<Value>) -> String {
-        let query = match validated_query(arguments, StmtClass::Update) {
-            Ok(q) => q,
-            Err(e) => return e,
-        };
+    fn update_data(&self, arguments: &Option<Value>) -> Result<String, String> {
+        let query = validated_query(arguments, StmtClass::Update)?;
 
         let conn = self.conn.lock().unwrap().clone();
         match conn.execute(query) {
-            Ok(()) => "UPDATE successful.".to_string(),
-            Err(e) => format!("Error executing UPDATE: {e}"),
+            Ok(()) => Ok("UPDATE successful.".to_string()),
+            Err(e) => Err(format!("Error executing UPDATE: {e}")),
         }
     }
 
-    fn delete_data(&self, arguments: &Option<Value>) -> String {
-        let query = match validated_query(arguments, StmtClass::Delete) {
-            Ok(q) => q,
-            Err(e) => return e,
-        };
+    fn delete_data(&self, arguments: &Option<Value>) -> Result<String, String> {
+        let query = validated_query(arguments, StmtClass::Delete)?;
 
         let conn = self.conn.lock().unwrap().clone();
         match conn.execute(query) {
-            Ok(()) => "DELETE successful.".to_string(),
-            Err(e) => format!("Error executing DELETE: {e}"),
+            Ok(()) => Ok("DELETE successful.".to_string()),
+            Err(e) => Err(format!("Error executing DELETE: {e}")),
         }
     }
 
-    fn schema_change(&self, arguments: &Option<Value>) -> String {
-        let query = match validated_query(arguments, StmtClass::Schema) {
-            Ok(q) => q,
-            Err(e) => return e,
-        };
+    fn schema_change(&self, arguments: &Option<Value>) -> Result<String, String> {
+        let query = validated_query(arguments, StmtClass::Schema)?;
 
         let conn = self.conn.lock().unwrap().clone();
         match conn.execute(query) {
-            Ok(()) => "Schema change successful.".to_string(),
-            Err(e) => format!("Error executing schema change: {e}"),
+            Ok(()) => Ok("Schema change successful.".to_string()),
+            Err(e) => Err(format!("Error executing schema change: {e}")),
         }
+    }
+}
+
+/// The path to show for a database: `:memory:` when its IO keeps the data in memory
+/// (`--vfs memory`, `?mode=memory`, `?vfs=memory`), so a file name is never shown for
+/// a database that does not use that file. Otherwise, the path without its URI
+/// query, which can hold the encryption key.
+fn reported_db_path(io: &dyn IO, path: String) -> String {
+    if io.is_memory() {
+        ":memory:".to_string()
+    } else {
+        database_name_without_query(&path).to_string()
     }
 }
 
@@ -778,14 +857,35 @@ mod tests {
     use super::*;
 
     fn memory_server() -> TursoMcpServer {
-        let (_io, conn) =
+        memory_server_with_opts(DatabaseOpts::default())
+    }
+
+    /// A server on an in-memory database, whose `open_database` tool opens
+    /// databases with `db_opts`.
+    fn memory_server_with_opts(db_opts: DatabaseOpts) -> TursoMcpServer {
+        let (io, conn) =
             Connection::from_uri(":memory:", DatabaseOpts::default(), Arc::new(SqliteDialect))
                 .expect("open memory database");
-        TursoMcpServer::new(conn, Arc::new(AtomicUsize::new(0)))
+        TursoMcpServer::new(
+            conn,
+            io.as_ref(),
+            ":memory:".to_string(),
+            Arc::new(AtomicUsize::new(0)),
+            db_opts,
+        )
     }
 
     fn query_arg(sql: &str) -> Option<Value> {
         Some(json!({ "query": sql }))
+    }
+
+    fn call_tool(server: &TursoMcpServer, name: &str, arguments: Value) -> JsonRpcResponse {
+        server.handle_request(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(json!({ "name": name, "arguments": arguments })),
+        })
     }
 
     fn seed_bench_orders(server: &TursoMcpServer) {
@@ -803,9 +903,271 @@ mod tests {
     }
 
     fn orders_dump(server: &TursoMcpServer) -> String {
-        server.execute_query(&query_arg(
-            "SELECT order_id, status, priority FROM bench_orders ORDER BY order_id",
-        ))
+        server
+            .execute_query(&query_arg(
+                "SELECT order_id, status, priority FROM bench_orders ORDER BY order_id",
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn ping_returns_empty_result() {
+        let server = memory_server();
+        let request: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
+
+        let response = serde_json::to_value(server.handle_request(request)).unwrap();
+
+        assert_eq!(response, json!({ "jsonrpc": "2.0", "id": 1, "result": {} }));
+    }
+
+    fn reply_json(reply: Option<JsonRpcResponse>) -> Value {
+        serde_json::to_value(reply.expect("a JSON-RPC reply must be written to stdout")).unwrap()
+    }
+
+    #[test]
+    fn malformed_json_gets_parse_error() {
+        let server = memory_server();
+
+        let reply = reply_json(server.process_line("{bad json"));
+
+        assert_eq!(
+            reply,
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Parse error" }
+            })
+        );
+    }
+
+    #[test]
+    fn request_without_method_gets_invalid_request_with_id() {
+        let server = memory_server();
+
+        let reply = reply_json(server.process_line(r#"{"jsonrpc":"2.0","id":5}"#));
+
+        assert_eq!(
+            reply,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            })
+        );
+    }
+
+    #[test]
+    fn valid_request_still_dispatches() {
+        let server = memory_server();
+
+        let reply = reply_json(server.process_line(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#));
+
+        assert_eq!(reply, json!({ "jsonrpc": "2.0", "id": 1, "result": {} }));
+    }
+
+    #[test]
+    fn notification_produces_no_reply() {
+        let server = memory_server();
+
+        assert!(server
+            .process_line(r#"{"jsonrpc":"2.0","method":"ping"}"#)
+            .is_none());
+    }
+
+    #[test]
+    fn current_database_reports_path_opened_at_startup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("startup.db").to_string_lossy().to_string();
+        let (io, conn) =
+            Connection::from_uri(&path, DatabaseOpts::default(), Arc::new(SqliteDialect)).unwrap();
+        let server = TursoMcpServer::new(
+            conn,
+            io.as_ref(),
+            path.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            DatabaseOpts::default(),
+        );
+
+        assert_eq!(
+            server.current_database(),
+            Ok(format!("Current database: {path}"))
+        );
+
+        server
+            .open_database(&Some(json!({ "path": ":memory:" })))
+            .unwrap();
+        assert_eq!(
+            server.current_database(),
+            Ok("Current database: :memory:".to_string())
+        );
+    }
+
+    #[test]
+    fn current_database_reports_memory_when_the_file_is_not_used() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("real.db").to_string_lossy().to_string();
+        let memory = Ok("Current database: :memory:".to_string());
+
+        let (io, db) = Database::open_new(
+            &path,
+            Some("memory"),
+            OpenFlags::default(),
+            DatabaseOpts::default(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let server = TursoMcpServer::new(
+            conn,
+            io.as_ref(),
+            path.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            DatabaseOpts::default(),
+        );
+        assert_eq!(server.current_database(), memory, "--vfs memory");
+
+        for uri in [
+            format!("file:{path}?mode=memory"),
+            format!("file:{path}?vfs=memory"),
+        ] {
+            let (io, conn) =
+                Connection::from_uri(&uri, DatabaseOpts::default(), Arc::new(SqliteDialect))
+                    .unwrap();
+            let server = TursoMcpServer::new(
+                conn,
+                io.as_ref(),
+                uri.clone(),
+                Arc::new(AtomicUsize::new(0)),
+                DatabaseOpts::default(),
+            );
+            assert_eq!(server.current_database(), memory, "startup {uri}");
+
+            let server = memory_server();
+            server.open_database(&Some(json!({ "path": uri }))).unwrap();
+            assert_eq!(server.current_database(), memory, "open_database {uri}");
+            let uri_parent = PathBuf::from(&uri).parent().unwrap().to_path_buf();
+            assert!(
+                !uri_parent.exists(),
+                "open_database {uri} created {uri_parent:?}"
+            );
+        }
+    }
+
+    /// `open_database` reads a name with a query as a URI, as `.open` does.
+    /// The query, which can hold the encryption key, is not a part of a file
+    /// name, and the messages of the tools do not show it.
+    #[test]
+    fn open_database_applies_encryption_uri_parameters() {
+        let hexkey = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+        let marker = "plaintext-marker";
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_names = || -> Vec<String> {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // Without encryption in the options, the open fails and creates no file.
+        let path = dir.path().join("secret.db").to_string_lossy().to_string();
+        let error = memory_server()
+            .open_database(&Some(json!({
+                "path": format!("{path}?cipher=aegis256&hexkey={hexkey}")
+            })))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!("Failed to open database '{path}': encryption is an opt in feature")
+        );
+        assert_eq!(file_names(), Vec::<String>::new());
+
+        let encryption = DatabaseOpts::new().with_encryption(true);
+        let server = memory_server_with_opts(encryption);
+        for (prefix, file_name) in [("", "secret.db"), ("file:", "uri.db")] {
+            let path = dir.path().join(file_name).to_string_lossy().to_string();
+            let name = format!("{prefix}{path}?cipher=aegis256&hexkey={hexkey}");
+            assert_eq!(
+                server.open_database(&Some(json!({ "path": name }))),
+                Ok(format!("Successfully opened database: {prefix}{path}"))
+            );
+            assert_eq!(
+                server.current_database(),
+                Ok(format!("Current database: {prefix}{path}"))
+            );
+            let conn = server.conn.lock().unwrap().clone();
+            conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES ('{marker}')"))
+                .unwrap();
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            server
+                .open_database(&Some(json!({ "path": ":memory:" })))
+                .unwrap();
+
+            let names = file_names();
+            assert!(
+                names.iter().all(|name| !name.contains("hexkey")),
+                "a file name holds the key: {names:?}"
+            );
+            for name in &names {
+                let contents = std::fs::read(dir.path().join(name)).unwrap();
+                assert!(
+                    !contents
+                        .windows(marker.len())
+                        .any(|window| window == marker.as_bytes()),
+                    "{name} holds the row in plaintext"
+                );
+            }
+            let db = std::fs::read(&path).unwrap();
+            assert!(
+                db.len() >= 16 && &db[..16] != b"SQLite format 3\0",
+                "{file_name} does not start with an encrypted header"
+            );
+
+            let (_io, conn) = Connection::from_uri(
+                &format!("file:{path}?cipher=aegis256&hexkey={hexkey}"),
+                encryption,
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let mut rows = conn.query("SELECT v FROM t").unwrap().unwrap();
+            let mut values = Vec::new();
+            rows.run_with_row_callback(|row| {
+                values.push(row.get::<&str>(0)?.to_string());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(values, vec![marker.to_string()], "{file_name}");
+        }
+    }
+
+    #[test]
+    fn execute_query_cannot_load_extensions() {
+        let (io, conn) = Connection::from_uri(
+            ":memory:",
+            DatabaseOpts::new().turso_cli(),
+            Arc::new(SqliteDialect),
+        )
+        .expect("open memory database");
+        let server = TursoMcpServer::new(
+            conn,
+            io.as_ref(),
+            ":memory:".to_string(),
+            Arc::new(AtomicUsize::new(0)),
+            DatabaseOpts::default(),
+        );
+
+        let result = server
+            .execute_query(&query_arg("SELECT load_extension('nonexistent')"))
+            .unwrap_err();
+
+        assert!(
+            result.contains("runtime extension loading is disabled"),
+            "expected extension loading to be disabled, got: {result}"
+        );
     }
 
     #[test]
@@ -815,7 +1177,7 @@ mod tests {
 
         let result = server.update_data(&query_arg(
             "UPDATE bench_orders SET status='DONE' WHERE order_id=1; DELETE FROM bench_orders WHERE order_id=2",
-        ));
+        )).unwrap_err();
 
         assert!(
             result.contains("Only a single UPDATE statement is allowed"),
@@ -841,7 +1203,7 @@ mod tests {
         let result = server.update_data(&query_arg(
             "UPDATE bench_orders SET status='DONE; DELETE' WHERE order_id=1",
         ));
-        assert_eq!(result, "UPDATE successful.");
+        assert_eq!(result, Ok("UPDATE successful.".to_string()));
 
         let dump = orders_dump(&server);
         assert!(dump.contains("1 | DONE; DELETE | 1"), "{dump}");
@@ -855,7 +1217,7 @@ mod tests {
 
         let result = server.insert_data(&query_arg(
             "INSERT INTO bench_orders VALUES (3, 'NEW', 3); DELETE FROM bench_orders WHERE order_id=2",
-        ));
+        )).unwrap_err();
 
         assert!(
             result.contains("Only a single INSERT statement is allowed"),
@@ -870,9 +1232,11 @@ mod tests {
         let server = memory_server();
         seed_bench_orders(&server);
 
-        let result = server.delete_data(&query_arg(
-            "DELETE FROM bench_orders WHERE order_id=1; DROP TABLE bench_orders",
-        ));
+        let result = server
+            .delete_data(&query_arg(
+                "DELETE FROM bench_orders WHERE order_id=1; DROP TABLE bench_orders",
+            ))
+            .unwrap_err();
 
         assert!(
             result.contains("Only a single DELETE statement is allowed"),
@@ -888,9 +1252,11 @@ mod tests {
         let server = memory_server();
         seed_bench_orders(&server);
 
-        let result = server.schema_change(&query_arg(
-            "CREATE TABLE extra (id INTEGER); DELETE FROM bench_orders",
-        ));
+        let result = server
+            .schema_change(&query_arg(
+                "CREATE TABLE extra (id INTEGER); DELETE FROM bench_orders",
+            ))
+            .unwrap_err();
 
         assert!(
             result.contains("Only a single schema modification statement is allowed"),
@@ -907,7 +1273,7 @@ mod tests {
 
         let result = server.execute_query(&query_arg(
             "SELECT order_id FROM bench_orders WHERE order_id=1; DELETE FROM bench_orders WHERE order_id=2",
-        ));
+        )).unwrap_err();
 
         assert!(
             result.contains("Only a single SELECT query is allowed"),
@@ -924,8 +1290,96 @@ mod tests {
         let result = server.update_data(&query_arg(
             "UPDATE bench_orders SET status='DONE' WHERE order_id=1",
         ));
-        assert_eq!(result, "UPDATE successful.");
+        assert_eq!(result, Ok("UPDATE successful.".to_string()));
         assert!(orders_dump(&server).contains("1 | DONE | 1"));
         assert!(orders_dump(&server).contains("2 | HOLD | 2"));
+    }
+
+    #[test]
+    fn call_tool_sets_is_error_on_failure() {
+        let server = memory_server();
+
+        let rejected = call_tool(
+            &server,
+            "execute_query",
+            json!({ "query": "UPDATE missing SET value = 1" }),
+        );
+        let result = rejected.result.expect("tool failure must be a result");
+        assert!(rejected.error.is_none());
+        assert_eq!(result["isError"], json!(true), "{result}");
+        assert_eq!(
+            result["content"][0]["text"],
+            json!("Only SELECT queries are allowed")
+        );
+
+        let failed = call_tool(
+            &server,
+            "execute_query",
+            json!({ "query": "SELECT * FROM missing" }),
+        );
+        let result = failed.result.expect("tool failure must be a result");
+        assert_eq!(result["isError"], json!(true), "{result}");
+
+        let missing_query = call_tool(&server, "insert_data", json!({}));
+        let result = missing_query.result.expect("tool failure must be a result");
+        assert_eq!(result["isError"], json!(true), "{result}");
+    }
+
+    #[test]
+    fn call_tool_clears_is_error_on_success() {
+        let server = memory_server();
+
+        let response = call_tool(&server, "execute_query", json!({ "query": "SELECT 1" }));
+        let result = response.result.expect("tool success must be a result");
+        assert_eq!(result["isError"], json!(false), "{result}");
+        assert_eq!(result["content"][0]["text"], json!("1\n-\n1\n"));
+    }
+
+    #[test]
+    fn call_tool_unknown_tool_is_protocol_error() {
+        let server = memory_server();
+
+        let response = call_tool(&server, "no_such_tool", json!({}));
+        assert!(response.result.is_none());
+        assert_eq!(response.error.expect("JSON-RPC error").code, -32601);
+    }
+
+    #[test]
+    fn describe_table_accepts_names_that_need_quoting() {
+        let server = memory_server();
+        let conn = server.conn.lock().unwrap().clone();
+        conn.execute(r#"CREATE TABLE "order items" (id INTEGER, label TEXT)"#)
+            .unwrap();
+        conn.execute(r#"CREATE TABLE "a""b" (x INTEGER)"#).unwrap();
+        conn.execute("CREATE TABLE plain (y TEXT)").unwrap();
+
+        assert_eq!(
+            server.describe_table(&Some(json!({ "table_name": "order items" }))),
+            Ok("Table 'order items' columns:\nid INTEGER NULL\nlabel TEXT NULL".to_string())
+        );
+        assert_eq!(
+            server.describe_table(&Some(json!({ "table_name": "a\"b" }))),
+            Ok("Table 'a\"b' columns:\nx INTEGER NULL".to_string())
+        );
+        assert_eq!(
+            server.describe_table(&Some(json!({ "table_name": "plain" }))),
+            Ok("Table 'plain' columns:\ny TEXT NULL".to_string())
+        );
+    }
+
+    #[test]
+    fn describe_table_marks_every_column_of_a_composite_primary_key() {
+        let server = memory_server();
+        let conn = server.conn.lock().unwrap().clone();
+        conn.execute("CREATE TABLE t (a INTEGER, b INTEGER, c TEXT, PRIMARY KEY (a, b))")
+            .unwrap();
+
+        assert_eq!(
+            server.describe_table(&Some(json!({ "table_name": "t" }))),
+            Ok(
+                "Table 't' columns:\na INTEGER NULL  PRIMARY KEY\nb INTEGER NULL  PRIMARY KEY\nc TEXT NULL"
+                    .to_string()
+            )
+        );
     }
 }

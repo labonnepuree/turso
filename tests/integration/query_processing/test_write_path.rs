@@ -8,8 +8,14 @@ use log::debug;
 use rusqlite::types::Value as RValue;
 use std::io::{Read, Seek, Write};
 use std::sync::Arc;
-use turso_core::vdbe::StepResult;
-use turso_core::{CheckpointMode, Connection, LimboError, Numeric, Row, Statement, Value};
+use turso_core::vdbe::insn::ClearBtreeCount;
+use turso_core::vdbe::insn::Insn;
+use turso_core::{vdbe::StepResult, SessionRole};
+use turso_core::{
+    CheckpointMode, ConnectOpts, Connection, LimboError, Numeric, Row, Statement, Value,
+};
+use turso_core::{Database, MemoryIO};
+use turso_sqlite::SqliteDialect;
 
 const WAL_HEADER_SIZE: usize = 32;
 const WAL_FRAME_HEADER_SIZE: usize = 24;
@@ -597,7 +603,7 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
     tmp_db: TempDatabase,
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
-    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?;
+    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, u INTEGER UNIQUE)")?;
     conn.execute(
         "CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id) ON DELETE CASCADE)",
     )?;
@@ -607,16 +613,89 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
          a INTEGER REFERENCES plain_parent(id) ON DELETE NO ACTION, \
          b INTEGER REFERENCES plain_parent(id) ON DELETE RESTRICT)",
     )?;
-    let delete_uses_rowset = |conn: &Arc<Connection>, table: &str| {
-        limbo_exec_rows(conn, &format!("EXPLAIN DELETE FROM {table} WHERE id > 5"))
-            .iter()
-            .any(|row| row[1] == RValue::Text("RowSetAdd".to_string()))
+    let delete_uses_rowset = |conn: &Arc<Connection>, table: &str, where_clause: &str| {
+        limbo_exec_rows(
+            conn,
+            &format!("EXPLAIN DELETE FROM {table} WHERE {where_clause}"),
+        )
+        .iter()
+        .any(|row| row[1] == RValue::Text("RowSetAdd".to_string()))
     };
 
-    assert!(!delete_uses_rowset(&conn, "parent"));
+    assert!(!delete_uses_rowset(&conn, "parent", "id > 5"));
     conn.execute("PRAGMA foreign_keys = ON")?;
-    assert!(delete_uses_rowset(&conn, "parent"));
-    assert!(!delete_uses_rowset(&conn, "plain_parent"));
+    assert!(delete_uses_rowset(&conn, "parent", "id > 5"));
+    assert!(delete_uses_rowset(&conn, "parent", "id IN (1, 2)"));
+    assert!(delete_uses_rowset(&conn, "parent", "u = 5"));
+    assert!(!delete_uses_rowset(&conn, "parent", "id = 1"));
+    assert!(!delete_uses_rowset(&conn, "parent", "id = ?"));
+    assert!(!delete_uses_rowset(&conn, "parent", "id = random()"));
+    assert!(!delete_uses_rowset(
+        &conn,
+        "parent",
+        "id = 1 + (random() & 1)"
+    ));
+    assert!(!delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+
+    conn.execute("INSERT INTO parent(id) VALUES (1), (2)")?;
+    conn.execute("INSERT INTO child(id, pid) VALUES (1, 1), (2, 2)")?;
+    conn.execute("DELETE FROM parent WHERE id = 1 + (random() & 1)")?;
+    let remaining = limbo_exec_rows(&conn, "SELECT id FROM parent");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(limbo_exec_rows(&conn, "SELECT pid FROM child"), remaining);
+
+    conn.execute("CREATE TRIGGER parent_delete AFTER DELETE ON parent BEGIN SELECT 1; END")?;
+    assert!(delete_uses_rowset(&conn, "parent", "id = 1"));
+    Ok(())
+}
+
+/// The foreign keys that reference a table apply in the reverse of the order
+/// of the child tables in `sqlite_schema`, as in SQLite. The order must be the
+/// same after the schema is read from the file again. Here `c1` was created
+/// again, so it is the newest table, and the renamed `c9` keeps its place as
+/// the oldest one.
+#[turso_macros::test(mvcc)]
+fn test_fk_actions_keep_their_order_after_reopen(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    for sql in [
+        "CREATE TABLE log(x)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE c0(a REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TABLE c1(a REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TABLE c2(a REFERENCES p(id) ON DELETE CASCADE)",
+        "DROP TABLE c1",
+        "CREATE TABLE c1(a REFERENCES p(id) ON DELETE CASCADE)",
+        "ALTER TABLE c0 RENAME TO c9",
+        "CREATE TRIGGER t9 AFTER DELETE ON c9 BEGIN INSERT INTO log VALUES ('c9'); END",
+        "CREATE TRIGGER t1 AFTER DELETE ON c1 BEGIN INSERT INTO log VALUES ('c1'); END",
+        "CREATE TRIGGER t2 AFTER DELETE ON c2 BEGIN INSERT INTO log VALUES ('c2'); END",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO c9 VALUES (1), (2)",
+        "INSERT INTO c1 VALUES (1), (2)",
+        "INSERT INTO c2 VALUES (1), (2)",
+    ] {
+        conn.execute(sql)?;
+    }
+    let order_of_actions = |conn: &Arc<Connection>, parent_id: i64| -> Vec<(String,)> {
+        conn.execute("DELETE FROM log").unwrap();
+        conn.execute(format!("DELETE FROM p WHERE id = {parent_id}"))
+            .unwrap();
+        conn.exec_rows("SELECT x FROM log ORDER BY rowid")
+    };
+    let sqlite_order = vec![
+        ("c1".to_string(),),
+        ("c2".to_string(),),
+        ("c9".to_string(),),
+    ];
+
+    assert_eq!(order_of_actions(&conn, 1), sqlite_order);
+    drop(conn);
+
+    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
+    let conn = reopened.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    assert_eq!(order_of_actions(&conn, 2), sqlite_order);
     Ok(())
 }
 
@@ -894,7 +973,10 @@ fn test_insert_with_column_names(tmp_db: TempDatabase) -> anyhow::Result<()> {
 
 #[turso_macros::test()]
 pub fn delete_search_op_ignore_nulls(limbo: TempDatabase) {
-    let conn = limbo.db.connect().unwrap();
+    let conn = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, c INT);",
         "CREATE UNIQUE INDEX t_idx ON t(c);",
@@ -909,7 +991,10 @@ pub fn delete_search_op_ignore_nulls(limbo: TempDatabase) {
 
 #[turso_macros::test]
 pub fn delete_eq_correct(limbo: TempDatabase) {
-    let conn = limbo.db.connect().unwrap();
+    let conn = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, c INT);",
         "CREATE UNIQUE INDEX t_idx ON t(c);",
@@ -925,7 +1010,10 @@ pub fn delete_eq_correct(limbo: TempDatabase) {
 
 #[turso_macros::test]
 pub fn upsert_conflict(limbo: TempDatabase) {
-    let conn = limbo.db.connect().unwrap();
+    let conn = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, c INT UNIQUE, value INT);",
         "INSERT INTO t VALUES (1, 2, 100);",
@@ -937,6 +1025,36 @@ pub fn upsert_conflict(limbo: TempDatabase) {
     assert_eq!(rows, vec![(1, 2, 42)]);
 }
 
+#[test]
+fn insert_continues_sqlite_created_mixed_case_autoincrement_sequence() -> anyhow::Result<()> {
+    let tmp_dir = tempfile::TempDir::new()?;
+    let db_path = tmp_dir.path().join("test.db");
+    rusqlite::Connection::open(&db_path)?.execute_batch(
+        "CREATE TABLE T1(a INTEGER PRIMARY KEY AUTOINCREMENT, b); \
+         INSERT INTO T1(a, b) VALUES(40, 0); DELETE FROM T1",
+    )?;
+
+    let db = TempDatabase::new_with_existent(&db_path);
+    let conn = db.connect_limbo();
+    conn.execute("INSERT INTO T1(b) VALUES(1)")?;
+    conn.execute("INSERT INTO T1(b) VALUES(2), (3)")?;
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM T1 ORDER BY a");
+    assert_eq!(rows, vec![(41,), (42,), (43,)]);
+    drop(conn);
+    drop(db);
+
+    let sqlite = rusqlite::Connection::open(&db_path)?;
+    let sequences: Vec<(String, i64)> = sqlite
+        .prepare("SELECT name, seq FROM sqlite_sequence")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(sequences, vec![("T1".to_string(), 43)]);
+    sqlite.execute("INSERT INTO T1(b) VALUES(4)", [])?;
+    let last: i64 = sqlite.query_row("SELECT max(a) FROM T1", [], |row| row.get(0))?;
+    assert_eq!(last, 44);
+    Ok(())
+}
+
 #[turso_macros::test]
 pub fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
     // Regression: qualified column refs in RETURNING (e.g. "users"."id")
@@ -944,7 +1062,10 @@ pub fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
     // quoted identifiers, because INSERT stored the joined-table identifier
     // via `Name::to_string` (which preserves quotes) instead of normalizing
     // it like DELETE/UPDATE do.
-    let conn = limbo.db.connect().unwrap();
+    let conn = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn.execute(r#"CREATE TABLE "users" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "name" TEXT);"#)
         .unwrap();
     assert_that!(limbo_exec_rows(
@@ -957,7 +1078,10 @@ pub fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
 #[turso_macros::test]
 pub fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
     const COUNT: usize = 16;
-    let conn = limbo.db.connect().unwrap();
+    let conn = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn.execute("CREATE TABLE t (x);").unwrap();
     let mut stmts = Vec::new();
     for _ in 0..COUNT {
@@ -1007,7 +1131,10 @@ pub fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
 #[turso_macros::test]
 pub fn concurrent_ddl_over_single_connection(limbo: TempDatabase) {
     const COUNT: usize = 16;
-    let conn = limbo.db.connect().unwrap();
+    let conn = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn.execute("CREATE TABLE t (x);").unwrap();
     let mut stmts = Vec::new();
     for i in 0..COUNT {
@@ -1048,7 +1175,10 @@ pub fn concurrent_ddl_over_single_connection(limbo: TempDatabase) {
 #[turso_macros::test]
 pub fn concurrent_reads_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
-    let conn1 = limbo.db.connect().unwrap();
+    let conn1 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn1.execute("CREATE TABLE t (x);").unwrap();
     conn1.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
 
@@ -1078,7 +1208,10 @@ pub fn concurrent_reads_over_single_connection(limbo: TempDatabase) {
 #[turso_macros::test]
 pub fn concurrent_commit_and_insert_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
-    let conn1 = limbo.db.connect().unwrap();
+    let conn1 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn1.execute("CREATE TABLE t (x);").unwrap();
 
     conn1.execute("BEGIN").unwrap();
@@ -1120,7 +1253,10 @@ pub fn concurrent_commit_and_insert_over_single_connection(limbo: TempDatabase) 
 #[turso_macros::test]
 pub fn concurrent_rollback_and_insert_over_single_connection(limbo: TempDatabase) {
     let _ = env_logger::try_init();
-    let conn1 = limbo.db.connect().unwrap();
+    let conn1 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn1.execute("CREATE TABLE t (x);").unwrap();
 
     conn1.execute("BEGIN").unwrap();
@@ -1204,8 +1340,14 @@ fn test_unique_complex_key() {
 #[turso_macros::test]
 pub fn test_conflict_autocommit(limbo: TempDatabase) {
     let _ = env_logger::try_init();
-    let conn1 = limbo.db.connect().unwrap();
-    let conn2 = limbo.db.connect().unwrap();
+    let conn1 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let conn2 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn1
         .execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y);")
         .unwrap();
@@ -1224,8 +1366,14 @@ pub fn test_conflict_autocommit(limbo: TempDatabase) {
 #[turso_macros::test]
 pub fn test_conflict_multi_insert_autocommit(limbo: TempDatabase) {
     let _ = env_logger::try_init();
-    let conn1 = limbo.db.connect().unwrap();
-    let conn2 = limbo.db.connect().unwrap();
+    let conn1 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let conn2 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn1
         .execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y);")
         .unwrap();
@@ -1246,8 +1394,14 @@ pub fn test_conflict_multi_insert_autocommit(limbo: TempDatabase) {
 #[turso_macros::test]
 pub fn test_conflict_inside_txn(limbo: TempDatabase) {
     let _ = env_logger::try_init();
-    let conn1 = limbo.db.connect().unwrap();
-    let conn2 = limbo.db.connect().unwrap();
+    let conn1 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let conn2 = limbo
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn1
         .execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y);")
         .unwrap();
@@ -1280,8 +1434,8 @@ pub fn test_savepoint_rollback_uses_current_wal_snapshot(
     limbo: TempDatabase,
 ) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
-    let conn1 = limbo.db.connect()?;
-    let conn2 = limbo.db.connect()?;
+    let conn1 = limbo.db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let conn2 = limbo.db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
     conn1.execute("CREATE TABLE t (u1 TEXT UNIQUE, u2 INTEGER UNIQUE, payload TEXT)")?;
     for i in 1..=8 {
@@ -1758,6 +1912,370 @@ fn test_matview_row_loss_during_btree_split(tmp_db: TempDatabase) -> anyhow::Res
     Ok(())
 }
 
+/// Node-owned hidden state and its automatic indexes must be rediscovered
+/// from sqlite_schema after opening a new Database object.
+#[turso_macros::test(views)]
+fn test_matview_node_state_survives_reopen(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE node_a(k INTEGER)")?;
+    conn.execute("CREATE TABLE node_b(k INTEGER)")?;
+    conn.execute("INSERT INTO node_a VALUES (1)")?;
+    conn.execute("INSERT INTO node_b VALUES (1)")?;
+    conn.execute(
+        "CREATE MATERIALIZED VIEW node_catalog AS
+         SELECT COUNT(*) FROM node_a
+         UNION ALL
+         SELECT node_a.k FROM node_a JOIN node_b ON node_a.k = node_b.k",
+    )?;
+    drop(conn);
+
+    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
+    let conn = reopened.connect_limbo();
+    conn.execute("INSERT INTO node_a VALUES (2)")?;
+    conn.execute("INSERT INTO node_b VALUES (2)")?;
+
+    let rows = limbo_exec_rows(&conn, "SELECT * FROM node_catalog ORDER BY 1");
+    assert_eq!(
+        rows,
+        vec![
+            vec![RValue::Integer(1)],
+            vec![RValue::Integer(2)],
+            vec![RValue::Integer(2)],
+        ]
+    );
+    let integrity = limbo_exec_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(integrity, vec![vec![RValue::Text("ok".into())]]);
+    Ok(())
+}
+
+/// Base-table subscriptions for a derived relational plan must be rebuilt
+/// recursively from sqlite_schema after reopen. Otherwise the DAG still
+/// compiles, but mutations to the UNION ALL leaves never trigger it.
+#[turso_macros::test(views)]
+fn test_matview_derived_union_aggregate_survives_reopen(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    {
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE derived_a(id INTEGER PRIMARY KEY, value INTEGER)")?;
+        conn.execute("CREATE TABLE derived_b(id INTEGER PRIMARY KEY, value INTEGER)")?;
+        conn.execute("INSERT INTO derived_a VALUES (1, 10), (2, 20)")?;
+        conn.execute("INSERT INTO derived_b VALUES (1, 10)")?;
+        conn.execute(
+            "CREATE MATERIALIZED VIEW derived_grouped AS
+             SELECT value, COUNT(*) AS count
+             FROM (
+               SELECT value FROM derived_a
+               UNION ALL
+               SELECT value FROM derived_b
+             )
+             GROUP BY value",
+        )?;
+        conn.close()?;
+    }
+
+    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
+    let conn = reopened.connect_limbo();
+    conn.execute("INSERT INTO derived_b VALUES (2, 20)")?;
+    conn.execute("UPDATE derived_a SET value = 30 WHERE id = 1")?;
+    conn.execute("DELETE FROM derived_b WHERE id = 1")?;
+
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT value, count FROM derived_grouped ORDER BY value",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![RValue::Integer(20), RValue::Integer(2)],
+            vec![RValue::Integer(30), RValue::Integer(1)],
+        ]
+    );
+    let integrity = limbo_exec_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(integrity, vec![vec![RValue::Text("ok".into())]]);
+    Ok(())
+}
+
+/// Schema reload must reconstruct materialized views in dependency order, and
+/// commit maintenance must preserve that order after reopening the database.
+#[turso_macros::test(views)]
+fn test_matview_dependency_chain_survives_reopen(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    {
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE chain_base(id INTEGER PRIMARY KEY, value INTEGER)")?;
+        conn.execute("INSERT INTO chain_base VALUES (1, 10), (2, 10), (3, 20)")?;
+        conn.execute(
+            "CREATE MATERIALIZED VIEW chain_rows AS
+             SELECT value FROM chain_base WHERE value > 0",
+        )?;
+        conn.execute(
+            "CREATE MATERIALIZED VIEW chain_counts AS
+             SELECT value, COUNT(*) AS count FROM chain_rows GROUP BY value",
+        )?;
+        conn.execute(
+            "CREATE MATERIALIZED VIEW chain_scores AS
+             SELECT value, count * 10 AS score FROM chain_counts",
+        )?;
+        conn.close()?;
+    }
+
+    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
+    let conn = reopened.connect_limbo();
+    conn.execute("INSERT INTO chain_base VALUES (4, 10), (5, 30)")?;
+    conn.execute("UPDATE chain_base SET value = 30 WHERE id = 3")?;
+    conn.execute("DELETE FROM chain_base WHERE id = 1")?;
+
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT value, score FROM chain_scores ORDER BY value",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![RValue::Integer(10), RValue::Integer(20)],
+            vec![RValue::Integer(30), RValue::Integer(20)],
+        ]
+    );
+    let integrity = limbo_exec_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(integrity, vec![vec![RValue::Text("ok".into())]]);
+    Ok(())
+}
+
+/// View deltas are captured in op_insert/op_delete as rows are written, so an
+/// aborted statement must rewind its captures: the statement's btree writes
+/// roll back, and any delta left behind would be applied to the view at the
+/// next successful commit as a phantom change.
+#[turso_macros::test(views)]
+fn test_matview_aborted_statement_deltas_are_rewound(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1,'x')")?;
+    conn.execute("CREATE MATERIALIZED VIEW v AS SELECT a, b FROM t")?;
+
+    // Multi-row INSERT that aborts on the second row's UNIQUE violation:
+    // the first row's captured insert must not survive.
+    assert!(conn
+        .execute("INSERT INTO t VALUES (2,'ok'), (1,'conflict')")
+        .is_err());
+    let rows = limbo_exec_rows(&conn, "SELECT a FROM v ORDER BY a");
+    assert_eq!(rows, vec![vec![RValue::Integer(1)]]);
+
+    // Rowid-alias UPDATE that aborts after already relocating the first row:
+    // the captured delete+insert pair must not survive.
+    conn.execute("INSERT INTO t VALUES (3,'y')")?;
+    assert!(conn.execute("UPDATE t SET a = 100 WHERE 1").is_err());
+    let rows = limbo_exec_rows(&conn, "SELECT a FROM v ORDER BY a");
+    assert_eq!(
+        rows,
+        vec![vec![RValue::Integer(1)], vec![RValue::Integer(3)]]
+    );
+
+    Ok(())
+}
+
+/// A CREATE MATERIALIZED VIEW whose definition is rejected must fail at
+/// translate time, before the CREATE program allocates btree pages. Failing
+/// later (inside ParseSchema) aborts the statement after pages were allocated
+/// and leaves stale in-memory schema entries behind; when those pages are
+/// reused by the next view, integrity_check reports pages referenced multiple
+/// times.
+#[turso_macros::test(views)]
+fn test_matview_rejected_create_leaves_database_intact(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1,'x')")?;
+
+    // Rejected by the VDBE maintenance gate.
+    assert!(conn
+        .execute("CREATE MATERIALIZED VIEW bad1 AS SELECT group_concat(a) FROM t GROUP BY b")
+        .is_err());
+
+    conn.execute("CREATE MATERIALIZED VIEW v AS SELECT a, b FROM t")?;
+    conn.execute("INSERT INTO t VALUES (2,'y')")?;
+
+    let rows = limbo_exec_rows(&conn, "SELECT a FROM v ORDER BY a");
+    assert_eq!(
+        rows,
+        vec![vec![RValue::Integer(1)], vec![RValue::Integer(2)]]
+    );
+
+    // Negative literals in WHERE were rejected by the retired circuit
+    // compiler; the VDBE codegen supports them.
+    conn.execute("CREATE MATERIALIZED VIEW v_neg AS SELECT a, b FROM t WHERE a < -2")?;
+    conn.execute("INSERT INTO t VALUES (-5,'neg'), (3,'pos')")?;
+    let rows = limbo_exec_rows(&conn, "SELECT a FROM v_neg");
+    assert_eq!(rows, vec![vec![RValue::Integer(-5)]]);
+
+    let rows = limbo_exec_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(rows, vec![vec![RValue::Text("ok".into())]]);
+
+    Ok(())
+}
+
+/// Same-transaction reads of a materialized view must see the transaction's
+/// own uncommitted changes: the view's maintenance program runs in emit mode
+/// over the captured deltas and overlays the committed btree contents.
+#[turso_macros::test(views)]
+fn test_matview_read_your_own_writes(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER)")?;
+    conn.execute("INSERT INTO t VALUES (1, 10), (2, 20)")?;
+    conn.execute("CREATE MATERIALIZED VIEW v AS SELECT a, b + 1 AS b1 FROM t WHERE b >= 20")?;
+
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t VALUES (3, 30)")?;
+    conn.execute("UPDATE t SET b = 25 WHERE a = 1")?;
+    conn.execute("DELETE FROM t WHERE a = 2")?;
+
+    // Uncommitted state: rows (1,25) and (3,30) match the filter.
+    let rows = limbo_exec_rows(&conn, "SELECT a, b1 FROM v ORDER BY a");
+    assert_eq!(
+        rows,
+        vec![
+            vec![RValue::Integer(1), RValue::Integer(26)],
+            vec![RValue::Integer(3), RValue::Integer(31)],
+        ]
+    );
+
+    conn.execute("ROLLBACK")?;
+    let rows = limbo_exec_rows(&conn, "SELECT a, b1 FROM v ORDER BY a");
+    assert_eq!(rows, vec![vec![RValue::Integer(2), RValue::Integer(21)]]);
+
+    Ok(())
+}
+
+/// A join pair introduced by both sides of the join changing in the same
+/// transaction is counted once: the dL x dR overlap term cancels the
+/// double-count from joining each side's delta against the other side's
+/// post-change btree.
+#[turso_macros::test(views)]
+fn test_matview_join_both_sides_one_txn(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("CREATE TABLE jl (id INTEGER PRIMARY KEY, k INTEGER, a TEXT)")?;
+    conn.execute("CREATE TABLE jr (id INTEGER PRIMARY KEY, k INTEGER, b TEXT)")?;
+    conn.execute(
+        "CREATE MATERIALIZED VIEW vj AS SELECT jl.a, jr.b FROM jl JOIN jr ON jl.k = jr.k",
+    )?;
+
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO jl VALUES (1, 5, 'l')")?;
+    conn.execute("INSERT INTO jr VALUES (1, 5, 'r')")?;
+    conn.execute("COMMIT")?;
+    let rows = limbo_exec_rows(&conn, "SELECT * FROM vj");
+    assert_eq!(
+        rows,
+        vec![vec![RValue::Text("l".into()), RValue::Text("r".into())]]
+    );
+
+    conn.execute("BEGIN")?;
+    conn.execute("UPDATE jl SET a = 'lx'")?;
+    conn.execute("UPDATE jr SET b = 'rx'")?;
+    conn.execute("COMMIT")?;
+    let rows = limbo_exec_rows(&conn, "SELECT * FROM vj");
+    assert_eq!(
+        rows,
+        vec![vec![RValue::Text("lx".into()), RValue::Text("rx".into())]]
+    );
+
+    conn.execute("BEGIN")?;
+    conn.execute("DELETE FROM jl")?;
+    conn.execute("DELETE FROM jr")?;
+    conn.execute("COMMIT")?;
+    let rows = limbo_exec_rows(&conn, "SELECT COUNT(*) FROM vj");
+    assert_eq!(rows, vec![vec![RValue::Integer(0)]]);
+
+    let rows = limbo_exec_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(rows, vec![vec![RValue::Text("ok".into())]]);
+
+    Ok(())
+}
+
+/// Aggregate payloads and independently collated value multisets must survive
+/// closing and reopening the database.
+#[turso_macros::test(views)]
+fn test_matview_aggregate_state_survives_reopen(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    {
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE t (g TEXT, x INTEGER, y TEXT COLLATE NOCASE)")?;
+        conn.execute("INSERT INTO t VALUES ('a', 1, 'A'), ('a', 2, 'a'), ('b', 10, 'B')")?;
+        conn.execute(
+            "CREATE MATERIALIZED VIEW v AS
+             SELECT g, COUNT(*) AS cnt, SUM(x) AS sx, MIN(x) AS mn,
+                    COUNT(DISTINCT y) AS distinct_y
+             FROM t GROUP BY g",
+        )?;
+        conn.close()?;
+    }
+
+    let db2 = turso_core::Database::open_file_with_flags(
+        tmp_db.io.clone(),
+        tmp_db.path.to_str().unwrap(),
+        tmp_db.db_flags,
+        tmp_db.db_opts,
+        None,
+        std::sync::Arc::new(SqliteDialect),
+    )?;
+    let conn = db2.connect(ConnectOpts::new(SessionRole::Superuser))?;
+
+    // Deleting x=1 retracts the current minimum. Its NOCASE value is a
+    // duplicate of the surviving "a", so the distinct count stays at two.
+    conn.execute("INSERT INTO t VALUES ('a', 100, 'C')")?;
+    conn.execute("DELETE FROM t WHERE x = 10")?;
+    conn.execute("DELETE FROM t WHERE x = 1")?;
+
+    let rows = limbo_exec_rows(&conn, "SELECT g, cnt, sx, mn, distinct_y FROM v ORDER BY g");
+    assert_eq!(
+        rows,
+        vec![vec![
+            RValue::Text("a".into()),
+            RValue::Integer(2),
+            RValue::Integer(102),
+            RValue::Integer(2),
+            RValue::Integer(2),
+        ]]
+    );
+
+    let rows = limbo_exec_rows(&conn, "PRAGMA integrity_check");
+    assert_eq!(rows, vec![vec![RValue::Text("ok".into())]]);
+
+    Ok(())
+}
+
+#[turso_macros::test(views)]
+fn test_delete_all_updates_dependent_materialized_view(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    common::run_query(
+        &tmp_db,
+        &conn,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT)",
+    )?;
+    common::run_query(
+        &tmp_db,
+        &conn,
+        "CREATE MATERIALIZED VIEW v AS SELECT id, title FROM t",
+    )?;
+    common::run_query(
+        &tmp_db,
+        &conn,
+        "WITH RECURSIVE c(x) AS (
+            VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 300
+         ) INSERT INTO t SELECT x, printf('title-%d', x) FROM c",
+    )?;
+
+    common::run_query(&tmp_db, &conn, "DELETE FROM t")?;
+    assert_that!(limbo_exec_rows(&conn, "SELECT * FROM t")).is_empty();
+    assert_that!(limbo_exec_rows(&conn, "SELECT * FROM v")).is_empty();
+
+    common::run_query(&tmp_db, &conn, "INSERT INTO t VALUES(301, 'after-clear')")?;
+    assert_that!(limbo_exec_rows(&conn, "SELECT id, title FROM v"))
+        .is_equal_to(vec![row![301, "after-clear"]]);
+    Ok(())
+}
+
 /// Regression test for simulator seed 867: UPDATE on an attached database table
 /// that changes the primary key (rowid) while a UNIQUE index exists would use
 /// the wrong database_id (0 instead of the attached db) for OpenWrite cursors,
@@ -1926,4 +2444,176 @@ fn test_upsert_do_update_failure_preserves_indexes(tmp_db: TempDatabase) -> anyh
     assert_eq!(ic, "ok", "integrity_check after commit: {ic}");
 
     Ok(())
+}
+
+#[turso_macros::test]
+fn test_backward_index_scan_does_not_repeat_rows_after_insert_between_steps(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b INTEGER)")?;
+    conn.execute("CREATE INDEX tb ON t(b)")?;
+    conn.execute(
+        "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 2000) \
+         INSERT INTO t(id, b) SELECT x, x FROM s",
+    )?;
+    let mut stmt = conn.prepare("SELECT b FROM t ORDER BY b DESC")?;
+    let mut seen = Vec::new();
+    while seen.len() <= 4000 {
+        match stmt.step()? {
+            StepResult::Row => {
+                let b = stmt.row().unwrap().get::<i64>(0)?;
+                seen.push(b);
+                if b % 97 == 0 {
+                    conn.execute(format!("INSERT INTO t(b) VALUES ({})", 1_000_000 + b))?;
+                }
+            }
+            StepResult::IO => stmt._io().step()?,
+            StepResult::Done => break,
+            other => anyhow::bail!("unexpected step result {other:?}"),
+        }
+    }
+    assert_eq!(seen, (1..=2000).rev().collect::<Vec<i64>>());
+    Ok(())
+}
+
+#[test]
+fn delete_without_where_clears_table_and_index_btrees() {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, score INTEGER)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX items_name ON items(name)")
+        .unwrap();
+    conn.execute("CREATE INDEX items_score ON items(score) WHERE score > 0")
+        .unwrap();
+    conn.execute("INSERT INTO items VALUES(1, 'one', -1), (2, 'two', 0), (3, 'three', 1)")
+        .unwrap();
+
+    let mut statement = conn.prepare("DELETE FROM items").unwrap();
+    let instructions = &statement.get_program().insns;
+    let clears = instructions
+        .iter()
+        .filter_map(|instruction| match instruction {
+            Insn::ClearBtree { count, .. } => Some(*count),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        clears,
+        vec![
+            ClearBtreeCount::RowsWritten,
+            ClearBtreeCount::RowsWritten,
+            ClearBtreeCount::ChangesAndRowsWritten,
+        ],
+        "both indexes and then the table must be cleared, and only the table counts changes"
+    );
+    assert!(
+        instructions
+            .iter()
+            .all(|instruction| !matches!(instruction, Insn::Delete { .. })),
+        "a whole-table delete must not emit the row-at-a-time Delete opcode"
+    );
+
+    statement.run_ignore_rows().unwrap();
+    assert_eq!(statement.n_change(), 3);
+    assert_eq!(
+        statement.metrics().rows_written,
+        7,
+        "metrics must count table, full-index, and partial-index entries"
+    );
+
+    statement.reset().unwrap();
+    statement.reset_metrics();
+    statement.run_ignore_rows().unwrap();
+    assert_eq!(statement.n_change(), 0);
+    assert_eq!(statement.metrics().rows_written, 0);
+
+    statement.reset().unwrap();
+    statement.reset_metrics();
+    conn.execute("INSERT INTO items VALUES(4, 'four', -1), (5, 'five', 1)")
+        .unwrap();
+    statement.run_ignore_rows().unwrap();
+    assert_eq!(statement.n_change(), 2);
+    assert_eq!(
+        statement.metrics().rows_written,
+        5,
+        "reused statements must recount table and index entries"
+    );
+
+    statement.reset().unwrap();
+    statement.reset_metrics();
+    conn.execute(
+        "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 3000) \
+         INSERT INTO items SELECT x, printf('name-%0200d', x), x % 2 FROM c",
+    )
+    .unwrap();
+    statement.run_ignore_rows().unwrap();
+    assert_eq!(statement.n_change(), 3000);
+    assert_eq!(
+        statement.metrics().rows_written,
+        3000 + 3000 + 1500,
+        "interior cells of the index B-trees are entries, interior cells of the table are not"
+    );
+}
+
+#[test]
+fn delete_keeps_row_loop_when_rows_need_individual_processing() {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+
+    for sql in [
+        "DELETE FROM items WHERE 1",
+        "DELETE FROM items RETURNING id",
+    ] {
+        let statement = conn.prepare(sql).unwrap();
+        assert!(
+            statement
+                .get_program()
+                .insns
+                .iter()
+                .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
+            "{sql} must process rows individually"
+        );
+    }
+
+    conn.execute("CREATE TABLE deleted_items(id)").unwrap();
+    conn.execute(
+        "CREATE TRIGGER log_item_delete AFTER DELETE ON items \
+         BEGIN INSERT INTO deleted_items VALUES(old.id); END",
+    )
+    .unwrap();
+    let statement = conn.prepare("DELETE FROM items").unwrap();
+    assert!(
+        statement
+            .get_program()
+            .insns
+            .iter()
+            .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
+        "DELETE triggers require the row loop"
+    );
+
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE parents(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE children(parent_id REFERENCES parents(id))")
+        .unwrap();
+    let statement = conn.prepare("DELETE FROM parents").unwrap();
+    assert!(
+        statement
+            .get_program()
+            .insns
+            .iter()
+            .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
+        "foreign-key actions require the row loop"
+    );
 }

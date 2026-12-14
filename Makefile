@@ -107,7 +107,6 @@ reset-db:
 
 test-fuzz:
 	RUST_LOG=$(RUST_LOG) cargo test -p core_tester --release -- fuzz
-	RUST_LOG=$(RUST_LOG) cargo run -p differential-fuzzer --bin custom_types_fuzzer -- --seed $(or $(SEED), $$(date +%s)) -n $(or $(N),200) -t $(or $(TABLES),2)
 .PHONY: test-fuzz
 
 test-sqlite3: reset-db
@@ -121,35 +120,27 @@ test-memory: build uv-sync-test
 .PHONY: test-memory
 
 test-write: build uv-sync-test
-	@if [ "$(SQLITE_EXEC)" != "scripts/limbo-sqlite3" ]; then \
-		RUST_LOG=$(RUST_LOG) SQLITE_EXEC=$(SQLITE_EXEC) uv run --package turso_test test-write; \
-	else \
-		echo "Skipping test-write: SQLITE_EXEC does not have indexes scripts/limbo-sqlite3"; \
-	fi
+	RUST_LOG=$(RUST_LOG) SQLITE_EXEC=$(SQLITE_EXEC) uv run --package turso_test test-write
 .PHONY: test-write
 
 test-update: build uv-sync-test
-	@if [ "$(SQLITE_EXEC)" != "scripts/limbo-sqlite3" ]; then \
-		RUST_LOG=$(RUST_LOG) SQLITE_EXEC=$(SQLITE_EXEC) uv run --package turso_test test-update; \
-	else \
-		echo "Skipping test-update: SQLITE_EXEC does not have indexes scripts/limbo-sqlite3"; \
-	fi
+	RUST_LOG=$(RUST_LOG) SQLITE_EXEC=$(SQLITE_EXEC) uv run --package turso_test test-update
 .PHONY: test-update
 
+# Turso applies a column's collation to expressions built from the column,
+# e.g. GROUP BY (d || '') or ORDER BY (c || ''), where SQLite uses BINARY,
+# so two of these tests fail against Turso (#8722, #9869). Run them only
+# against other shells until that is fixed.
 test-collate: build uv-sync-test
 	@if [ "$(SQLITE_EXEC)" != "scripts/limbo-sqlite3" ]; then \
 		RUST_LOG=$(RUST_LOG) SQLITE_EXEC=$(SQLITE_EXEC) uv run --package turso_test test-collate; \
 	else \
-		echo "Skipping test-collate: SQLITE_EXEC does not have indexes scripts/limbo-sqlite3"; \
+		echo "Skipping test-collate: Turso applies a column's collation to expressions like (d || ''); SQLite uses BINARY"; \
 	fi
 .PHONY: test-collate
 
 test-constraint: build uv-sync-test
-	@if [ "$(SQLITE_EXEC)" != "scripts/limbo-sqlite3" ]; then \
-		RUST_LOG=$(RUST_LOG) SQLITE_EXEC=$(SQLITE_EXEC) uv run --package turso_test test-constraint; \
-	else \
-		echo "Skipping test-constraint: SQLITE_EXEC does not have indexes scripts/limbo-sqlite3"; \
-	fi
+	RUST_LOG=$(RUST_LOG) SQLITE_EXEC=$(SQLITE_EXEC) uv run --package turso_test test-constraint
 .PHONY: test-constraint
 
 test-multiprocess:
@@ -207,7 +198,7 @@ docker-cli-run:
 	docker run -it -v ./:/app turso-cli
 
 bench-tpc-c:
-	@cd perf/tpc-c/tpcc-turso && ./run_bench.sh
+	@cd perf/tpc-c && ./run_bench.sh
 .PHONY: bench-tpc-c
 
 merge-pr:
@@ -252,7 +243,7 @@ sim-schema:
 	cargo run -p limbo_sim -- print-schema > simulator/configs/custom/profile-schema.json
 
 test-shuttle:
-	RUSTFLAGS='--cfg tokio_unstable --cfg shuttle' cargo nextest run --profile shuttle --package turso_core
+	RUSTFLAGS='--cfg tokio_unstable --cfg shuttle' cargo nextest run --profile shuttle --package turso_core --features io_uring
 
 test-loom:
 	RUSTFLAGS='--cfg tokio_unstable --cfg loom' cargo nextest run --profile loom --package turso_core

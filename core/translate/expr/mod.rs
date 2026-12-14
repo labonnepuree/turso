@@ -1,34 +1,36 @@
-use crate::error::{SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_TRIGGER, SQLITE_ERROR};
+use crate::ast::{self, Expr, ResolveType, SubqueryType, TableInternalId, UnaryOperator};
+use crate::error::{SQLITE_CONSTRAINT_TRIGGER, SQLITE_ERROR};
 use crate::translate::optimizer::constraints::ConstraintOperator;
 use crate::turso_assert;
 use tracing::{instrument, Level};
-use turso_parser::ast::{self, Expr, ResolveType, SubqueryType, TableInternalId, UnaryOperator};
 
-use super::collate::{resolve_comparison_collseq_with_resolver, CollationSeq};
+use super::collate::{
+    check_collate_operand, check_expr_collation, comparison_collation, first_collation,
+    in_list_collation, CollationSeq,
+};
 use super::emitter::Resolver;
+use super::expr_context::{ExprContext, ExprProperties};
 use super::optimizer::Optimizable;
 use super::plan::TableReferences;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 use crate::function::FtsFunc;
 #[cfg(feature = "json")]
 use crate::function::JsonFunc;
-use crate::function::{AggFunc, Func, FuncCtx, MathFuncArity, ScalarFunc, VectorFunc};
-use crate::functions::datetime;
+use crate::function::{Func, FuncCtx, MathFuncArity, ScalarFunc};
 use crate::schema::{
-    BTreeTable, ColDef, Column, ColumnLayout, GeneratedType, Table, Type, TypeDef,
+    BTreeTable, ColDef, Column, ColumnLayout, GeneratedType, ParenthesizedJoinColumn,
+    ParenthesizedJoinColumnVisibility, Table, Type, TypeDef,
 };
 use crate::sync::Arc;
-use crate::translate::expression_index::{
-    normalize_expr_for_index_matching, single_table_column_usage,
-};
+use crate::translate::expression_index::selected_expression_index;
 use crate::translate::plan::{ColumnMask, Operation, ResultSetColumn, Search};
 use crate::translate::planner::parse_row_id;
 use crate::util::{exprs_are_equivalent, normalize_ident, parse_numeric_literal};
 use crate::vdbe::affinity::Affinity;
-use crate::vdbe::builder::{CursorKey, DmlColumnContext, SelfTableContext};
+use crate::vdbe::builder::{CursorKey, DmlColumnContext, DmlRowForm, SelfTableContext};
 use crate::vdbe::{
     builder::ProgramBuilder,
-    insn::{CmpInsFlags, InsertFlags, Insn},
+    insn::{CmpInsFlags, ConstraintInfo, InsertFlags, Insn},
     BranchOffset, CursorID,
 };
 use crate::{LimboError, Numeric, Result, Value};
@@ -40,10 +42,17 @@ mod affinity;
 mod arrays;
 mod binary;
 mod binding;
+pub(crate) use binding::{
+    bind_self_reference, bind_stored_self_reference, bound_to_table, QueryBindContext,
+    SelfReference,
+};
+pub(crate) use binding::{pure_call_place, validate_function_tail};
 mod columns;
 mod condition;
+mod custom_type_operators;
 mod custom_types;
 mod emission;
+pub(crate) mod expr_type;
 pub(crate) mod functions;
 mod translator;
 mod utils;
@@ -63,9 +72,13 @@ use columns::*;
 #[allow(unused_imports)]
 use condition::*;
 #[allow(unused_imports)]
+use custom_type_operators::*;
+#[allow(unused_imports)]
 use custom_types::*;
 #[allow(unused_imports)]
 use emission::*;
+#[allow(unused_imports)]
+use expr_type::*;
 #[allow(unused_imports)]
 use functions::*;
 #[allow(unused_imports)]
@@ -80,19 +93,30 @@ use vectors::*;
 use walk::*;
 
 pub(crate) use affinity::{
-    comparison_affinity, expr_data_type, get_expr_affinity, StorageClassMask,
+    comparison_affinity, do_comparison_affinity, expr_data_type, get_expr_affinity,
+    StorageClassMask,
 };
-pub(crate) use arrays::{
-    emit_array_decode, emit_custom_type_decode_columns, emit_custom_type_encode_columns,
-};
-pub(crate) use binary::expr_is_array;
-pub use binding::{bind_and_rewrite_expr, BindingBehavior};
-pub use columns::{emit_table_column, emit_table_column_for_dml};
+pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
+pub(crate) use binary::{row_value_component_expr, row_value_len};
+pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
+pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
+pub(crate) use columns::{emit_encoded_default, DefaultTarget};
+pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
-pub(crate) use custom_types::{
-    emit_dml_expr_index_value, emit_trigger_decode_registers, emit_type_expr,
-    emit_user_facing_column_value,
+pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
+pub(crate) use custom_type_operators::{
+    check_custom_operator, check_in_subquery_operator, choose_aggregate_function,
+    common_type_input, custom_operator_call, emit_operator_call_on_registers,
+    read_literal_operands,
 };
+pub(crate) use custom_types::read_untyped_operand_as;
+pub(crate) use custom_types::{
+    emit_coerce_rowid, emit_constraint_values_output, emit_conversion_with_params,
+    emit_dml_expr_index_value, emit_dml_partial_index_where, emit_encode_for_comparison,
+    emit_output_for_assignment, emit_output_for_other_type, emit_store_value,
+    emit_untyped_operand_store,
+};
+pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};
 pub use emission::{
     emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
 };
@@ -101,16 +125,20 @@ pub(crate) use emission::{
     seed_returning_row_image_in_cache,
 };
 pub use metadata::ConditionMetadata;
+pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
+pub(crate) use utils::column_reference_name;
 pub use utils::{
-    as_binary_components, maybe_apply_affinity, sanitize_string, truth_test_rhs, unwrap_parens,
-    unwrap_parens_owned,
+    as_binary_components, maybe_apply_affinity, sanitize_string, skip_parens_and_collate,
+    truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
 pub use vectors::expr_vector_size;
+pub(crate) use walk::expression_can_fail_on_input;
 pub use walk::{
+    expr_contains_function_that_changes_within_statement,
     expr_contains_nondeterministic_scalar_function, expr_references_any_subquery,
-    expr_references_outer_query, expr_references_subquery_id, expression_can_fail_on_input,
-    walk_expr, walk_expr_mut, WalkControl,
+    expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
+    walk_expr_mut_post, WalkControl,
 };
