@@ -1045,6 +1045,84 @@ fn debug_gc_metrics_truncate_vs_passive() {
     run_mode(true, KEYS, ROUNDS, UPDATES_PER_ROUND);
 }
 
+#[test]
+fn mvcc_passive_gc_reclaims_rows_inserted_and_deleted_between_checkpoints() -> crate::Result<()> {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let store = db.get_mvcc_store();
+    let writer = db.connect();
+    writer.execute("PRAGMA mvcc_checkpoint_threshold = -1")?;
+    writer.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, data BLOB)")?;
+    writer.execute("CREATE INDEX by_k ON t(k)")?;
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    writer.execute("INSERT INTO t VALUES (1, 42, zeroblob(524288))")?;
+    let reader = db.connect();
+    reader.execute("BEGIN CONCURRENT")?;
+    let query = "SELECT length(data) FROM t WHERE k = 42";
+    let expected = vec![vec![Value::from_i64(524288)]];
+    assert_eq!(get_rows(&reader, query), expected);
+
+    writer.execute("DELETE FROM t")?;
+    writer.execute("PRAGMA wal_checkpoint(PASSIVE)")?;
+    assert_eq!(get_rows(&reader, query), expected);
+    assert!(get_rows(&writer, query).is_empty());
+    reader.execute("COMMIT")?;
+
+    writer.execute("PRAGMA wal_checkpoint(PASSIVE)")?;
+    let after = store.debug_gc_snapshot();
+    assert_eq!(
+        (after.rows_versions, after.index_versions),
+        (0, 0),
+        "{after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mvcc_passive_gc_keeps_reinsertion_after_collecting_transient_deletes() -> crate::Result<()> {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let io = db.get_db().io.clone();
+    let writer = db.connect();
+    writer.execute("PRAGMA mvcc_checkpoint_threshold = -1")?;
+    writer.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, data TEXT)")?;
+    writer.execute("CREATE INDEX by_k ON t(k)")?;
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    writer.execute("INSERT INTO t VALUES (1, 42, 'old')")?;
+    writer.execute("DELETE FROM t")?;
+
+    let checkpointer = db.connect();
+    checkpointer.execute("PRAGMA mvcc_checkpoint_threshold = 0")?;
+    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforeAcquireLock.point()]);
+    checkpointer.set_yield_injector(Some(injector.clone()));
+    let mut trigger = checkpointer.prepare("INSERT INTO t VALUES (2, 77, 'other')")?;
+    assert!(matches!(
+        step_until_yield_or_done_pumping_io(&mut trigger, io.as_ref()),
+        StepResult::Yield
+    ));
+    assert!(injector.is_empty());
+    checkpointer.set_yield_injector(None);
+    writer.execute("INSERT INTO t VALUES (1, 42, 'new')")?;
+    step_until_done(
+        &mut trigger,
+        &io,
+        "checkpoint with a concurrent reinsertion",
+    );
+    drop(trigger);
+
+    let query = "SELECT data FROM t WHERE k = 42";
+    let expected = vec![vec![Value::from_text("new")]];
+    assert_eq!(get_rows(&writer, query), expected);
+    let after = db.get_mvcc_store().debug_gc_snapshot();
+    assert_eq!(
+        (after.rows_versions, after.index_versions),
+        (1, 1),
+        "{after:?}"
+    );
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    assert_eq!(get_rows(&writer, query), expected);
+    Ok(())
+}
+
 /// Passive checkpoint publishes nbackfills and reclaims superseded versions.
 #[test]
 fn mvcc_passive_checkpoint_publishes_backfill_and_reclaims_versions() {
