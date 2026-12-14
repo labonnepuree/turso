@@ -216,6 +216,36 @@ fn build_and_load_segment(
 }
 
 #[test]
+fn limited_merge_spares_a_large_clean_segment_until_its_peers_grow() {
+    let attachment = test_attachment();
+    let text = (0..4096)
+        .map(|n| format!("token{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (large, _) = build_and_load_segment(&attachment, &[(1, &text)]);
+    let (small, _) = build_and_load_segment(&attachment, &[(2, "recent")]);
+    let (next, _) = build_and_load_segment(&attachment, &[(3, "new")]);
+    let (peer, _) = build_and_load_segment(&attachment, &[(4, &text)]);
+    let limit = large.bytes() + small.bytes() + next.bytes() + peer.bytes();
+    let mut cursor = FtsCursor::new(&attachment);
+    cursor.segments = vec![large.clone(), small.clone()];
+    assert_eq!(cursor.step_bytes_left(limit), 0);
+
+    cursor.segments.push(next.clone());
+    assert_eq!(
+        cursor.step_candidates(limit),
+        HashSet::from_iter([small.id(), next.id()])
+    );
+    cursor.segments = vec![large.clone(), peer.clone()];
+    assert_eq!(
+        cursor.step_candidates(limit),
+        HashSet::from_iter([large.id(), peer.id()])
+    );
+    cursor.segments[0].deleted.insert(0);
+    assert_eq!(cursor.step_candidates(1), HashSet::from_iter([large.id()]));
+}
+
+#[test]
 fn segment_build_round_trips_through_synthesized_snapshot() {
     let attachment = test_attachment();
     let (segment, rows) = build_and_load_segment(
